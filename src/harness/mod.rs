@@ -4,6 +4,7 @@ mod backup;
 mod browser;
 mod client;
 mod context;
+mod delegation;
 mod edits;
 mod feed;
 mod gateway;

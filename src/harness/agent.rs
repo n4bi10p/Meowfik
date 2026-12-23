@@ -304,15 +304,20 @@ fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<Strin
     db.close_goal(run, thread, id, revision, verb == "archive")
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF]\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF] · /delegate CHILD_WORKER TASK\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
     let db = &s.db;
     let context = db.turn_context(id)?;
+    let child = db.is_child(id)?;
     ensure!(
         cmd.worker_scope.is_none() || worker.is_some(),
         "worker is offline or belongs to a different ACP workspace"
+    );
+    ensure!(
+        !child || !text.starts_with('/'),
+        "managed children require a plain workspace task"
     );
     if text.starts_with('/') && verb != "/skill" {
         let tool = match verb {
@@ -339,6 +344,15 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                     db,
                     id,
                     worker.context("select an online primary worker")?,
+                    arg,
+                )
+                .await;
+            }
+            "/delegate" => {
+                return delegation::command(
+                    s,
+                    id,
+                    worker.context("select an enrolled primary worker")?,
                     arg,
                 )
                 .await;
@@ -551,23 +565,23 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     }
     messages.push(json!({"role":"user","content":text}));
     let mut definitions = worker.map(tools).unwrap_or_default();
-    if let Some(mcp) = &s.mcp {
+    if let Some(mcp) = s.mcp.as_ref().filter(|_| !child) {
         definitions.extend(mcp.definitions())
     }
-    if s.web.enabled() {
+    if !child && s.web.enabled() {
         definitions.push(s.web.definition());
     }
-    if let Some(search) = &s.search {
+    if let Some(search) = s.search.as_ref().filter(|_| !child) {
         definitions.push(search.definition());
     }
-    if worker.is_some_and(|w| w.public_browser) {
+    if !child && worker.is_some_and(|w| w.public_browser) {
         definitions.push(json!({"type":"function","function":{
             "name":"browser_open",
             "description":"Request approval to render one public HTTPS page on a registered worker origin. Returns a fresh accessibility snapshot with untrusted page content.",
             "parameters":{"type":"object","required":["url"],"additionalProperties":false,"properties":{"url":{"type":"string"}}}
         }}));
     }
-    if worker.is_some_and(|w| w.browser_sessions) {
+    if !child && worker.is_some_and(|w| w.browser_sessions) {
         definitions.extend([
             json!({"type":"function","function":{"name":"browser_session_open",
                 "description":"Request approval to keep one anonymous public HTTPS page open in isolated worker Chromium.",
@@ -583,7 +597,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                         "snapshot":{"type":"string"},"button":{"type":"string"},"heading":{"type":"string"}}}}}}}),
         ]);
     }
-    if worker.is_some_and(|w| w.browser_links) {
+    if !child && worker.is_some_and(|w| w.browser_links) {
         definitions.push(json!({"type":"function","function":{"name":"browser_follow_link",
             "description":"Request approval to open an exact visible link as a public GET in the retained page. Supply its same-origin absolute destination from the current snapshot.",
             "parameters":{"type":"object","required":["session","epoch","action"],"additionalProperties":false,"properties":{
@@ -612,6 +626,18 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             return Ok(reply.text);
         }
         ensure!(provider.config.tools_enabled, "model tools disabled");
+        ensure!(
+            !child
+                || definitions
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| {
+                        tools.iter().any(|tool| {
+                            tool["function"]["name"].as_str() == Some(reply.name.as_str())
+                        })
+                    }),
+            "tool is unavailable in the managed child workspace"
+        );
         ensure!(
             step + 1 < provider.config.max_steps,
             "model step limit reached before tool dispatch"

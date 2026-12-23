@@ -26,6 +26,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/worktree",
         "List or review a new Git worktree on this worker",
     ),
+    (
+        "/delegate",
+        "Review a coding task for a linked child worker",
+    ),
     ("/fetch", "Review a public HTTPS page read"),
     ("/websearch", "Review a public search query"),
     ("/browse", "Review a public page in worker Chromium"),
@@ -88,6 +92,7 @@ impl Editor {
             }
             "/git" => "/git status | /git diff PATH | /git staged PATH",
             "/worktree" => "/worktree list | /worktree add NAME [REF]",
+            "/delegate" => "/delegate CHILD_WORKER TASK",
             "/remember" => "/remember <fact>",
             "/recall" => "/recall <search terms>",
             "/correct" => "/correct <fact ID> <revision> <replacement>",

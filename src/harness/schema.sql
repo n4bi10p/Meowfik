@@ -8,6 +8,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_thread ON runs(thread)
  WHERE phase NOT IN ('failed','completed','cancelled','denied','queued');
 CREATE TABLE IF NOT EXISTS run_workspaces (
  run TEXT PRIMARY KEY, workspace TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS runs_by_workspace ON run_workspaces(workspace);
+CREATE TABLE IF NOT EXISTS child_runs (
+ run TEXT PRIMARY KEY REFERENCES runs(id), parent TEXT NOT NULL UNIQUE REFERENCES runs(id));
 CREATE TABLE IF NOT EXISTS run_contexts (
  run TEXT PRIMARY KEY, scope TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_forks (
@@ -29,6 +32,7 @@ CREATE TABLE IF NOT EXISTS inference_requests (
  id TEXT PRIMARY KEY, run TEXT NOT NULL, day INTEGER NOT NULL,
  reserved INTEGER NOT NULL, input INTEGER, output INTEGER);
 CREATE INDEX IF NOT EXISTS inference_by_day ON inference_requests(day);
+CREATE INDEX IF NOT EXISTS inference_by_run ON inference_requests(run);
 CREATE TABLE IF NOT EXISTS inference_costs (
  request TEXT PRIMARY KEY, reserved INTEGER NOT NULL, estimated INTEGER,
  exceeded INTEGER NOT NULL DEFAULT 0);
@@ -61,4 +65,4 @@ CREATE TABLE IF NOT EXISTS inbox_notices (
  schedule TEXT NOT NULL, goal INTEGER NOT NULL, revision INTEGER NOT NULL,
  created_at INTEGER NOT NULL, read_at INTEGER, UNIQUE(owner,goal,revision));
 CREATE INDEX IF NOT EXISTS inbox_by_owner ON inbox_notices(owner,id);
-PRAGMA user_version=12;
+PRAGMA user_version=13;

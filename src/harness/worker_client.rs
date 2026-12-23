@@ -52,6 +52,13 @@ impl Runtime {
     pub async fn run(&self, client: &Client, reconnect: bool) -> Result<()> {
         let root = self.root.descriptor_path().canonicalize()?;
         let workspace = workspace_scope(&root);
+        let checkout = match self.sandbox.linked_checkout(&self.root) {
+            Ok(checkout) => checkout.unwrap_or_default(),
+            Err(error) => {
+                eprintln!("Managed child capability unavailable. {error}");
+                String::new()
+            }
+        };
         let preview = self
             .browser
             .as_ref()
@@ -60,15 +67,15 @@ impl Runtime {
             .browser
             .as_ref()
             .is_some_and(browser::Browser::public_enabled);
+        let worktrees = self.worktrees.is_some();
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}&worktrees={}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}&worktrees={worktrees}&delegation_parent={worktrees}&linked_checkout={checkout}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
             self.checkpoints,
             self.project_instructions,
             self.search,
-            self.worktrees.is_some(),
         );
         let mut delay = Duration::from_millis(250);
         loop {
@@ -237,7 +244,10 @@ impl Runtime {
                         .map_err(|error| error.to_string());
                     Reply { id: job.id, result }
                 }
-                Op::WorktreeList | Op::WorktreePreview { .. } | Op::WorktreeCreate { .. } => {
+                Op::WorktreeList
+                | Op::WorktreePreview { .. }
+                | Op::WorktreeCreate { .. }
+                | Op::WorktreeResolve { .. } => {
                     let task = async {
                         let enrollment = self
                             .worktrees

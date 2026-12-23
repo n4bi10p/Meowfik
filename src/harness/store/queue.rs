@@ -42,7 +42,8 @@ pub(super) fn delete(db: &Connection, run: &str) -> Result<()> {
 
 fn retire(db: &Connection, run: &str, reason: &str) -> Result<()> {
     delete(db, run)?;
-    transition(db, run, "cancelled", json!({"reason":reason}))
+    // Queued runs have no children. Snapshots can predate the child ledger.
+    set_phase(db, run, "cancelled", json!({"reason":reason}))
 }
 
 pub fn retire_restored(db: &Connection) -> Result<()> {
@@ -111,6 +112,11 @@ impl Db {
     pub fn claim_queued(&self, pending: &QueuedTurn) -> Result<bool> {
         self.write(|db| {
             if !operator_active(db, &pending.device)? || !slot_available(db)? {
+                return Ok(false);
+            }
+            if let Some(scope) = &pending.turn.worker_scope
+                && children::checkout_busy(db, scope, true)?
+            {
                 return Ok(false);
             }
             let started = db.execute(

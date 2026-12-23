@@ -73,6 +73,13 @@ impl Sandbox {
         self.check.is_some()
     }
 
+    pub fn linked_checkout(&self, root: &workspace::Root) -> Result<Option<String>> {
+        self.linked
+            .as_ref()
+            .map(|linked| linked.checkout_scope(root))
+            .transpose()
+    }
+
     pub async fn handle(&self, root: &workspace::Root, op: &Op) -> Result<String> {
         match op {
             Op::GitStatus | Op::GitDiff { .. } => {

@@ -1,9 +1,11 @@
 use super::*;
+mod children;
 mod forks;
 mod goals;
 mod queue;
 pub mod schedules;
 mod scoped;
+pub use children::Child;
 pub use goals::Goal;
 pub use queue::retire_restored;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -154,6 +156,16 @@ impl Event {
             ),
             "user" => format!("You · {body}"),
             "queued" => format!("Follow-up queued · {}", self.run),
+            "child_started" => format!(
+                "Child started · {} · use meowfik attach {} to follow its run",
+                self.data["worker"].as_str().unwrap_or_default(),
+                self.data["thread"].as_str().unwrap_or_default()
+            ),
+            "child_finished" => format!(
+                "Child {} · {}",
+                self.data["state"].as_str().unwrap_or_default(),
+                self.data["thread"].as_str().unwrap_or_default()
+            ),
             "completed" => format!("Meowfik · {body}"),
             "delta" => body,
             _ => format!("{} · {}", self.kind, body),
@@ -184,6 +196,13 @@ fn approval_state(db: &Connection, id: &str) -> Result<(String, String)> {
 }
 
 fn transition(db: &Connection, id: &str, next: &str, data: Value) -> Result<()> {
+    if children::terminal(next) {
+        children::stop_with_parent(db, id, next)?;
+    }
+    set_phase(db, id, next, data)
+}
+
+fn set_phase(db: &Connection, id: &str, next: &str, data: Value) -> Result<()> {
     db.execute("UPDATE runs SET phase=?2 WHERE id=?1", params![id, next])?;
     emit(db, id, next, &data)
 }
@@ -310,7 +329,8 @@ impl Db {
                          JOIN runs r ON q.run=r.id GROUP BY r.thread)
              SELECT json_object('thread',recent.thread,'run',r.id,'state',r.phase,'worker',r.worker,
                     'approval',CASE WHEN r.phase='approval' THEN r.approval END,'queued',coalesce(waiting.count,0),
-                    'forked_from',f.source,'fork_basis',f.basis)
+                    'forked_from',f.source,'fork_basis',f.basis,
+                    'parent_run',(SELECT parent FROM child_runs WHERE run=r.id))
              FROM recent LEFT JOIN waiting USING (thread) JOIN runs r ON r.id=coalesce(
                 (SELECT id FROM runs a WHERE a.thread=recent.thread
                  AND a.phase NOT IN ('failed','completed','cancelled','denied','queued')),
@@ -330,7 +350,9 @@ impl Db {
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
-                let why = if phase(db, &id)? == "executing" {
+                let state = phase(db, &id)?;
+                if children::terminal(&state) { continue; }
+                let why = if state == "executing" {
                     "gateway restarted during execution, inspect target before retrying"
                 } else {
                     "gateway restarted, no automatic retry"
@@ -390,7 +412,14 @@ impl Db {
                 ensure!(saved == digest, "id reused with different input");
                 return Ok((json!({"run":id,"after":cursor}), false));
             }
+            children::require_independent_thread(db, &cmd.thread)?;
             forks::require_workspace(db, &cmd.thread, cmd.worker.as_deref(), workspace)?;
+            if let Some(scope) = workspace.filter(|_| !cmd.enqueue) {
+                ensure!(
+                    !children::checkout_busy(db, scope, true)?,
+                    "workspace is reserved by a managed child run"
+                );
+            }
             let id = uuid();
             if let Some(previous) = &cmd.steer {
                 let state = db
@@ -531,12 +560,7 @@ impl Db {
                         true
                     }
                     "running" | "approval" | "approved" => true,
-                    "executing" => db.query_row(
-                        "SELECT coalesce(json_extract(data,'$.cancellable'),0) FROM events
-                         WHERE run=?1 AND kind='executing' ORDER BY seq DESC LIMIT 1",
-                        [target],
-                        |row| row.get::<_, bool>(0),
-                    )?,
+                    "executing" => children::interruptible(db, target)?,
                     _ => false,
                 };
                 ensure!(cancellable, "run cannot be cancelled in its current state");
@@ -744,7 +768,11 @@ impl Db {
         let day = crate::now() / 86400;
         self.write(|db| {
             ensure!(phase(db, run)? == "running", "run stopped");
-            let mut output = config.max_output_tokens;
+            let (requests, used) = children::inference_usage(db, run)?;
+            ensure!(requests < u64::from(config.max_steps), "parent model step budget exhausted");
+            let limit = u64::from(config.max_steps) * u64::from(config.max_output_tokens);
+            let mut output = limit.saturating_sub(used).min(config.max_output_tokens.into()) as u32;
+            ensure!(output > 0, "parent output token budget exhausted");
             if let Some(limit) = config.daily_output_tokens {
                 let used = db.query_row(
                     "SELECT coalesce(sum(coalesce(output,reserved)),0) FROM inference_requests WHERE day=?1",

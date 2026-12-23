@@ -57,6 +57,10 @@ pub enum Op {
     WorktreeCreate {
         plan: worktree::Provision,
     },
+    WorktreeResolve {
+        scope: String,
+        checkout: String,
+    },
     CheckInfo,
     CheckRun {
         fingerprint: String,

@@ -34,13 +34,25 @@ pub struct Worker {
     pub browser_sessions: bool,
     pub browser_links: bool,
     pub worktrees: bool,
+    pub delegation_parent: bool,
     workspace: Option<String>,
+    linked_checkout: Option<String>,
 }
 impl Worker {
-    fn registered_workspace(&self) -> Option<&str> {
+    pub fn registered_workspace(&self) -> Option<&str> {
         self.workspace
             .as_deref()
             .filter(|scope| scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    pub fn linked_checkout(&self) -> Option<&str> {
+        self.linked_checkout
+            .as_deref()
+            .filter(|scope| scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
     }
 
     pub async fn call(&self, op: Op) -> Result<String> {
@@ -50,7 +62,10 @@ impl Worker {
     pub async fn call_named(&self, id: String, op: Op) -> Result<String> {
         let limit = if matches!(
             op,
-            Op::WorktreeList | Op::WorktreePreview { .. } | Op::WorktreeCreate { .. }
+            Op::WorktreeList
+                | Op::WorktreePreview { .. }
+                | Op::WorktreeCreate { .. }
+                | Op::WorktreeResolve { .. }
         ) {
             Duration::from_secs(25)
         } else {
@@ -82,7 +97,7 @@ pub struct Server {
     pub search: Option<Arc<web_search::Search>>,
 }
 impl Server {
-    fn find_worker(&self, name: &str) -> Option<Worker> {
+    pub(super) fn find_worker(&self, name: &str) -> Option<Worker> {
         self.workers.lock().unwrap().get(name).cloned()
     }
 
@@ -407,7 +422,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"worktrees":w.worktrees,"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -508,6 +523,10 @@ fn spawn_turn(s: Server, id: String, device: String, cmd: Turn, worker: Option<W
             eprintln!("failed to record result for {id}: {e}")
         }
     });
+}
+
+pub(super) fn spawn_child(s: Server, child: store::Child, worker: Worker) {
+    spawn_turn(s, child.run, child.device, child.turn, Some(worker));
 }
 async fn decision(
     State(s): State<Server>,
@@ -712,7 +731,10 @@ struct Grant {
     browser_links: bool,
     #[serde(default)]
     worktrees: bool,
+    #[serde(default)]
+    delegation_parent: bool,
     workspace: Option<String>,
+    linked_checkout: Option<String>,
 }
 async fn worker(
     State(s): State<Server>,
@@ -754,7 +776,9 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                     && grant.browser_sessions
                     && grant.browser_links,
                 worktrees: grant.worktrees,
+                delegation_parent: grant.worktrees && grant.delegation_parent,
                 workspace: grant.workspace,
+                linked_checkout: grant.linked_checkout.filter(|_| grant.git),
             },
         );
     }

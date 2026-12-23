@@ -382,6 +382,304 @@ fn remote_worktrees_require_enrollment_and_create_only_the_reviewed_commit() {
     assert!(list.contains(&format!("meowfik/feature · {reviewed}")));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_run_owns_cancellation_without_absorbing_child_approvals() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let inference = Arc::new(AtomicUsize::new(0));
+    let calls = inference.clone();
+    let model = Router::new().route("/infer", post(move |Json(body): Json<Value>| {
+        let calls = calls.clone();
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(body["max_tokens"], 40);
+            let tools = body["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|t| t["function"]["name"] == "replace"));
+            assert!(!tools.iter().any(|t| t["function"]["name"] == "web_fetch"));
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            let (delta, finish) = if last["role"] == "tool" {
+                assert!(last["content"].as_str().unwrap().contains("Updated doc"));
+                (json!({"content":"Reviewed fixture updated"}), "stop")
+            } else {
+                assert!(matches!(last["content"].as_str().unwrap(), "Fix the fixture" | "Abandon the edit"));
+                (json!({"tool_calls":[{"index":0,"id":"child-write","function":{
+                    "name":"replace","arguments":"{\"path\":\"doc\",\"old\":\"fixture before\",\"new\":\"fixture after\"}"
+                }}]}), "tool_calls")
+            };
+            format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":delta,"finish_reason":finish}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":12}}))
+        }
+    }));
+    let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/infer", mock.local_addr().unwrap());
+    let mock = tokio::spawn(async move { axum::serve(mock, model).await.unwrap() });
+
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::Builder::new()
+        .prefix("delegate-fixture-")
+        .tempdir()
+        .unwrap();
+    let root = project.path().join("primary");
+    let under = project.path().join("children");
+    let checkout = under.join("task");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&under).unwrap();
+    git_fixture(&root, &["init", "-b", "main"]);
+    std::fs::write(root.join("doc"), "fixture before\n").unwrap();
+    git_fixture(&root, &["add", "doc"]);
+    git_fixture(&root, &["commit", "-m", "Create fixture"]);
+    let committed = git_fixture(&root, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join("doc"), "main work in progress\n").unwrap();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("home"), &url);
+    output(
+        cli()
+            .args(["worktree", "add", "task", "--root"])
+            .arg(&root)
+            .arg("--under")
+            .arg(&under),
+    );
+    let _gateway = launch(cli().args([
+        "serve",
+        "--port",
+        &port.to_string(),
+        "--model",
+        "fixture",
+        "--endpoint",
+        &endpoint,
+        "--no-api-key",
+        "--max-steps",
+        "2",
+        "--max-output-tokens",
+        "40",
+        "--daily-output-tokens",
+        "100",
+        "--web-origin",
+        "https://example.org",
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let pair = |name| {
+        let token = state.path().join(name);
+        let id = output(
+            cli()
+                .args(["pair", "--role", "worker", "--out"])
+                .arg(&token),
+        )["device"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (id, token)
+    };
+    let (primary, token) = pair("primary.token");
+    let _primary = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--root"])
+            .arg(&root)
+            .arg("--worktree-parent")
+            .arg(&under),
+    );
+    let (worker, token) = pair("child.token");
+    let _child = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--git-inspect", "--allow-edits", "--root"])
+            .arg(&checkout)
+            .arg("--git-common-dir")
+            .arg(root.join(".git")),
+    );
+    let (unlinked, token) = pair("unlinked.token");
+    let _unlinked = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--root"])
+            .arg(&checkout),
+    );
+    wait(|| {
+        let workers = output(cli().arg("workers"));
+        let workers = workers.as_array().unwrap();
+        workers.len() == 3
+            && workers
+                .iter()
+                .any(|w| w["device"] == worker && w["linked_worktree"] == true)
+    });
+
+    let begin = |thread: &str, worker_id: &str, task: &str| {
+        let result = output(cli().args([
+            "chat",
+            "--worker",
+            &primary,
+            "--thread",
+            thread,
+            "--detach",
+            "--id",
+            thread,
+            &format!("/delegate {worker_id} {task}"),
+        ]));
+        result["run"].as_str().unwrap().to_owned()
+    };
+    let log = |thread: &str| output(cli().args(["log", thread]));
+    let event = |thread: &str, run: &str, kind: &str| {
+        let mut result = None;
+        wait(|| {
+            result = log(thread)
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["run"] == run && e["kind"] == kind)
+                .cloned();
+            result.is_some()
+        });
+        result.unwrap()["data"].clone()
+    };
+    let confirm =
+        |verb: &str, approval: &Value| output(cli().args([verb, approval["id"].as_str().unwrap()]));
+    fn child_address(run: &Value) -> (&str, &str) {
+        (
+            run["thread"].as_str().unwrap(),
+            run["run"].as_str().unwrap(),
+        )
+    }
+
+    let outside = begin("wrong", &unlinked, "Fix the fixture");
+    assert!(
+        event("wrong", &outside, "failed")
+            .as_str()
+            .unwrap()
+            .contains("--git-common-dir")
+    );
+    let declined = begin("declined", &worker, "Fix the fixture");
+    let approval = event("declined", &declined, "approval");
+    assert_eq!(approval["worker"], worker);
+    assert_eq!(approval["path"], checkout.to_str().unwrap());
+    assert!(approval["diff"].as_str().unwrap().contains(&committed));
+    assert!(
+        approval["diff"]
+            .as_str()
+            .unwrap()
+            .contains("80 output tokens")
+    );
+    confirm("deny", &approval);
+    event("declined", &declined, "denied");
+    assert_eq!(inference.load(Ordering::SeqCst), 0);
+
+    let cancelled = begin("cancel-parent", &worker, "Abandon the edit");
+    confirm("approve", &event("cancel-parent", &cancelled, "approval"));
+    let child = event("cancel-parent", &cancelled, "child_started");
+    let (thread, run) = child_address(&child);
+    let approval = event(thread, run, "approval");
+    let blocked = cli()
+        .args(["chat", "--thread", "other", "--worker", &unlinked, "/list"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("reserved by a managed child"));
+    let queued = output(cli().args([
+        "chat",
+        "--thread",
+        "other",
+        "--worker",
+        &unlinked,
+        "--enqueue",
+        "--detach",
+        "/list",
+    ]));
+    let queued = queued["run"].as_str().unwrap();
+    event("other", queued, "queued");
+    assert!(
+        log("other")
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"] != "user")
+    );
+    output(cli().args(["cancel", &cancelled]));
+    event(thread, run, "cancelled");
+    event("other", queued, "completed");
+    assert!(
+        !cli()
+            .args(["approve", approval["id"].as_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("doc")).unwrap(),
+        "fixture before\n"
+    );
+
+    let parent = begin("fix-parent", &worker, "Fix the fixture");
+    confirm("approve", &event("fix-parent", &parent, "approval"));
+    let child = event("fix-parent", &parent, "child_started");
+    let (thread, run) = child_address(&child);
+    let approval = event(thread, run, "approval");
+    assert!(
+        log("fix-parent")
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["kind"] != "completed")
+    );
+    assert!(
+        output(cli().arg("threads"))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["thread"] == thread
+                && row["parent_run"] == parent
+                && row["state"] == "approval")
+    );
+    confirm("approve", &approval);
+    event(thread, run, "completed");
+    let finished = event("fix-parent", &parent, "child_finished");
+    assert_eq!(finished["writes"][0]["path"], "doc");
+    let answer = event("fix-parent", &parent, "completed");
+    assert!(
+        answer
+            .as_str()
+            .unwrap()
+            .contains("Reviewed fixture updated")
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc")).unwrap(),
+        "main work in progress\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("doc")).unwrap(),
+        "fixture after\n"
+    );
+    assert_eq!(inference.load(Ordering::SeqCst), 3);
+    assert_eq!(begin("fix-parent", &worker, "Fix the fixture"), parent);
+    assert!(
+        !cli()
+            .args([
+                "chat",
+                "--thread",
+                thread,
+                "--worker",
+                &worker,
+                "another task"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    mock.abort();
+}
+
 #[test]
 fn scheduled_goal_review_delivers_once_to_its_owner_and_pauses_on_restore() {
     let temp = tempfile::tempdir().unwrap();
@@ -1025,6 +1323,10 @@ async fn queued_followups_resume_in_order_only_on_the_original_worker_workspace(
     assert_eq!(enqueue("queued-first", "/read doc"), first);
     let snapshot = state.path().join("snapshot.sqlite3");
     output(cli().args(["backup", "--out"]).arg(&snapshot));
+    rusqlite::Connection::open(&snapshot)
+        .unwrap()
+        .execute_batch("DROP TABLE child_runs; DROP INDEX inference_by_run; DROP INDEX runs_by_workspace; PRAGMA user_version=12;")
+        .unwrap();
 
     drop(worker_proc);
     drop(server);

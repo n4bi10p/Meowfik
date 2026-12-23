@@ -53,6 +53,28 @@ pub struct Provision {
     commit: String,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub path: PathBuf,
+    pub branch: String,
+    pub commit: String,
+}
+
+impl Target {
+    pub fn validate(&self, scope: &str) -> Result<()> {
+        path_text(&self.path)?;
+        ensure!(
+            self.path.is_absolute()
+                && workspace_scope(&self.path) == scope
+                && self.branch.strip_prefix("meowfik/").is_some_and(valid)
+                && is_commit(&self.commit),
+            "invalid delegated worktree target"
+        );
+        Ok(())
+    }
+}
+
 pub async fn command(db: &Db, run: &str, worker: &gateway::Worker, arg: &str) -> Result<String> {
     ensure!(worker.worktrees, "selected worker needs --worktree-parent");
     let mut args = arg.split_whitespace();
@@ -231,9 +253,53 @@ impl Enrollment {
                 let entry = create(&repo, &self.repo_path, plan, &self.home).await?;
                 Ok(serde_json::to_string(&entry)?)
             }
+            Op::WorktreeResolve { scope, checkout } => {
+                vet_config(&repo).await?;
+                let entry = entries(&repo)
+                    .await?
+                    .into_iter()
+                    .find(|entry| {
+                        entry.path.parent() == Some(self.parent_path.as_path())
+                            && workspace_scope(&entry.path) == *scope
+                    })
+                    .context(
+                        "child checkout is outside the enrolled worktree parent or is unregistered",
+                    )?;
+                let name = entry
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("invalid worktree name")?;
+                validate_name(name)?;
+                let branch = format!("meowfik/{name}");
+                let child = check_entry(&entry, &branch, &self.repo_path, &self.home)?;
+                ensure!(
+                    checkout_scope(&self.git_dir, &child)? == *checkout,
+                    "child worker is pinned to a different checkout"
+                );
+                let target = Target {
+                    path: entry.path,
+                    branch,
+                    commit: entry.head.context("worktree has no commit")?,
+                };
+                target.validate(scope)?;
+                Ok(serde_json::to_string(&target)?)
+            }
             _ => bail!("invalid worktree operation"),
         }
     }
+}
+
+fn checkout_scope(common: &File, root: &workspace::Root) -> Result<String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let boot = uuid::Uuid::parse_str(boot.trim())?;
+    let common = common.metadata()?;
+    Ok(hash(&format!(
+        "{boot}:{}:{}:{}",
+        common.dev(),
+        common.ino(),
+        root.identity()?
+    )))
 }
 
 pub struct LinkedGit {
@@ -287,6 +353,11 @@ impl LinkedGit {
 
     pub fn common_fd(&self) -> Result<File> {
         Ok(self.common.try_clone()?)
+    }
+
+    pub fn checkout_scope(&self, root: &workspace::Root) -> Result<String> {
+        self.check(root)?;
+        checkout_scope(&self.common, root)
     }
 
     pub fn git_dir(&self) -> String {

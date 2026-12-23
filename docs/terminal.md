@@ -157,6 +157,14 @@ Use a separate worker credential and thread for the child checkout. Select that 
 
 To clean up, stop the worker and other writers in that checkout, then run `meowfik worktree remove feature --root /path/to/repo --under /path/to/worktrees`. Removal requires a clean checkout, including untracked and ignored files. The `meowfik/feature` branch keeps its commits. You can also enroll a linked checkout created by T3 Code and use T3 Code's worktree controls for its lifecycle. [Git worktree options](https://git-scm.com/docs/git-worktree#_options).
 
+### Delegate a coding task
+
+With the primary and linked workers online and a hosted model configured, select the primary worker and enter `/delegate CHILD_WORKER Fix the failing fixture and report the check result`. Run `meowfik workers` to find the IDs. From the CLI, pass the same command to `meowfik chat --worker PRIMARY_WORKER` as one argument.
+
+Review the child worker, exact checkout, branch, commit and task. After approval, open its `child-…` thread with **Ctrl+T** or `meowfik attach CHILD_THREAD`. Review edits and checks in the child thread. The parent stays active and reports the outcome and confirmed file writes. Cancel the parent with **Ctrl+X** or `meowfik cancel PARENT_RUN` to stop the child. A dispatched file write must finish before cancellation can proceed.
+
+Each parent can launch one child with workspace tools from its linked worker. Both runs share the gateway's per-turn model request and output-token ceiling. Provisioning, provisioning approval and child launch are separate operator actions. A fresh approval is needed if a worker reconnects or the reviewed checkout changes before launch.
+
 ## Network and trust
 
 Each device uses a separate 0600 token file. Set `MEOWFIK_TOKEN_FILE` on the client or worker. Issue credentials locally and deliver them over a protected channel outside the workspace. Operator devices can read all threads, submit work and decide approvals. Viewers can read all threads and workers can only receive jobs and return results. No per-project isolation exists between operators. The worker trusts the gateway to enforce approval. A compromised gateway can use any active worker grant.

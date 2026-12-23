@@ -34,10 +34,10 @@ fn help() -> Vec<Line<'static>> {
     for (group, commands) in [
         ("Conversation", "/fork /cost"),
         ("Memory", "/remember /recall /memory /correct /forget"),
-        ("Background", "/goals /goal /schedule /inbox"),
+        ("Background", "/goals /goal /schedule /inbox /delegate"),
         (
             "Workspace",
-            "/list /read /search /replace /patch /undo /git /check",
+            "/list /read /search /replace /patch /undo /git /check /worktree",
         ),
         ("Browser", "/websearch /fetch /browse /browser /preview"),
         ("Extensions", "/skills /skill /mcp"),
@@ -189,6 +189,28 @@ fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
         "queued" => {
             out.push(label("·", "Follow-up queued", MUTED));
             out.extend(message(&clean(&e.run), false));
+        }
+        "child_started" => {
+            out.push(label("↳", "Child started", GOLD));
+            out.extend(message(
+                &format!("{} · Ctrl+T to follow or review", field(data, "thread")),
+                false,
+            ));
+        }
+        "child_context" => {
+            out.extend(message(
+                &format!("Parent thread {}", field(data, "thread")),
+                false,
+            ));
+        }
+        "child_finished" => {
+            let (status, color) = match data["state"].as_str() {
+                Some("completed") => ("Child completed", MINT),
+                Some("denied") => ("Child action denied", RED),
+                Some("cancelled") => ("Child cancelled", MUTED),
+                _ => ("Child failed", RED),
+            };
+            out.push(label("↳", status, color));
         }
         "cancelled" if data["reason"] == "steered" => {
             out.push(label("■", "Replaced by a new prompt", MUTED))

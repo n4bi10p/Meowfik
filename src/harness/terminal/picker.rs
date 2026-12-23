@@ -50,6 +50,9 @@ impl Picker {
                     if let Some(count) = row["queued"].as_u64().filter(|count| *count != 0) {
                         detail.push_str(&format!(" · {count} waiting"));
                     }
+                    if row["parent_run"].as_str().is_some() {
+                        detail.push_str(" · child run");
+                    }
                     (
                         row["worker"]
                             .as_str()
@@ -68,6 +71,12 @@ impl Picker {
                     }
                     if row["git"] == true {
                         grants.push("Git")
+                    }
+                    if row["worktrees"] == true {
+                        grants.push("worktree parent");
+                    }
+                    if row["linked_worktree"] == true {
+                        grants.push("linked checkout");
                     }
                     if row["check"] == true {
                         grants.push("checks")
