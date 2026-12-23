@@ -258,7 +258,7 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
         id,
         json!({"worker":worker.device,"path":"workspace check","diff":review}),
     )?;
-    while db.claim(id, store::Claim::Check)?.is_none() {
+    while db.claim(id, store::Claim::Interruptible)?.is_none() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let output = worker.call(Op::CheckRun { fingerprint }).await?;
@@ -282,14 +282,20 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         let tool = match verb {
             "/help" => return Ok(HELP.into()),
             "/cost" if arg.is_empty() => return Ok(pricing::summary(&s.usage()?)),
-            "/preview" if arg.is_empty() => {
+            "/preview" => {
                 let worker =
                     worker.context("select an online worker with browser preview enabled")?;
-                ensure!(
-                    worker.preview,
-                    "browser preview is disabled on the selected worker"
-                );
-                return worker.call(Op::Preview).await;
+                if arg.is_empty() {
+                    ensure!(
+                        worker.preview,
+                        "browser preview is disabled on the selected worker"
+                    );
+                    return worker.call(Op::Preview).await;
+                }
+                let click = arg
+                    .strip_prefix("click ")
+                    .context("use /preview or /preview click JSON")?;
+                return browser::click(db, id, worker, serde_json::from_str(click)?).await;
             }
             "/check" if arg.is_empty() => Tool::Check {},
             "/undo" => {

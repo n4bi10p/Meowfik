@@ -69,7 +69,7 @@ pub enum Claim<'a> {
         worker: &'a str,
         edits: &'a [EditIntent<'a>],
     },
-    Check,
+    Interruptible,
     External,
 }
 
@@ -467,7 +467,7 @@ impl Db {
                     )?;
                 }
             }
-            transition(db,id,"executing",json!({"operation":operation,"cancellable":matches!(claim,Claim::Check)}))?;
+            transition(db,id,"executing",json!({"operation":operation,"cancellable":matches!(claim,Claim::Interruptible)}))?;
             Ok(Some(operation))
         })
     }

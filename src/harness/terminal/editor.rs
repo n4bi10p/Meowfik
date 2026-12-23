@@ -61,6 +61,9 @@ impl Editor {
             "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
             "/undo" => "/undo <operation ID from the file receipt>",
             "/fetch" => "/fetch <HTTPS page on a configured origin>",
+            "/preview" => {
+                "/preview | /preview click {\"snapshot\":\"ID\",\"button\":\"NAME\",\"heading\":\"RESULT\"}"
+            }
             "/git" => "/git status | /git diff PATH | /git staged PATH",
             "/remember" => "/remember <fact>",
             "/recall" => "/recall <search terms>",

@@ -247,6 +247,14 @@ Start the worker with `meowfik worker --root /path/to/project --browser-preview 
 
 The worker sends up to 32 KiB of workspace HTML into the sandbox through a private pipe. It runs Chromium with its sandbox enabled and Bubblewrap networking disabled. The preview handles the initial document request and blocks subresources, external navigation and service workers. Bundle scripts, styles and images inline. Use `/fetch` for a separate public page read. See [browser scope and acceptance](browser.md#worker-preview).
 
+To exercise a button, copy the snapshot ID from `/preview` and supply the exact accessible button name and the heading expected to appear afterward. Review the request in the TUI or use `meowfik approve APPROVAL_ID` from another terminal.
+
+```text
+/preview click {"snapshot":"SNAPSHOT_ID","button":"Download options","heading":"Linux downloads"}
+```
+
+Each approved click starts a fresh browser and checks that its source and rendered state match the reviewed snapshot. It clicks a unique, actionable button once. It records a verified result only when the expected heading was absent before input and appears afterward. Collect a fresh `/preview` after a stale result or an interrupted action. The page state ends with the browser process.
+
 ## Optional MCP
 
 `serve --mcp /absolute/path/to/server.json` starts a **trusted executable on the gateway** for discovery, then starts it again for each approved call. Example configuration for an already installed server follows.
@@ -271,6 +279,6 @@ The server receives a minimal PATH and no inherited model key. **It runs with th
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline smoke test started with 11,700 KiB RSS and peaked at 12,804 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. The ARM64 release binary was 10,900,912 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline smoke test started with 11,700 KiB RSS and peaked at 12,804 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. The ARM64 release binary was 10,938,672 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

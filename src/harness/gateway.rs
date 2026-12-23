@@ -28,6 +28,7 @@ pub struct Worker {
     pub project_instructions: bool,
     pub search: bool,
     pub preview: bool,
+    pub preview_click: bool,
     workspace: Option<String>,
 }
 impl Worker {
@@ -192,7 +193,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -413,6 +414,8 @@ struct Grant {
     search: bool,
     #[serde(default)]
     preview: bool,
+    #[serde(default)]
+    preview_click: bool,
     workspace: Option<String>,
 }
 async fn worker(
@@ -448,6 +451,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 project_instructions: grant.project_instructions,
                 search: grant.search,
                 preview: grant.preview,
+                preview_click: grant.preview && grant.preview_click,
                 workspace: grant.workspace,
             },
         );
@@ -489,7 +493,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 pending = Some(Pending {
                     id:job.id,
                     reply,
-                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview),
+                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}),
                 });
             },
             msg = socket.recv() => {

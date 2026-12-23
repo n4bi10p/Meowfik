@@ -3,6 +3,115 @@ use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, process::Stdi
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HELPER: &str = include_str!("../../browser/preview.cjs");
+const FRAME_LIMIT: u64 = 65536;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Click {
+    snapshot: String,
+    button: String,
+    heading: String,
+}
+
+impl Click {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.snapshot.len() == 64 && self.snapshot.bytes().all(|b| b.is_ascii_hexdigit()),
+            "use the current preview snapshot ID"
+        );
+        for label in [&self.button, &self.heading] {
+            ensure!(
+                !label.trim().is_empty()
+                    && label.len() <= 256
+                    && label.trim() == label
+                    && !label.chars().any(char::is_control)
+                    && clean(label) == *label,
+                "preview click requires a short button and heading label on one line"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Snapshot,
+    Verified,
+    Stale,
+    NotActionable,
+    AlreadyVisible,
+    Unmet,
+    Unknown,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Observation {
+    outcome: Outcome,
+    source: String,
+    snapshot: String,
+    text: String,
+}
+
+impl Observation {
+    pub fn display(&self) -> String {
+        format!(
+            "Rendered {} · accessibility snapshot\nSnapshot {}\n{}",
+            clean(&self.source),
+            clean(&self.snapshot),
+            clean(&self.text)
+        )
+    }
+}
+
+pub async fn click(db: &Db, run: &str, worker: &gateway::Worker, action: Click) -> Result<String> {
+    action.validate()?;
+    ensure!(
+        worker.preview_click,
+        "reviewed clicks are unavailable on this worker"
+    );
+    let review = format!(
+        "Click button {:?} once in the registered offline preview.\nVerify a newly visible heading {:?}.\nSnapshot {}",
+        action.button, action.heading, action.snapshot,
+    );
+    db.request(
+        run,
+        json!({"worker":worker.device,"path":"local browser preview","diff":review}),
+    )?;
+    let operation = loop {
+        if let Some(operation) = db.claim(run, store::Claim::Interruptible)? {
+            break operation;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let raw = worker
+        .call_named(operation.clone(), Op::PreviewClick { action })
+        .await?;
+    ensure!(
+        raw.len() <= FRAME_LIMIT as usize,
+        "oversized preview result"
+    );
+    let result: Observation = serde_json::from_str(&raw).context("invalid preview result")?;
+    ensure!(
+        result.outcome != Outcome::Snapshot,
+        "preview did not report the click outcome"
+    );
+    db.applied(run, json!({"operation":operation,"worker":worker.device,"tool":"preview_click",
+        "outcome":result.outcome,"source":result.source,"snapshot":result.snapshot,"sha256":hash(&raw)}))?;
+    match result.outcome {
+        Outcome::Verified => Ok(format!("Click verified\n{}", result.display())),
+        Outcome::Stale => {
+            bail!("preview changed before input; run /preview and review the updated page")
+        }
+        Outcome::NotActionable => bail!("the preview button is missing, ambiguous or unavailable"),
+        Outcome::AlreadyVisible => bail!("the expected heading was visible before input"),
+        Outcome::Unmet => bail!("click delivered; the expected heading was not verified"),
+        Outcome::Unknown => {
+            bail!("click outcome unknown; refresh the preview before trying another action")
+        }
+        Outcome::Snapshot => unreachable!(),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,9 +211,17 @@ impl Browser {
         Ok(config)
     }
 
-    pub async fn preview(&self, root: Arc<workspace::Root>) -> Result<String> {
+    pub async fn render(
+        &self,
+        root: Arc<workspace::Root>,
+        action: Option<&Click>,
+    ) -> Result<Observation> {
+        if let Some(action) = action {
+            action.validate()?;
+        }
         let path = self.html.clone();
         let html = tokio::task::spawn_blocking(move || root.handle(Op::Read { path })).await??;
+        let input = serde_json::to_vec(&json!({"html":html,"source":self.html,"action":action}))?;
         let chromium_dir = self
             .chromium
             .parent()
@@ -185,13 +302,16 @@ impl Browser {
             .stdout
             .take()
             .context("preview output pipe")?
-            .take(8193);
+            .take(FRAME_LIMIT + 1);
         let output = tokio::time::timeout(Duration::from_secs(12), async {
-            stdin.write_all(html.as_bytes()).await?;
+            stdin.write_all(&input).await?;
             drop(stdin);
             let mut output = String::new();
             stdout.read_to_string(&mut output).await?;
-            ensure!(output.len() <= 8192, "preview response exceeds 8 KiB");
+            ensure!(
+                output.len() <= FRAME_LIMIT as usize,
+                "oversized Chromium preview reply"
+            );
             ensure!(
                 child.wait().await?.success(),
                 "isolated preview failed; check Node, Chromium and user namespaces"
@@ -200,10 +320,12 @@ impl Browser {
         })
         .await
         .context("browser preview timed out")??;
-        Ok(format!(
-            "Rendered {} · accessibility snapshot\n{}",
-            clean(&self.html),
-            clean(&output)
-        ))
+        let result: Observation =
+            serde_json::from_str(&output).context("invalid Chromium preview reply")?;
+        ensure!(
+            result.text.len() <= 8192 && result.source == self.html,
+            "invalid preview snapshot"
+        );
+        Ok(result)
     }
 }

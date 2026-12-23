@@ -47,7 +47,7 @@ fn output(c: &mut Command) -> Value {
 
 #[test]
 #[ignore = "requires Node, Chromium, installed browser dependencies, and unprivileged user namespaces"]
-fn isolated_browser_preview_renders_scripts_and_never_fetches_host_resources() {
+fn isolated_browser_preview_checks_freshness_and_verifies_single_click() {
     let state = tempfile::tempdir().unwrap();
     let root = tempfile::Builder::new()
         .prefix("preview-")
@@ -69,7 +69,10 @@ fn isolated_browser_preview_renders_scripts_and_never_fetches_host_resources() {
 <h1 id="title">Before JavaScript</h1>
 <script>document.getElementById('title').textContent = 'Rendered after running JavaScript'</script>
 <img src="http://{}/unexpected.png" alt="Image from the host">
-<button type="button">Download options</button>
+<button type="button" onclick="document.getElementById('count').textContent = 'Downloads opened ' + (++window.opens)">
+Download options</button>
+<h2 id="count"></h2>
+<script>window.opens = 0</script>
 </body></html>
 "#,
             trap.local_addr().unwrap()
@@ -119,13 +122,116 @@ fn isolated_browser_preview_renders_scripts_and_never_fetches_host_resources() {
     assert!(rendered.contains("heading \"Rendered after running JavaScript\""));
     assert!(rendered.contains("button \"Download options\""));
     assert!(!rendered.contains("Before JavaScript"));
+    let elapsed = started.elapsed();
+    let snapshot = rendered
+        .lines()
+        .find_map(|line| line.strip_prefix("Snapshot "))
+        .unwrap();
+    assert_eq!(snapshot.len(), 64);
+    let action = |heading| {
+        format!(
+            "/preview click {}",
+            json!({
+                "snapshot":snapshot,"button":"Download options","heading":heading,
+            })
+        )
+    };
+    let propose = |request: &str, id: &str| {
+        let turn =
+            output(cli().args(["chat", "--worker", worker, "--id", id, "--detach", request]));
+        let run = turn["run"].as_str().unwrap().to_owned();
+        let log = || output(cli().args(["log", "main"]));
+        let mut approval = None;
+        wait(|| {
+            approval = log().as_array().unwrap().iter().find_map(|event| {
+                (event["run"] == run && event["kind"] == "approval").then(|| event["data"].clone())
+            });
+            approval.is_some()
+        });
+        let approval = approval.unwrap();
+        assert!(approval["diff"].as_str().unwrap().contains(snapshot));
+        (run, approval["id"].as_str().unwrap().to_owned())
+    };
+    let terminal = |run: &str, kind: &str| {
+        let mut result = Value::Null;
+        wait(|| {
+            result = output(cli().args(["log", "main"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["run"] == run && event["kind"] == kind)
+                .map(|event| event["data"].clone())
+                .unwrap_or(Value::Null);
+            !result.is_null()
+        });
+        result
+    };
+    let click = action("Downloads opened 1");
+    let (run, approval) = propose(&click, "denied-click");
+    output(cli().args(["deny", &approval]));
+    terminal(&run, "denied");
+    assert!(
+        !output(cli().args(["log", "main"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["run"] == run && event["kind"] == "receipt")
+    );
+
+    let (run, approval) = propose(
+        &action("Rendered after running JavaScript"),
+        "already-visible",
+    );
+    output(cli().args(["approve", &approval]));
+    assert_eq!(terminal(&run, "receipt")["outcome"], "already_visible");
+    terminal(&run, "failed");
+
+    let (run, approval) = propose(&click, "verified-click");
+    output(cli().args(["approve", &approval]));
+    let receipt = terminal(&run, "receipt");
+    assert_eq!(receipt["outcome"], "verified");
+    assert_ne!(receipt["snapshot"], snapshot);
+    let completed = terminal(&run, "completed");
+    assert!(completed.as_str().unwrap().contains("Downloads opened 1"));
+    let retry = output(cli().args([
+        "chat",
+        "--worker",
+        worker,
+        "--id",
+        "verified-click",
+        "--detach",
+        &click,
+    ]));
+    assert_eq!(retry["run"], run);
+    assert_eq!(
+        output(cli().args(["log", "main"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["run"] == run && event["kind"] == "receipt")
+            .count(),
+        1
+    );
+
+    let (run, approval) = propose(&click, "stale-click");
+    let index = root.path().join("index.html");
+    let html = std::fs::read_to_string(&index).unwrap();
+    std::fs::write(
+        &index,
+        html.replace("Rendered after running JavaScript", "New revision"),
+    )
+    .unwrap();
+    output(cli().args(["approve", &approval]));
+    assert_eq!(terminal(&run, "receipt")["outcome"], "stale");
+    terminal(&run, "failed");
+
     assert_eq!(
         trap.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
     eprintln!(
         "Cold isolated browser snapshot via worker and CLI: {:?}",
-        started.elapsed()
+        elapsed
     );
 }
 

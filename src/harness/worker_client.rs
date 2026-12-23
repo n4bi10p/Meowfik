@@ -46,13 +46,14 @@ impl Runtime {
         let root = self.root.descriptor_path().canonicalize()?;
         let workspace = workspace_scope(&root);
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={}&preview_click={}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
             self.checkpoints,
             self.project_instructions,
             self.search,
+            self.browser.is_some(),
             self.browser.is_some(),
         );
         let mut delay = Duration::from_millis(250);
@@ -103,13 +104,19 @@ impl Runtime {
                     let task = self.sandbox.handle(&self.root, &job.op);
                     cancellable(socket, &job.id, task, "workspace check cancelled").await?
                 }
-                Op::Preview => {
+                Op::Preview | Op::PreviewClick { .. } => {
                     let task = async {
-                        self.browser
+                        let browser = self
+                            .browser
                             .as_ref()
-                            .context("browser preview is disabled")?
-                            .preview(self.root.clone())
-                            .await
+                            .context("browser preview is disabled")?;
+                        if let Op::PreviewClick { action } = &job.op {
+                            let result = browser.render(self.root.clone(), Some(action)).await?;
+                            Ok(serde_json::to_string(&result)?)
+                        } else {
+                            let result = browser.render(self.root.clone(), None).await?;
+                            Ok(result.display())
+                        }
                     };
                     cancellable(socket, &job.id, task, "browser preview cancelled").await?
                 }

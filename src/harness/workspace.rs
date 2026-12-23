@@ -24,6 +24,9 @@ pub enum Op {
     },
     Instructions,
     Preview,
+    PreviewClick {
+        action: browser::Click,
+    },
     GitStatus,
     GitDiff {
         path: String,
