@@ -10,6 +10,29 @@ use std::{
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
+pub fn private_state(home: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home)?;
+    use std::os::unix::fs::MetadataExt;
+    let meta = home.symlink_metadata()?;
+    ensure!(
+        meta.is_dir() && meta.mode() & 0o077 == 0,
+        "use a private 0700 MEOWFIK_HOME directory"
+    );
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct FileEffect {
+    pub operation: String,
+    pub worker: String,
+    pub path: String,
+    pub sha256: String,
+    pub received: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Event {
     pub seq: u64,
@@ -63,20 +86,12 @@ fn transition(db: &Connection, id: &str, next: &str, data: Value) -> Result<()> 
 
 impl Db {
     pub fn open(home: &Path) -> Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(home)?;
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            home.symlink_metadata()?.is_dir() && home.metadata()?.mode() & 0o077 == 0,
-            "use a private 0700 MEOWFIK_HOME directory"
-        );
+        private_state(home)?;
         let db = Connection::open(home.join("gateway.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         ensure!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? <= 1,
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? <= 2,
             "unsupported gateway schema"
         );
         db.execute_batch(include_str!("schema.sql"))?;
@@ -329,26 +344,61 @@ impl Db {
             Ok(json!({"run":run,"state":next}))
         })
     }
-    pub fn claim(&self, id: &str) -> Result<bool> {
+    pub fn claim(&self, id: &str, edit: Option<(&str, &str, &str)>) -> Result<Option<String>> {
         self.write(|db| {
-            let (state, expires): (String, u64) =
-                db.query_row("SELECT phase,expiry FROM runs JOIN devices ON devices.id=runs.device WHERE runs.id=?1 AND devices.revoked=0", [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
+            let (state, expires, operation): (String, u64, String) = db.query_row(
+                "SELECT phase,expiry,approval FROM runs JOIN devices ON devices.id=runs.device
+                 WHERE runs.id=?1 AND devices.revoked=0 AND approval IS NOT NULL",
+                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
             ensure!(crate::now() < expires, "approval expired");
-            if state == "approval" {
-                return Ok(false);
-            }
+            if state == "approval" { return Ok(None) }
             ensure!(state == "approved", "run stopped");
-            transition(db, id, "executing", json!("executing reviewed operation"))?;
-            Ok(true)
+            if let Some((worker,path,sha256)) = edit {
+                db.execute(
+                    "INSERT INTO file_effects (operation,run,worker,path,sha256) VALUES (?1,?2,?3,?4,?5)",
+                    params![operation,id,worker,path,sha256],
+                )?;
+            }
+            transition(db,id,"executing",json!({"operation":operation}))?;
+            Ok(Some(operation))
         })
     }
-    pub fn applied(&self, id: &str, receipt: Value) -> Result<()> {
+    pub fn applied(&self, id: &str, operation: Option<&str>, receipt: Value) -> Result<()> {
         self.write(|db| {
             ensure!(phase(db, id)? == "executing", "not executing");
+            if let Some(operation)=operation {
+                ensure!(db.execute("UPDATE file_effects SET received=1 WHERE run=?1 AND operation=?2 AND received=0", params![id,operation])?==1,"file operation missing");
+            }
             emit(db, id, "receipt", &receipt)?;
             db.execute("UPDATE runs SET phase='running' WHERE id=?1", [id])?;
+            Ok(())
+        })
+    }
+    pub fn effects(&self, run: &str) -> Result<Vec<FileEffect>> {
+        self.with(|db| {
+            let mut stmt = db.prepare(
+                "SELECT operation,worker,path,sha256,received FROM file_effects WHERE run=?1 ORDER BY rowid",
+            )?;
+            let rows=stmt.query_map([run],|row|Ok(FileEffect {
+                operation:row.get(0)?, worker:row.get(1)?, path:row.get(2)?,
+                sha256:row.get(3)?, received:row.get(4)?
+            }))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+    pub fn recover_effect(&self, run: &str, effect: &FileEffect) -> Result<()> {
+        self.write(|db| {
+            ensure!(phase(db, run)?=="failed","reconciliation requires a failed run");
+            let updated=db.execute(
+                "UPDATE file_effects SET received=1 WHERE run=?1 AND operation=?2 AND worker=?3 AND sha256=?4 AND received=0",
+                params![run,effect.operation,effect.worker,effect.sha256],
+            )?;
+            if updated==1 {
+                emit(db,run,"recovered_receipt",&json!({
+                    "operation":effect.operation,"path":effect.path,"worker":effect.worker,"sha256":effect.sha256
+                }))?;
+            }
             Ok(())
         })
     }

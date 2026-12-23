@@ -21,10 +21,14 @@ pub struct Worker {
     tx: mpsc::Sender<(Job, oneshot::Sender<Reply>)>,
     pub device: String,
     pub edits: bool,
+    receipts: bool,
 }
 impl Worker {
     pub async fn call(&self, op: Op) -> Result<String> {
-        let id = uuid();
+        self.call_named(uuid(), op).await
+    }
+
+    pub async fn call_named(&self, id: String, op: Op) -> Result<String> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .try_send((Job { id: id.clone(), op }, tx))
@@ -121,6 +125,7 @@ pub async fn serve(
         .route("/v1/threads/{thread}/events", get(events))
         .route("/v1/turns", post(start))
         .route("/v1/decisions/{action}/{id}", post(decision))
+        .route("/v1/runs/{run}/reconcile", post(reconcile))
         .route("/v1/control", get(control))
         .route("/v1/worker", get(worker))
         .layer(DefaultBodyLimit::max(65536))
@@ -221,6 +226,54 @@ async fn decision(
     let user = auth(&s.db, &h, &["operator"])?;
     Ok(Json(s.db.decide(&action, &id, &user.id).map_err(bad)?))
 }
+async fn reconcile(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(run): Param<String>,
+) -> Api<Json<Value>> {
+    auth(&s.db, &h, &["operator"])?;
+    let phase = s.db.state(&run).map_err(bad)?;
+    if phase != "failed" {
+        return Err((
+            StatusCode::CONFLICT,
+            "reconciliation requires a failed run".into(),
+        ));
+    }
+    let effects = s.db.effects(&run).map_err(bad)?;
+    let mut results = Vec::with_capacity(effects.len());
+    for effect in effects {
+        let mut status = if effect.received {
+            "confirmed"
+        } else {
+            "unknown"
+        };
+        if !effect.received {
+            let worker = s
+                .workers
+                .lock()
+                .unwrap()
+                .get(&effect.worker)
+                .cloned()
+                .filter(|w| w.receipts);
+            if let Some(worker) = worker
+                && let Ok(result) = worker
+                    .call(Op::Receipt {
+                        operation: effect.operation.clone(),
+                    })
+                    .await
+                && let Ok(receipts::Lookup::Applied { sha256 }) = serde_json::from_str(&result)
+                && sha256 == effect.sha256
+            {
+                s.db.recover_effect(&run, &effect).map_err(bad)?;
+                status = "confirmed";
+            }
+        }
+        results.push(json!({"operation":effect.operation,"worker":effect.worker,
+            "path":effect.path,"sha256":effect.sha256,"state":status}));
+    }
+    Ok(Json(json!({"run":run,"effects":results})))
+}
+
 #[derive(Deserialize)]
 struct Subscription {
     thread: String,
@@ -268,6 +321,8 @@ async fn stream(mut socket: WebSocket, db: Db, user: Auth, mut q: Subscription) 
 #[derive(Deserialize)]
 struct Grant {
     edits: bool,
+    #[serde(default)]
+    receipts: bool,
 }
 async fn worker(
     State(s): State<Server>,
@@ -278,10 +333,10 @@ async fn worker(
     let user = auth(&s.db, &h, &["worker"])?;
     Ok(ws
         .max_message_size(256 * 1024)
-        .on_upgrade(move |socket| work(socket, s, user, q.edits))
+        .on_upgrade(move |socket| work(socket, s, user, q))
         .into_response())
 }
-async fn work(mut socket: WebSocket, s: Server, user: Auth, edits: bool) {
+async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
     let (tx, mut rx) = mpsc::channel(4);
     let device = user.id;
     {
@@ -294,7 +349,8 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, edits: bool) {
             Worker {
                 device: device.clone(),
                 tx,
-                edits,
+                edits: grant.edits,
+                receipts: grant.receipts,
             },
         );
     }

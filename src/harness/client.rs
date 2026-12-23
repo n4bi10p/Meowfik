@@ -50,6 +50,10 @@ pub enum Action {
     },
     Workers,
     Threads,
+    /// Check the worker journal for edits from an interrupted run.
+    Reconcile {
+        run: String,
+    },
     /// Read the next 128 events as JSON.
     Log {
         #[arg(default_value = "main")]
@@ -245,8 +249,15 @@ impl Client {
             }
         }
     }
-    async fn work(&self, root: workspace::Root, edits: bool) -> Result<()> {
-        let mut socket = self.socket(&format!("worker?edits={edits}")).await?;
+    async fn work(
+        &self,
+        root: workspace::Root,
+        journal: receipts::Journal,
+        edits: bool,
+    ) -> Result<()> {
+        let mut socket = self
+            .socket(&format!("worker?edits={edits}&receipts=true"))
+            .await?;
         eprintln!(
             "Worker connected · {}",
             if edits {
@@ -255,19 +266,16 @@ impl Client {
                 "read only"
             }
         );
-        let mut root = root;
+        let mut worker = (root, journal);
         loop {
             let job: Job = receive(&mut socket).await?;
-            let (returned, result) = tokio::task::spawn_blocking(move || {
-                let r = root.handle(job.op);
-                (root, r)
+            let (returned, reply) = tokio::task::spawn_blocking(move || {
+                let id = job.id.clone();
+                let result = worker.1.handle(&worker.0, job).map_err(|e| e.to_string());
+                (worker, Reply { id, result })
             })
             .await?;
-            root = returned;
-            let reply = Reply {
-                id: job.id,
-                result: result.map_err(|e| e.to_string()),
-            };
+            worker = returned;
             socket
                 .send(Message::Text(serde_json::to_string(&reply)?.into()))
                 .await?;
@@ -318,15 +326,19 @@ pub async fn run(action: Action) -> Result<()> {
                 !path.canonicalize()?.starts_with(root.canonicalize()?),
                 "credential inside workspace"
             );
-            return client
-                .work(
-                    workspace::Root::open(&root, allow_edits, &home)?,
-                    allow_edits,
-                )
-                .await;
+            store::private_state(&home)?;
+            let root = workspace::Root::open(&root, allow_edits, &home)?;
+            let journal = receipts::Journal::open(&home, hash(&client.token))?;
+            return client.work(root, journal, allow_edits).await;
         }
         Action::Workers => client()?.request("workers", None).await?,
         Action::Threads => client()?.request("threads", None).await?,
+        Action::Reconcile { run } => {
+            ensure!(valid(&run), "invalid run id");
+            client()?
+                .request(&format!("runs/{run}/reconcile"), Some(json!({})))
+                .await?
+        }
         Action::Log { thread, after } => {
             ensure!(valid(&thread), "invalid thread");
             client()?

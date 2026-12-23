@@ -147,18 +147,28 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
                 id,
                 json!({"worker":w.device,"path":path,"diff":diff,"base":expected,"target":target}),
             )?;
-            while !db.claim(id)? {
+            let operation = loop {
+                if let Some(operation) = db.claim(id, Some((&w.device, &path, &target)))? {
+                    break operation;
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            };
             let result = w
-                .call(Op::Apply {
-                    path: path.clone(),
-                    expected,
-                    contents,
-                })
+                .call_named(
+                    operation.clone(),
+                    Op::Apply {
+                        path: path.clone(),
+                        expected,
+                        contents,
+                    },
+                )
                 .await?;
             ensure!(result == target, "mismatched file receipt");
-            db.applied(id, json!({"worker":w.device,"path":path,"sha256":target}))?;
+            db.applied(
+                id,
+                Some(&operation),
+                json!({"operation":operation,"worker":w.device,"path":path,"sha256":target}),
+            )?;
             Ok(format!("Updated {path} ({target})"))
         }
     }

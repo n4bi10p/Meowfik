@@ -466,3 +466,148 @@ fn json_attach_replays_only_missed_events_after_restart() {
     drop(follower);
     reader.join().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_write_acknowledgment_is_reconciled_without_redispatch() {
+    use futures_util::{SinkExt, StreamExt};
+    use sha2::{Digest, Sha256};
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+
+    async fn job(socket: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(6), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                Message::Text(data) => return serde_json::from_str(&data).unwrap(),
+                Message::Ping(_) => socket.flush().await.unwrap(),
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+    let state = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cli = || {
+        command(
+            &state.path().join("state"),
+            &format!("http://127.0.0.1:{port}"),
+        )
+    };
+    let start = || launch(cli().args(["serve", "--port", &port.to_string()]));
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    let gateway = start();
+    wait(ready);
+    let file = state.path().join("worker-token");
+    let grant = output(cli().args(["pair", "--role", "worker", "--out"]).arg(&file));
+    let worker = grant["device"].as_str().unwrap();
+    let bearer = std::fs::read_to_string(file).unwrap();
+    let socket = || async {
+        let mut r = format!("ws://127.0.0.1:{port}/v1/worker?edits=true&receipts=true")
+            .into_client_request()
+            .unwrap();
+        r.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", bearer.trim()).parse().unwrap(),
+        );
+        connect_async(r).await.unwrap().0
+    };
+    let mut writer = socket().await;
+    wait(|| output(cli().arg("workers")).to_string().contains(worker));
+    let target = state.path().join("doc");
+    std::fs::write(&target, "before").unwrap();
+    let response = output(cli().args([
+        "chat",
+        "--worker",
+        worker,
+        "--detach",
+        r#"/replace {"path":"doc","old":"before","new":"after"}"#,
+    ]));
+    let run = response["run"].as_str().unwrap();
+    let read = job(&mut writer).await;
+    assert_eq!(read["op"]["op"], "read");
+    writer
+        .send(Message::Text(
+            json!({"id":read["id"],"result":{"Ok":"before"}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let thread = || output(cli().arg("threads"))[0].clone();
+    wait(|| thread()["state"] == "approval");
+    output(cli().args(["approve", thread()["approval"].as_str().unwrap()]));
+    let write = job(&mut writer).await;
+    assert_eq!(write["op"]["op"], "apply");
+    let operation = write["id"].as_str().unwrap();
+    std::fs::write(&target, write["op"]["contents"].as_str().unwrap()).unwrap();
+    drop(gateway);
+    drop(writer);
+    let _restarted = start();
+    wait(ready);
+    assert_eq!(thread()["state"], "failed");
+    assert_eq!(
+        output(cli().args(["reconcile", run]))["effects"][0]["state"],
+        "unknown"
+    );
+
+    let mut journal = socket().await;
+    wait(|| output(cli().arg("workers")).to_string().contains(worker));
+    let check = || {
+        Process(
+            cli()
+                .args(["reconcile", run])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    for (sha, state) in [
+        ("garbled".into(), "unknown"),
+        (format!("{:x}", Sha256::digest(b"after")), "confirmed"),
+    ] {
+        let mut check = check();
+        let query = job(&mut journal).await;
+        assert_eq!(query["op"], json!({"op":"receipt","operation":operation}));
+        let lookup = json!({"state":"applied","sha256":sha}).to_string();
+        journal
+            .send(Message::Text(
+                json!({"id":query["id"],"result":{"Ok":lookup}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut check.0.stdout.take().unwrap(), &mut buf).unwrap();
+        assert!(check.0.wait().unwrap().success());
+        assert_eq!(
+            serde_json::from_str::<Value>(&buf).unwrap()["effects"][0]["state"],
+            state
+        );
+    }
+    assert_eq!(
+        output(cli().args(["reconcile", run]))["effects"][0]["state"],
+        "confirmed"
+    );
+    let events = output(cli().args(["log", "main"]));
+    assert_eq!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "recovered_receipt")
+            .count(),
+        1
+    );
+    assert_eq!(thread()["state"], "failed");
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "after");
+}

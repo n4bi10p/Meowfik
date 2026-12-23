@@ -147,7 +147,7 @@ impl Mcp {
             "cannot safely display MCP arguments"
         );
         db.request(id,json!({"worker":"gateway MCP","path":name,"diff":review,"schema":hash(&definition.to_string())}))?;
-        while !db.claim(id)? {
+        while db.claim(id, None)?.is_none() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let response = timeout(Duration::from_secs(20), async {
@@ -180,7 +180,7 @@ impl Mcp {
             .collect::<Result<Vec<_>>>()?
             .join("\n");
         ensure!(text.len() <= workspace::LIMIT, "oversized MCP result");
-        db.applied(id, json!({"tool":name,"result_sha256":hash(&text)}))?;
+        db.applied(id, None, json!({"tool":name,"result_sha256":hash(&text)}))?;
         Ok(text)
     }
 }

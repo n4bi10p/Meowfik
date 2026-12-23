@@ -11,4 +11,8 @@ CREATE TABLE IF NOT EXISTS events (
  at INTEGER NOT NULL, PRIMARY KEY(thread,seq));
 CREATE INDEX IF NOT EXISTS by_run ON events(run);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory USING fts5(thread UNINDEXED, fact);
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS file_effects (
+ operation TEXT PRIMARY KEY, run TEXT NOT NULL, worker TEXT NOT NULL, path TEXT NOT NULL,
+ sha256 TEXT NOT NULL, received INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS file_effects_by_run ON file_effects(run);
+PRAGMA user_version=2;

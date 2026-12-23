@@ -4,6 +4,7 @@ mod feed;
 mod gateway;
 mod mcp;
 mod providers;
+mod receipts;
 mod store;
 mod terminal;
 mod workspace;

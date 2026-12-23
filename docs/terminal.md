@@ -78,6 +78,7 @@ After approval, repeat the read to verify the content. Use `tui --worker ID --th
 | `log NAME --after N` | Read up to 128 later events as JSON. Use the last sequence as the next cursor. |
 | `attach NAME --after N` | Replay and follow the WebSocket stream. Use `--json` on attach or chat for one event per output line. |
 | `approve ID`, `deny ID` | Decide one approval ID. |
+| `reconcile RUN` | Recover matching receipts for an interrupted file edit without executing a new write. |
 | `cancel RUN` | Stop before execution. An operation already dispatched may finish. |
 | `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |
 
@@ -138,7 +139,8 @@ The server receives a minimal PATH and no inherited model key. **It runs with th
 
 - Workers use directory-relative file descriptors and reject traversal, symlinks, hard-linked files, hidden components and several key extensions. Lists allow 100 visible entries and text files up to 32 KiB. These checks cannot identify every secret. Keep mounts, credentials, shared writable trees and active repositories outside the fixture.
 - Replacements require a unique match, recheck the source hash and use a same-directory rename. An external writer can still race the final check. The rename replaces the inode and may lose metadata such as ACLs. Only ordinary permission bits are copied.
-- A restart fails unfinished turns without retrying side effects. If a receipt is missing, inspect the target before issuing new work. Durable worker-side reconciliation remains open.
+- A restart fails unfinished turns. After reconnecting the original worker, use `meowfik reconcile RUN` to look up file receipts. This queries the worker's private SQLite journal without repeating the edit. A matching hash adds a recovered receipt to the thread while the interrupted turn stays failed. The output is historical evidence, so use `/read` to check current contents.
+- If power fails between the rename and the worker's receipt commit, the result stays unknown. Inspect the file before issuing a new edit. Keep the worker's `MEOWFIK_HOME` and credential across restarts to reuse its journal.
 - The legacy `demo`, `status`, `events` and `send` commands use a separate scripted database. The desktop prototype only understands that demo.
 
 ## Local verification baseline

@@ -64,11 +64,16 @@ fn entry(e: &Event, help_requested: bool) -> Vec<Line<'static>> {
                 format!("  {path}").fg(INK),
             ]))
         }
-        "receipt" => {
+        "receipt" | "recovered_receipt" => {
             let path = field(data, "path");
             let tool = field(data, "tool");
             let target = if path.is_empty() { tool } else { path };
-            out.push(Line::from(format!("  ✓  {target}  ·  receipt recorded")).fg(MINT))
+            let message = if e.kind == "recovered_receipt" {
+                "receipt recovered"
+            } else {
+                "receipt recorded"
+            };
+            out.push(Line::from(format!("  ✓  {target}  ·  {message}")).fg(MINT))
         }
         "failed" if body.starts_with("offline tools only.") => {
             out.push(label("◇", "Chat model offline", GOLD));

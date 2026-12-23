@@ -6,7 +6,9 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Inference setup.** Built-in OpenRouter, OpenAI and DeepSeek presets accept a hidden key prompt or an existing credential. The custom adapter retains its environment configuration and accepts a full endpoint, model and request limits through CLI options. See the [setup guide](docs/terminal.md#model-profile-and-skills).
 
-**Next backend work** covers worker-side receipt recovery, process isolation, Git inspection, cost enforcement and board measurements. Keep shell execution out of the tool registry until the worker can isolate and cancel it.
+**Recovery and streaming.** Terminal subscriptions replay from a cursor, and the original worker can confirm a lost file-edit receipt without repeating the write.
+
+**Next backend work** covers process isolation, Git inspection, cost enforcement and board measurements. Keep shell execution out of the tool registry until the worker can isolate and cancel it.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
 

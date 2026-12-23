@@ -16,6 +16,9 @@ pub enum Op {
     Read {
         path: String,
     },
+    Receipt {
+        operation: String,
+    },
     Apply {
         path: String,
         expected: String,
@@ -113,9 +116,15 @@ impl Root {
             edits,
         })
     }
+    pub fn identity(&self) -> Result<String> {
+        let meta = self.dir.metadata()?;
+        Ok(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+
     pub fn handle(&self, op: Op) -> Result<String> {
         let path = match &op {
             Op::List { path } | Op::Read { path } | Op::Apply { path, .. } => path,
+            Op::Receipt { .. } => bail!("worker receipt lookup requires the journal"),
         };
         ensure!(path.len() <= 1024 && !path.starts_with('/'), "invalid path");
         if matches!(op, Op::List { .. }) {
