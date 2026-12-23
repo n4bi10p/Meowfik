@@ -171,6 +171,11 @@ fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
 }
 
 impl View {
+    pub(super) fn browser_status(&mut self, text: &str) {
+        self.push(message(text, false));
+        self.scroll = 0;
+    }
+
     fn push(&mut self, lines: Vec<Line<'static>>) {
         if lines.is_empty() {
             return;

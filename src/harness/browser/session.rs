@@ -1,0 +1,387 @@
+use super::*;
+use navigation::{Page, PageObservation};
+use std::collections::HashSet;
+use tokio::time::Instant;
+
+const IDLE: Duration = Duration::from_secs(300);
+const LIFETIME: Duration = Duration::from_secs(900);
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlCommand {
+    Snapshot,
+    Take,
+    Handback,
+    Close,
+}
+
+impl ControlCommand {
+    pub fn from_text(verb: &str) -> Option<Self> {
+        match verb {
+            "snapshot" => Some(Self::Snapshot),
+            "take" => Some(Self::Take),
+            "handback" => Some(Self::Handback),
+            "close" => Some(Self::Close),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Control {
+    pub thread: String,
+    pub session: String,
+    pub action: ControlCommand,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    session: String,
+    epoch: u32,
+    action: Click,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionCommand {
+    Control {
+        action: ControlCommand,
+    },
+    AdvisorSnapshot,
+    CheckClick {
+        epoch: u32,
+        action: Click,
+        agent: bool,
+    },
+    Click {
+        epoch: u32,
+        action: Click,
+        agent: bool,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct State {
+    session: String,
+    source: String,
+    epoch: u32,
+    controller: String,
+    observation: PageObservation,
+}
+
+impl State {
+    pub fn display(&self) -> String {
+        format!(
+            "Browser {} · {} control · epoch {}\n{}\nSnapshot {}\n{}",
+            self.session,
+            self.controller,
+            self.epoch,
+            self.source,
+            self.observation.snapshot,
+            clean(&self.observation.text)
+        )
+    }
+}
+
+pub struct LiveSession {
+    pub id: String,
+    thread: String,
+    source: String,
+    page: Page,
+    owner: Option<String>,
+    epoch: u32,
+    started: Instant,
+    active_at: Instant,
+    attempted: HashSet<String>,
+}
+
+impl LiveSession {
+    pub async fn open(browser: &Browser, url: &str, thread: &str) -> Result<(Self, String)> {
+        let (page, observation) = browser.retained_page(url).await?;
+        Self::attach(page, observation, url, thread)
+    }
+
+    pub(super) fn attach(
+        page: Page,
+        observation: PageObservation,
+        url: &str,
+        thread: &str,
+    ) -> Result<(Self, String)> {
+        let now = Instant::now();
+        let session = Self {
+            id: uuid(),
+            thread: thread.into(),
+            source: url.into(),
+            page,
+            owner: None,
+            epoch: 1,
+            started: now,
+            active_at: now,
+            attempted: HashSet::new(),
+        };
+        let reply = session.state(observation)?;
+        Ok((session, reply))
+    }
+
+    pub fn expires(&self) -> Instant {
+        (self.active_at + IDLE).min(self.started + LIFETIME)
+    }
+
+    pub fn expired(&self) -> bool {
+        self.page.is_closed() || Instant::now() >= self.expires()
+    }
+
+    pub fn in_scope(&self, session: &str, thread: &str) -> bool {
+        self.id == session && self.thread == thread && !self.expired()
+    }
+
+    fn operator_access(&self, device: &str) -> Result<()> {
+        ensure!(
+            self.owner.as_deref().is_none_or(|owner| owner == device),
+            "browser control is held by another operator"
+        );
+        Ok(())
+    }
+
+    fn check_controller(&self, device: &str, epoch: u32, agent: bool) -> Result<()> {
+        ensure!(
+            self.epoch == epoch,
+            "browser controller changed; review a fresh snapshot"
+        );
+        if agent {
+            ensure!(self.owner.is_none(), "browser is under operator control");
+        } else {
+            ensure!(
+                self.owner.as_deref() == Some(device),
+                "take browser control before sending operator input"
+            );
+        }
+        Ok(())
+    }
+
+    fn state(&self, observation: PageObservation) -> Result<String> {
+        Ok(serde_json::to_string(&State {
+            session: self.id.clone(),
+            source: self.source.clone(),
+            epoch: self.epoch,
+            controller: if self.owner.is_some() {
+                "operator"
+            } else {
+                "agent"
+            }
+            .into(),
+            observation,
+        })?)
+    }
+
+    pub async fn command(
+        &mut self,
+        device: &str,
+        operation: &str,
+        command: SessionCommand,
+    ) -> Result<String> {
+        let observation = match command {
+            SessionCommand::Control { action } => {
+                self.operator_access(device)?;
+                let observation = self.page.observe(None).await?;
+                match action {
+                    ControlCommand::Take if self.owner.is_none() => {
+                        self.owner = Some(device.to_owned());
+                        self.epoch += 1;
+                    }
+                    ControlCommand::Handback if self.owner.is_some() => {
+                        self.owner = None;
+                        self.epoch += 1;
+                    }
+                    ControlCommand::Close => bail!("use the browser close operation"),
+                    _ => {}
+                }
+                observation
+            }
+            SessionCommand::AdvisorSnapshot => {
+                ensure!(self.owner.is_none(), "browser is under operator control");
+                self.page.observe(None).await?
+            }
+            SessionCommand::CheckClick {
+                epoch,
+                action,
+                agent,
+            } => {
+                self.check_controller(device, epoch, agent)?;
+                action.validate()?;
+                let observation = self.page.observe(None).await?;
+                ensure!(
+                    observation.snapshot == action.snapshot,
+                    "browser page changed; review a fresh snapshot"
+                );
+                observation
+            }
+            SessionCommand::Click {
+                epoch,
+                action,
+                agent,
+            } => {
+                self.check_controller(device, epoch, agent)?;
+                action.validate()?;
+                ensure!(
+                    self.attempted.len() < 64 && self.attempted.insert(operation.into()),
+                    "browser input already dispatched or page input limit reached"
+                );
+                self.page.observe(Some(action)).await?
+            }
+        };
+        self.active_at = Instant::now();
+        self.state(observation)
+    }
+}
+
+fn session_op(thread: &str, device: &str, session: &str, command: SessionCommand) -> Result<Op> {
+    ensure!(
+        valid(thread) && uuid::Uuid::parse_str(session).is_ok(),
+        "invalid browser thread or session ID"
+    );
+    Ok(Op::BrowserSession {
+        thread: thread.into(),
+        device: device.into(),
+        session: session.into(),
+        command,
+    })
+}
+
+pub async fn control(worker: &gateway::Worker, device: &str, request: Control) -> Result<Value> {
+    ensure!(
+        worker.browser_sessions,
+        "retained browser sessions are unavailable on the selected worker"
+    );
+    let raw = worker
+        .call(session_op(
+            &request.thread,
+            device,
+            &request.session,
+            SessionCommand::Control {
+                action: request.action,
+            },
+        )?)
+        .await?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+pub async fn advisor_snapshot(
+    db: &Db,
+    run: &str,
+    worker: &gateway::Worker,
+    session: &str,
+) -> Result<String> {
+    ensure!(
+        worker.browser_sessions,
+        "retained browser sessions are unavailable on the selected worker"
+    );
+    let (device, thread) = db.browser_actor(run)?;
+    let raw = worker
+        .call(session_op(
+            &thread,
+            &device,
+            session,
+            SessionCommand::AdvisorSnapshot,
+        )?)
+        .await?;
+    let state: State = serde_json::from_str(&raw)?;
+    Ok(state.display())
+}
+
+pub async fn open_session(
+    db: &Db,
+    run: &str,
+    worker: &gateway::Worker,
+    request: Open,
+) -> Result<String> {
+    ensure!(
+        worker.browser_sessions,
+        "retained browser sessions are unavailable on the selected worker"
+    );
+    let (_, thread) = db.browser_actor(run)?;
+    let url = navigation::review_destination(worker, &request.url).await?;
+    db.request(run, json!({"worker":worker.device,"path":url.as_str(),"diff":format!(
+        "Keep {} open in isolated Chromium.\nAllow bounded same-origin GET resources, without cookies or credentials.", url
+    )}))?;
+    let operation = navigation::claim(db, run).await?;
+    let raw = worker
+        .call_named(
+            operation.clone(),
+            Op::BrowserOpen {
+                url: url.to_string(),
+                thread,
+            },
+        )
+        .await?;
+    let state: State = serde_json::from_str(&raw).context("invalid retained browser response")?;
+    ensure!(
+        state.source == url.as_str(),
+        "browser opened a different document"
+    );
+    db.applied(run, json!({"operation":operation,"tool":"browser_session_open","session":state.session,"source":state.source,
+        "worker":worker.device,"result_sha256":hash(&raw)}))?;
+    Ok(state.display())
+}
+
+pub async fn click_page(
+    db: &Db,
+    run: &str,
+    worker: &gateway::Worker,
+    input: Input,
+    agent: bool,
+) -> Result<String> {
+    ensure!(
+        worker.browser_sessions,
+        "retained browser sessions are unavailable on the selected worker"
+    );
+    input.action.validate()?;
+    let (device, thread) = db.browser_actor(run)?;
+    let check = SessionCommand::CheckClick {
+        epoch: input.epoch,
+        action: input.action.clone(),
+        agent,
+    };
+    let raw = worker
+        .call(session_op(&thread, &device, &input.session, check)?)
+        .await?;
+    let state: State = serde_json::from_str(&raw)?;
+    let review = format!(
+        "Click button {:?} once on {}.\nVerify a newly visible heading {:?}.\nBrowser {} · epoch {}\nSnapshot {}",
+        input.action.button,
+        state.source,
+        input.action.heading,
+        input.session,
+        input.epoch,
+        input.action.snapshot
+    );
+    db.request(run, json!({"worker":worker.device,"path":state.source,"diff":review,"browser_session":input.session,"browser_epoch":input.epoch,"browser_agent":agent}))?;
+    let operation = navigation::claim(db, run).await?;
+    let command = SessionCommand::Click {
+        epoch: input.epoch,
+        action: input.action,
+        agent,
+    };
+    let raw = worker
+        .call_named(
+            operation.clone(),
+            session_op(&thread, &device, &input.session, command)?,
+        )
+        .await?;
+    let state: State = serde_json::from_str(&raw)?;
+    db.applied(run, json!({"operation":operation,"tool":"browser_click","session":input.session,
+        "worker":worker.device,"outcome":state.observation.outcome,"source":state.source,"result_sha256":hash(&raw)}))?;
+    match state.observation.outcome {
+        Outcome::Verified => Ok(format!("Click verified\n{}", state.display())),
+        Outcome::Stale => bail!("browser page changed before input; inspect a fresh snapshot"),
+        Outcome::AlreadyVisible => {
+            bail!("expected browser heading was already visible before input")
+        }
+        Outcome::NotActionable => bail!("browser button is missing, ambiguous or unavailable"),
+        Outcome::Unmet => bail!("click delivered; the expected browser heading was not verified"),
+        Outcome::Unknown => bail!("browser click outcome unknown; inspect the retained page"),
+        Outcome::Snapshot => bail!("browser returned an observation without an input outcome"),
+    }
+}

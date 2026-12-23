@@ -2,9 +2,15 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use std::collections::BTreeMap;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    sync::{mpsc, oneshot},
+};
 
-const SCRIPT: &str = include_str!("../../../browser/navigate.cjs");
+const SCRIPT: &str = concat!(
+    include_str!("../../../browser/evidence.cjs"),
+    include_str!("../../../browser/navigate.cjs")
+);
 const REQUEST_LIMIT: u32 = 48;
 const RESOURCE_LIMIT: usize = 1024 * 1024;
 const TOTAL_LIMIT: usize = 4 * RESOURCE_LIMIT;
@@ -33,25 +39,11 @@ pub async fn open_page(
         worker.public_browser,
         "public navigation is disabled on the selected worker"
     );
-    let url = web_fetch::parse(&request.url)?;
-    let registered = worker
-        .call(Op::NavigateInspect {
-            url: url.to_string(),
-        })
-        .await?;
-    ensure!(
-        registered == url.as_str(),
-        "worker navigation destination changed"
-    );
+    let url = review_destination(worker, &request.url).await?;
     db.request(run, json!({"worker":worker.device,"path":url.as_str(),"diff":format!(
         "Open {} in isolated Chromium.\nAllow bounded same-origin GET resources, without cookies or credentials.", url
     )}))?;
-    let operation = loop {
-        if let Some(operation) = db.claim(run, store::Claim::Interruptible)? {
-            break operation;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let operation = claim(db, run).await?;
     let raw = worker
         .call_named(
             operation.clone(),
@@ -79,6 +71,32 @@ pub async fn open_page(
     ))
 }
 
+pub(super) async fn review_destination(
+    worker: &gateway::Worker,
+    raw: &str,
+) -> Result<reqwest::Url> {
+    let url = web_fetch::parse(raw)?;
+    let registered = worker
+        .call(Op::NavigateInspect {
+            url: url.to_string(),
+        })
+        .await?;
+    ensure!(
+        registered == url.as_str(),
+        "worker navigation destination changed"
+    );
+    Ok(url)
+}
+
+pub(super) async fn claim(db: &Db, run: &str) -> Result<String> {
+    loop {
+        if let Some(operation) = db.claim(run, store::Claim::Interruptible)? {
+            return Ok(operation);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -92,7 +110,51 @@ struct Request {
 #[serde(untagged)]
 enum Message {
     Resource { request: Request },
-    Snapshot { snapshot: String },
+    Observation { observation: PageObservation },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct PageObservation {
+    pub snapshot: String,
+    pub text: String,
+    pub outcome: Outcome,
+    #[serde(default)]
+    pub resources: u32,
+}
+
+type Reply = oneshot::Sender<Result<PageObservation>>;
+
+struct Input {
+    action: Option<Click>,
+    reply: Reply,
+}
+
+pub(super) struct Page {
+    input: mpsc::Sender<Input>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Page {
+    pub async fn observe(&self, action: Option<Click>) -> Result<PageObservation> {
+        let (reply, received) = oneshot::channel();
+        self.input
+            .try_send(Input { action, reply })
+            .map_err(|_| anyhow::anyhow!("browser page is offline or busy"))?;
+        tokio::time::timeout(Duration::from_secs(7), received)
+            .await
+            .context("browser input deadline exceeded")?
+            .context("browser page disconnected")?
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.input.is_closed()
+    }
 }
 
 #[derive(Serialize)]
@@ -101,7 +163,7 @@ struct Resource {
     bytes: String,
 }
 
-struct Site {
+pub(super) struct Site {
     url: reqwest::Url,
     client: reqwest::Client,
     document: bool,
@@ -110,7 +172,7 @@ struct Site {
 }
 
 impl Site {
-    fn new(url: reqwest::Url, client: reqwest::Client) -> Self {
+    pub(super) fn new(url: reqwest::Url, client: reqwest::Client) -> Self {
         Self {
             url,
             client,
@@ -227,62 +289,100 @@ impl Browser {
         Ok(serde_json::to_string(&snapshot)?)
     }
 
-    async fn navigate_site(&self, mut site: Site) -> Result<Snapshot> {
+    pub(super) async fn retained_page(&self, raw: &str) -> Result<(Page, PageObservation)> {
+        let url = self.origins.validate(raw)?;
+        let client = web_fetch::pinned_client(&url, Duration::from_secs(4)).await?;
+        self.start_page(Site::new(url, client), true).await
+    }
+
+    async fn navigate_site(&self, site: Site) -> Result<Snapshot> {
+        let url = site.url.to_string();
+        let (_page, observation) = self.start_page(site, false).await?;
+        Ok(Snapshot {
+            url,
+            rendered_at: crate::now(),
+            snapshot: observation.text,
+            resources: observation.resources,
+        })
+    }
+
+    pub(super) async fn start_page(
+        &self,
+        mut site: Site,
+        retain: bool,
+    ) -> Result<(Page, PageObservation)> {
         let mut child = self.spawn(SCRIPT, true)?;
         let mut stdin = child.stdin.take().context("browser request pipe")?;
         let mut stdout = BufReader::new(child.stdout.take().context("browser response pipe")?);
-        let initial = json!({"url":site.url.as_str()}).to_string();
-        let snapshot = tokio::time::timeout(Duration::from_secs(10), async {
-            stdin.write_all(initial.as_bytes()).await?;
-            stdin.write_all(b"\n").await?;
-            let mut previous = 0;
-            loop {
+        let (ready, opened) = oneshot::channel();
+        let (input, mut commands) = mpsc::channel::<Input>(1);
+        let task = tokio::spawn(async move {
+            let mut pending = Some(ready);
+            let result: Result<()> = async {
+                send_frame(&mut stdin, &json!({"url":site.url.as_str(),"retain":retain})).await?;
+                let mut previous = 0;
                 let mut line = Vec::new();
-                (&mut stdout)
-                    .take(FRAME_LIMIT + 1)
-                    .read_until(b'\n', &mut line)
-                    .await?;
-                ensure!(
-                    line.len() <= FRAME_LIMIT as usize && line.ends_with(b"\n"),
-                    "Chromium exited or returned an invalid navigation frame"
-                );
-                match serde_json::from_slice::<Message>(&line)? {
-                    Message::Resource { request } => {
-                        ensure!(
-                            request.id == previous + 1 && request.id <= REQUEST_LIMIT,
-                            "invalid browser resource sequence"
-                        );
-                        previous = request.id;
-                        let resource = site.resource(&request).await;
-                        let frame =
-                            serde_json::to_vec(&json!({"id":request.id,"response":resource}))?;
-                        stdin.write_all(&frame).await?;
-                        stdin.write_all(b"\n").await?;
-                    }
-                    Message::Snapshot { snapshot } => {
-                        ensure!(
-                            site.document && snapshot.len() <= 8192,
-                            "invalid public navigation snapshot"
-                        );
-                        drop(stdin);
-                        ensure!(
-                            child.wait().await?.success(),
-                            "isolated Chromium navigation failed"
-                        );
-                        return Ok::<_, anyhow::Error>(snapshot);
+                loop {
+                    let capacity = (FRAME_LIMIT + 1).saturating_sub(line.len() as u64);
+                    let mut reader = (&mut stdout).take(capacity);
+                    tokio::select! {
+                        received=reader.read_until(b'\n', &mut line) => {
+                            received?;
+                            ensure!(line.len() <= FRAME_LIMIT as usize && line.ends_with(b"\n"),
+                                "Chromium exited or returned an invalid navigation frame");
+                            match serde_json::from_slice::<Message>(&line)? {
+                                Message::Resource { request } => {
+                                    ensure!(request.id == previous + 1 && request.id <= REQUEST_LIMIT, "invalid browser resource sequence");
+                                    previous = request.id;
+                                    let resource = site.resource(&request).await;
+                                    send_frame(&mut stdin, &json!({"id":request.id,"response":resource})).await?;
+                                }
+                                Message::Observation { mut observation } => {
+                                    ensure!(site.document && observation.text.len() <= 8192 && observation.snapshot.len() == 64
+                                        && observation.snapshot.bytes().all(|b| b.is_ascii_hexdigit()), "invalid browser observation");
+                                    observation.resources = site.served;
+                                    observation.text = clean(&observation.text);
+                                    let reply = pending.take().context("unsolicited browser observation")?;
+                                    if !retain {
+                                        drop(stdin);
+                                        ensure!(child.wait().await?.success(), "isolated Chromium navigation failed");
+                                        let _ = reply.send(Ok(observation));
+                                        return Ok(());
+                                    }
+                                    let _ = reply.send(Ok(observation));
+                                }
+                            }
+                            line.clear();
+                        }
+                        command=commands.recv(), if pending.is_none()=> {
+                            let Some(command) = command else { return Ok(()) };
+                            if command.reply.is_closed() { continue; }
+                            pending = Some(command.reply);
+                            send_frame(&mut stdin, &json!({"command":{"action":command.action}})).await?;
+                        }
                     }
                 }
+            }.await;
+            if let Some(reply) = pending {
+                let _ = reply.send(Err(result
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("browser page closed"))));
             }
-        })
-        .await
-        .context("isolated Chromium navigation timed out")??;
-        Ok(Snapshot {
-            url: site.url.to_string(),
-            rendered_at: crate::now(),
-            snapshot: clean(&snapshot),
-            resources: site.served,
-        })
+        });
+        let page = Page { input, task };
+        let observation = tokio::time::timeout(Duration::from_secs(10), opened)
+            .await
+            .context("isolated Chromium navigation timed out")?
+            .context("browser page closed before opening")??;
+        Ok((page, observation))
     }
+}
+
+async fn send_frame(pipe: &mut tokio::process::ChildStdin, frame: &Value) -> Result<()> {
+    let mut encoded = serde_json::to_vec(frame)?;
+    encoded.push(b'\n');
+    pipe.write_all(&encoded).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,7 +444,7 @@ mod tests {
         cross_origin.set_nonblocking(true)?;
         let html = format!(
             r#"<!doctype html><html lang="en"><body>
-<h1 id="title">Before script</h1><script src="/page.js" defer></script>
+<h1 id="title">Before script</h1><button id="release">Show Linux</button><script src="/page.js" defer></script>
 <iframe src="/blocked"></iframe><img src="http://{}/blocked">
 </body></html>"#,
             cross_origin.local_addr()?
@@ -359,6 +459,10 @@ mod tests {
                         r#"
 document.getElementById('title').textContent = 'Rendered same-origin script'
 fetch('/blocked', { method: 'POST' }).catch(() => {})
+let clicks = 0
+document.getElementById('release').onclick = () => {
+  document.getElementById('title').textContent = `Linux downloads ${++clicks}`
+}
 "#,
                     )
                 }),
@@ -381,13 +485,149 @@ fetch('/blocked', { method: 'POST' }).catch(() => {})
             chromium: std::env::var("MEOWFIK_TEST_CHROMIUM")?.into(),
         };
         assert!(browser.navigate(url.as_str()).await.is_err());
-        let result = browser.navigate_site(Site::new(url, http()?)).await?;
+        let result = browser
+            .navigate_site(Site::new(url.clone(), http()?))
+            .await?;
         assert!(
             result.snapshot.contains("Rendered same-origin script"),
             "{}",
             result.snapshot
         );
         assert_eq!(result.resources, 2);
+        let (page, initial) = browser
+            .start_page(Site::new(url.clone(), http()?), true)
+            .await?;
+        let before = initial.snapshot.clone();
+        let (mut session, _) = LiveSession::attach(page, initial, url.as_str(), "fixture-thread")?;
+        assert!(session.in_scope(&session.id, "fixture-thread"));
+        assert!(!session.in_scope(&session.id, "other-thread"));
+        let click = Click {
+            snapshot: before.clone(),
+            button: "Show Linux".into(),
+            heading: "Linux downloads 1".into(),
+        };
+        session
+            .command(
+                "operator-a",
+                "check-agent",
+                SessionCommand::CheckClick {
+                    epoch: 1,
+                    action: click.clone(),
+                    agent: true,
+                },
+            )
+            .await?;
+        session
+            .command(
+                "operator-b",
+                "take",
+                SessionCommand::Control {
+                    action: ControlCommand::Take,
+                },
+            )
+            .await?;
+        let stale = session
+            .command(
+                "operator-a",
+                "old-approval",
+                SessionCommand::Click {
+                    epoch: 1,
+                    action: click.clone(),
+                    agent: true,
+                },
+            )
+            .await;
+        assert!(
+            stale
+                .unwrap_err()
+                .to_string()
+                .contains("controller changed")
+        );
+        assert!(
+            session
+                .command(
+                    "operator-a",
+                    "agent-snapshot",
+                    SessionCommand::AdvisorSnapshot
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .command(
+                    "operator-a",
+                    "wrong-operator",
+                    SessionCommand::Click {
+                        epoch: 2,
+                        action: click.clone(),
+                        agent: false
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let changed = session
+            .command(
+                "operator-b",
+                "click-once",
+                SessionCommand::Click {
+                    epoch: 2,
+                    action: click.clone(),
+                    agent: false,
+                },
+            )
+            .await?;
+        let changed: Value = serde_json::from_str(&changed)?;
+        assert_eq!(changed["observation"]["outcome"], "verified");
+        assert_ne!(changed["observation"]["snapshot"], before);
+        assert!(
+            session
+                .command(
+                    "operator-b",
+                    "click-once",
+                    SessionCommand::Click {
+                        epoch: 2,
+                        action: click.clone(),
+                        agent: false
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let stale = session
+            .command(
+                "operator-b",
+                "stale-snapshot",
+                SessionCommand::Click {
+                    epoch: 2,
+                    action: click,
+                    agent: false,
+                },
+            )
+            .await?;
+        let stale: Value = serde_json::from_str(&stale)?;
+        assert_eq!(stale["observation"]["outcome"], "stale");
+        session
+            .command(
+                "operator-b",
+                "handback",
+                SessionCommand::Control {
+                    action: ControlCommand::Handback,
+                },
+            )
+            .await?;
+        let retained = session
+            .command("operator-a", "inspect", SessionCommand::AdvisorSnapshot)
+            .await?;
+        let retained: Value = serde_json::from_str(&retained)?;
+        assert_eq!(retained["epoch"], 3);
+        assert!(
+            retained["observation"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Linux downloads 1")
+        );
         assert_eq!(blocked.load(Ordering::SeqCst), 0);
         assert_eq!(
             cross_origin.accept().unwrap_err().kind(),

@@ -54,7 +54,7 @@ impl Runtime {
             .as_ref()
             .is_some_and(browser::Browser::public_enabled);
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
@@ -101,8 +101,23 @@ impl Runtime {
     }
 
     async fn serve(&self, socket: &mut Socket) -> Result<()> {
+        let mut retained: Option<browser::LiveSession> = None;
         loop {
-            let WorkerFrame::Job(job) = receive(socket).await? else {
+            if retained.as_ref().is_some_and(browser::LiveSession::expired) {
+                retained = None;
+            }
+            let next = if let Some(session) = &retained {
+                tokio::select! {
+                    frame=receive(socket)=>frame?,
+                    _=tokio::time::sleep_until(session.expires())=> {
+                        retained=None;
+                        continue;
+                    }
+                }
+            } else {
+                receive(socket).await?
+            };
+            let WorkerFrame::Job(job) = next else {
                 continue;
             };
             let reply = match &job.op {
@@ -144,6 +159,44 @@ impl Runtime {
                         .and_then(|browser| browser.inspect_navigation(url))
                         .map_err(|error| error.to_string());
                     Reply { id: job.id, result }
+                }
+                Op::BrowserOpen { url, thread } => {
+                    let task = async {
+                        ensure!(
+                            retained.is_none(),
+                            "close the existing retained browser page before opening another"
+                        );
+                        let browser = self.browser.as_ref().context("public browser disabled")?;
+                        let (session, result) =
+                            browser::LiveSession::open(browser, url, thread).await?;
+                        retained = Some(session);
+                        Ok(result)
+                    };
+                    cancellable(socket, &job.id, task, "browser opening cancelled").await?
+                }
+                Op::BrowserSession {
+                    session,
+                    thread,
+                    device,
+                    command,
+                } => {
+                    let task = async {
+                        let page = retained
+                            .as_mut()
+                            .filter(|page| page.in_scope(session, thread))
+                            .context("browser page is offline, expired or outside this thread")?;
+                        if matches!(
+                            command,
+                            browser::SessionCommand::Control {
+                                action: browser::ControlCommand::Close
+                            }
+                        ) {
+                            retained = None;
+                            return Ok(json!({"session":session,"closed":true}).to_string());
+                        }
+                        page.command(device, &job.id, command.clone()).await
+                    };
+                    cancellable(socket, &job.id, task, "browser command cancelled").await?
                 }
                 Op::Instructions => {
                     let result = if self.project_instructions {

@@ -457,6 +457,40 @@ impl Db {
         self.with(|db| Ok(approval_state(db, id)?.0 == "approved"))
     }
 
+    pub fn browser_actor(&self, run: &str) -> Result<(String, String)> {
+        self.with(|db| {
+            db.query_row(
+                "SELECT r.device,r.thread FROM runs r JOIN devices d ON d.id=r.device
+             WHERE r.id=?1 AND r.phase='running' AND d.revoked=0 AND d.role='operator'",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("browser turn stopped or device revoked")
+        })
+    }
+
+    pub fn invalidate_browser_approvals(
+        &self,
+        thread: &str,
+        session: &str,
+        before: Option<u64>,
+    ) -> Result<()> {
+        self.write(|db| {
+            let mut query = db.prepare(
+                "SELECT r.id FROM runs r JOIN events e ON e.run=r.id
+                 WHERE r.thread=?1 AND r.phase IN ('approval','approved') AND e.kind='approval'
+                 AND json_extract(e.data,'$.id')=r.approval AND json_extract(e.data,'$.browser_session')=?2
+                 AND (?3 IS NULL OR json_extract(e.data,'$.browser_epoch')<?3)",
+            )?;
+            let runs = query.query_map(params![thread,session,before], |row| row.get::<_,String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for run in runs {
+                transition(db,&run,"cancelled",json!({"reason":"browser control changed or page closed","session":session}))?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn claim(&self, id: &str, claim: Claim<'_>) -> Result<Option<String>> {
         self.write(|db| {
             let (state,operation)=approval_state(db,id)?;

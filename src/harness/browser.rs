@@ -1,10 +1,18 @@
 use super::*;
 mod navigation;
+mod session;
 pub use navigation::{Open, open_page};
+pub use session::{
+    Control, ControlCommand, LiveSession, SessionCommand, State, advisor_snapshot, click_page,
+    control, open_session,
+};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, process::Stdio, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const HELPER: &str = include_str!("../../browser/preview.cjs");
+const HELPER: &str = concat!(
+    include_str!("../../browser/evidence.cjs"),
+    include_str!("../../browser/preview.cjs")
+);
 const FRAME_LIMIT: u64 = 65536;
 const SCOPE_CHECK: &str = r#"
 set -eu
@@ -23,7 +31,7 @@ test "$((quota * 2))" -le "$((period * 3))"
 exec "$@"
 "#;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Click {
     snapshot: String,

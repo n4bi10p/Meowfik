@@ -33,6 +33,16 @@ pub enum Op {
     NavigateInspect {
         url: String,
     },
+    BrowserOpen {
+        url: String,
+        thread: String,
+    },
+    BrowserSession {
+        session: String,
+        thread: String,
+        device: String,
+        command: browser::SessionCommand,
+    },
     GitStatus,
     GitDiff {
         path: String,

@@ -99,6 +99,16 @@ impl View {
                     return Submit(format!("/cancel {id}"));
                 }
             }
+            (Char('b'), true) if key.kind == KeyEventKind::Press => {
+                if let Some(session) = self
+                    .approval
+                    .as_ref()
+                    .filter(|data| data["browser_agent"] == true)
+                    .and_then(|data| data["browser_session"].as_str())
+                {
+                    return Submit(format!("/browser take {session}"));
+                }
+            }
             _ if self.approval.is_some() => (),
             (Char('u'), true) => edit.set(String::new()),
             (Char('p'), true) if edit.text.is_empty() => edit.set("/".into()),
@@ -294,6 +304,50 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             };
             if view.reconnecting {
                 view.notice = "Wait for the gateway to reconnect".into();
+                continue;
+            }
+            if let Some((action, session)) = text
+                .strip_prefix("/browser ")
+                .and_then(|tail| tail.split_once(' '))
+                .and_then(|(verb, session)| {
+                    browser::ControlCommand::from_text(verb).map(|action| (action, session.trim()))
+                })
+            {
+                let review_worker = view
+                    .approval
+                    .as_ref()
+                    .filter(|data| data["browser_session"] == session)
+                    .and_then(|data| data["worker"].as_str());
+                let Some(target) = review_worker.or(worker.as_deref()) else {
+                    view.notice = "Select the retained browser worker".into();
+                    continue;
+                };
+                match client
+                    .browser(
+                        target,
+                        browser::Control {
+                            action,
+                            session: session.into(),
+                            thread: thread.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        if result["closed"] == true {
+                            view.browser_status("Browser page closed.");
+                        } else {
+                            match serde_json::from_value::<browser::State>(result) {
+                                Ok(state) => view.browser_status(&state.display()),
+                                Err(_) => view.notice = "Invalid browser control reply".into(),
+                            }
+                        }
+                        if key.code == KeyCode::Enter {
+                            view.editor.set(String::new());
+                        }
+                    }
+                    Err(error) => view.notice = clean(&error.to_string()),
+                }
                 continue;
             }
             let decision = text

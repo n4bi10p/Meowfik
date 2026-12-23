@@ -46,6 +46,304 @@ fn output(c: &mut Command) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_takeover_cancels_a_pending_agent_click_across_operator_devices() {
+    use axum::{Json, Router, routing::post};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+
+    type Wire = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+    async fn receive(socket: &mut Wire) -> Value {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(7), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match frame {
+                Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                Message::Ping(_) => socket.flush().await.unwrap(),
+                frame => panic!("unexpected worker frame: {frame:?}"),
+            }
+        }
+    }
+    async fn reply(socket: &mut Wire, job: &Value, value: String) {
+        socket
+            .send(Message::Text(
+                json!({"id":job["id"],"result":{"Ok":value}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    let session = "f5188337-ca7f-4d73-aa0e-1a8a02344da6";
+    let source = "https://example.org/release";
+    let snapshot = "a".repeat(64);
+    let request = |epoch| json!({"session":session,"epoch":epoch,"action":{"snapshot":snapshot,"button":"Show Linux","heading":"Linux downloads"}});
+    let model_input = request(1).to_string();
+    let fake = Router::new().route("/model", post(move |Json(body): Json<Value>| {
+        let model_input = model_input.clone();
+        async move {
+            assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "browser_click"));
+            format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fixture-click","function":{"name":"browser_click","arguments":model_input}}]},"finish_reason":"tool_calls"}]}))
+        }
+    }));
+    let model = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/model", model.local_addr().unwrap());
+    let model = tokio::spawn(async move { axum::serve(model, fake).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let _server = launch(cli().args([
+        "serve",
+        "--port",
+        &port.to_string(),
+        "--endpoint",
+        &endpoint,
+        "--model",
+        "fixture",
+        "--no-api-key",
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker.token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker = grant["device"].as_str().unwrap().to_owned();
+    let operator_token = state.path().join("operator.token");
+    let operator = output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&operator_token),
+    );
+    let bearer = std::fs::read_to_string(token).unwrap();
+    let connect = || async {
+        let mut request = format!(
+            "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true"
+        )
+        .into_client_request()
+        .unwrap();
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {}", bearer.trim()).parse().unwrap(),
+        );
+        connect_async(request).await.unwrap().0
+    };
+    let mut wire = connect().await;
+    wait(|| {
+        output(cli().arg("workers"))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["device"] == worker && w["browser_sessions"] == true)
+    });
+    let report = |controller: &str, epoch, outcome, text: &str| {
+        json!({
+            "session":session,"source":source,"controller":controller,"epoch":epoch,
+            "observation":{"snapshot":snapshot,"text":text,"outcome":outcome,"resources":1}
+        })
+    };
+
+    let first = output(cli().args([
+        "chat",
+        "--thread",
+        "work",
+        "--worker",
+        &worker,
+        "--detach",
+        &format!("/browser open {source}"),
+    ]));
+    let job = receive(&mut wire).await;
+    assert_eq!(job["op"]["op"], "navigateinspect");
+    reply(&mut wire, &job, source.into()).await;
+    let approval = |run: &str| {
+        let mut approval = None;
+        wait(|| {
+            approval = output(cli().args(["log", "work"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["run"] == run && event["kind"] == "approval")
+                .and_then(|event| event["data"]["id"].as_str())
+                .map(str::to_owned);
+            approval.is_some()
+        });
+        approval.unwrap()
+    };
+    let finished = |run: &str, kind: &str| {
+        wait(|| {
+            output(cli().args(["log", "work"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["run"] == run && event["kind"] == kind)
+        });
+    };
+    let run = first["run"].as_str().unwrap();
+    output(cli().args(["approve", &approval(run)]));
+    let opened = receive(&mut wire).await;
+    assert_eq!(opened["op"]["op"], "browseropen");
+    reply(
+        &mut wire,
+        &opened,
+        report("agent", 1, "snapshot", "Show Linux").to_string(),
+    )
+    .await;
+    finished(run, "completed");
+
+    let agent = output(cli().args([
+        "chat",
+        "--thread",
+        "work",
+        "--worker",
+        &worker,
+        "--detach",
+        "Find a download",
+    ]));
+    let run = agent["run"].as_str().unwrap();
+    let preflight = receive(&mut wire).await;
+    assert_eq!(preflight["op"]["command"]["method"], "check_click");
+    assert_eq!(preflight["op"]["command"]["agent"], true);
+    reply(
+        &mut wire,
+        &preflight,
+        report("agent", 1, "snapshot", "Show Linux").to_string(),
+    )
+    .await;
+    let stale = approval(run);
+    let mut takeover = cli();
+    takeover.env("MEOWFIK_TOKEN_FILE", &operator_token).args([
+        "browser", "take", session, "--thread", "work", "--worker", &worker,
+    ]);
+    let takeover = tokio::task::spawn_blocking(move || output(&mut takeover));
+    let taken = receive(&mut wire).await;
+    assert_eq!(taken["op"]["command"]["action"], "take");
+    assert_eq!(taken["op"]["device"], operator["device"]);
+    reply(
+        &mut wire,
+        &taken,
+        report("operator", 2, "snapshot", "Show Linux").to_string(),
+    )
+    .await;
+    assert_eq!(takeover.await.unwrap()["epoch"], 2);
+    finished(run, "cancelled");
+    assert!(
+        !cli()
+            .args(["approve", &stale])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let input = format!("/browser click {}", request(2));
+    let submit = |id: &str, input: &str| {
+        output(cli().env("MEOWFIK_TOKEN_FILE", &operator_token).args([
+            "chat", "--thread", "work", "--worker", &worker, "--id", id, "--detach", input,
+        ]))
+    };
+    let click = submit("operator-click", &input);
+    let run = click["run"].as_str().unwrap();
+    let check = receive(&mut wire).await;
+    assert_eq!(check["op"]["command"]["method"], "check_click");
+    assert_eq!(check["op"]["command"]["agent"], false);
+    reply(
+        &mut wire,
+        &check,
+        report("operator", 2, "snapshot", "Show Linux").to_string(),
+    )
+    .await;
+    let approved = approval(run);
+    output(cli().args(["approve", &approved]));
+    let action = receive(&mut wire).await;
+    assert_eq!(action["id"], approved);
+    assert_eq!(action["op"]["command"]["method"], "click");
+    reply(
+        &mut wire,
+        &action,
+        report("operator", 2, "verified", "Linux downloads").to_string(),
+    )
+    .await;
+    finished(run, "completed");
+    assert_eq!(submit("operator-click", &input)["run"], run);
+    let events = output(cli().args(["log", "work"]));
+    assert_eq!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "receipt" && e["data"]["operation"] == approved)
+            .count(),
+        1
+    );
+    assert!(
+        output(cli().args(["log", "work"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["run"] == agent["run"] && e["kind"] == "cancelled")
+    );
+
+    let mut different = request(2);
+    different["action"]["heading"] = json!("ARM64 details");
+    let different = format!("/browser click {different}");
+    let uncertain = submit("lost-click", &different);
+    let run = uncertain["run"].as_str().unwrap();
+    let check = receive(&mut wire).await;
+    assert_eq!(check["op"]["command"]["method"], "check_click");
+    reply(
+        &mut wire,
+        &check,
+        report("operator", 2, "snapshot", "Show ARM64").to_string(),
+    )
+    .await;
+    let approved = approval(run);
+    output(cli().args(["approve", &approved]));
+    let in_flight = receive(&mut wire).await;
+    assert_eq!(in_flight["id"], approved);
+    assert_eq!(in_flight["op"]["command"]["method"], "click");
+    drop(wire);
+    finished(run, "failed");
+    let events = output(cli().args(["log", "work"]));
+    assert!(events.as_array().unwrap().iter().any(|event| {
+        event["run"] == run
+            && event["kind"] == "failed"
+            && event["data"]
+                .as_str()
+                .is_some_and(|text| text.contains("outcome uncertain"))
+    }));
+    wait(|| output(cli().arg("workers")).as_array().unwrap().is_empty());
+    let mut wire = connect().await;
+    assert_eq!(submit("lost-click", &different)["run"], run);
+    let next = tokio::time::timeout(Duration::from_millis(400), async {
+        while let Some(Ok(frame)) = wire.next().await {
+            if let Message::Text(data) = frame {
+                return data.to_string();
+            }
+            wire.flush().await.unwrap();
+        }
+        panic!("reconnected browser worker closed unexpectedly")
+    })
+    .await;
+    assert!(
+        next.is_err(),
+        "browser operation replayed after disconnect: {next:?}"
+    );
+    model.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_search_reviews_exact_query_and_passes_unvisited_model_results() {
     use axum::{
         Json, Router,

@@ -30,6 +30,7 @@ pub struct Worker {
     pub preview: bool,
     pub preview_click: bool,
     pub public_browser: bool,
+    pub browser_sessions: bool,
     workspace: Option<String>,
 }
 impl Worker {
@@ -189,6 +190,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/threads/{thread}/events", get(events))
         .route("/v1/threads/{thread}/goals", get(goals))
         .route("/v1/turns", post(start))
+        .route("/v1/browser/{worker}/control", post(browser_control))
         .route("/v1/decisions/{action}/{id}", post(decision))
         .route("/v1/runs/{run}/reconcile", post(reconcile))
         .route("/v1/acp/sessions", post(acp_new))
@@ -250,7 +252,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -321,6 +323,42 @@ async fn decision(
 ) -> Api<Json<Value>> {
     let user = auth(&s.db, &h, &["operator"])?;
     Ok(Json(s.db.decide(&action, &id, &user.id).map_err(bad)?))
+}
+async fn browser_control(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(worker): Param<String>,
+    Json(request): Json<browser::Control>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let worker = s
+        .workers
+        .lock()
+        .unwrap()
+        .get(&worker)
+        .cloned()
+        .ok_or((StatusCode::CONFLICT, "browser worker is offline".into()))?;
+    let thread = request.thread.clone();
+    let session = request.session.clone();
+    let action = request.action;
+    let state = browser::control(&worker, &user.id, request)
+        .await
+        .map_err(bad)?;
+    match action {
+        browser::ControlCommand::Close => {
+            s.db.invalidate_browser_approvals(&thread, &session, None)
+                .map_err(bad)?
+        }
+        browser::ControlCommand::Take | browser::ControlCommand::Handback => {
+            let epoch = state["epoch"]
+                .as_u64()
+                .ok_or((StatusCode::BAD_GATEWAY, "invalid browser controller".into()))?;
+            s.db.invalidate_browser_approvals(&thread, &session, Some(epoch))
+                .map_err(bad)?;
+        }
+        browser::ControlCommand::Snapshot => {}
+    }
+    Ok(Json(state))
 }
 async fn acp_new(
     State(s): State<Server>,
@@ -475,6 +513,8 @@ struct Grant {
     preview_click: bool,
     #[serde(default)]
     public_browser: bool,
+    #[serde(default)]
+    browser_sessions: bool,
     workspace: Option<String>,
 }
 async fn worker(
@@ -512,6 +552,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 preview: grant.preview,
                 preview_click: grant.preview && grant.preview_click,
                 public_browser: grant.public_browser,
+                browser_sessions: grant.public_browser && grant.browser_sessions,
                 workspace: grant.workspace,
             },
         );
@@ -553,7 +594,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 pending = Some(Pending {
                     id:job.id,
                     reply,
-                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}|Op::Navigate{..}),
+                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}|Op::Navigate{..}|Op::BrowserOpen{..}|Op::BrowserSession{..}),
                 });
             },
             msg = socket.recv() => {

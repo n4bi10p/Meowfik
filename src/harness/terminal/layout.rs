@@ -89,6 +89,16 @@ impl View {
             let y = area.y + area.height / 2;
             let hint = if f.area().width < 48 || f.area().height < 12 {
                 Line::from("Resize to 48 × 12 to approve").fg(GOLD)
+            } else if self
+                .approval
+                .as_ref()
+                .is_some_and(|data| data["browser_agent"] == true)
+            {
+                keys(&[
+                    ("ctrl+y", "approve once"),
+                    ("ctrl+d", "deny"),
+                    ("ctrl+b", "take control"),
+                ])
             } else {
                 keys(&[("ctrl+y", "approve once"), ("ctrl+d", "deny")])
             };

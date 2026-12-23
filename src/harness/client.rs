@@ -122,6 +122,16 @@ pub enum Action {
     Cancel {
         run: String,
     },
+    /// Inspect, take control of, return, or close a retained browser page.
+    Browser {
+        #[arg(value_enum)]
+        action: browser::ControlCommand,
+        session: String,
+        #[arg(long)]
+        worker: String,
+        #[arg(long, default_value = "main")]
+        thread: String,
+    },
     /// Run the Agent Client Protocol v1 bridge on stdin and stdout.
     Acp {
         /// The one working directory this bridge may open.
@@ -201,6 +211,14 @@ impl Client {
     }
     pub async fn workers(&self) -> Result<Value> {
         self.request("workers", None).await
+    }
+    pub async fn browser(&self, worker: &str, control: browser::Control) -> Result<Value> {
+        ensure!(valid(worker), "invalid browser worker ID");
+        self.request(
+            &format!("browser/{worker}/control"),
+            Some(serde_json::to_value(control)?),
+        )
+        .await
     }
     pub async fn session(&self) -> Result<Value> {
         self.request("session", None).await
@@ -365,6 +383,23 @@ pub async fn run(action: Action) -> Result<()> {
             .await;
         }
         Action::Workers => client()?.workers().await?,
+        Action::Browser {
+            action,
+            session,
+            worker,
+            thread,
+        } => {
+            client()?
+                .browser(
+                    &worker,
+                    browser::Control {
+                        action,
+                        session,
+                        thread,
+                    },
+                )
+                .await?
+        }
         Action::Threads => client()?.threads().await?,
         Action::Goals { thread, before } => {
             ensure!(valid(&thread), "invalid thread");

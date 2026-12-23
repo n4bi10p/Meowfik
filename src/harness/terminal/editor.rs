@@ -22,6 +22,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/fetch", "Review a public HTTPS page read"),
     ("/websearch", "Review a public search query"),
     ("/browse", "Review a public page in worker Chromium"),
+    ("/browser", "Open or control a retained Chromium page"),
     ("/preview", "Render the worker's registered HTML preview"),
     ("/check", "Review and run the worker check"),
     ("/skills", "List installed skills"),
@@ -67,6 +68,9 @@ impl Editor {
             "/fetch" => "/fetch <HTTPS page on a configured origin>",
             "/websearch" => "/websearch <public search query>",
             "/browse" => "/browse <HTTPS page on a configured worker origin>",
+            "/browser" => {
+                "/browser open URL | snapshot SESSION | take SESSION | handback SESSION | click JSON | close SESSION"
+            }
             "/preview" => {
                 "/preview | /preview click {\"snapshot\":\"ID\",\"button\":\"NAME\",\"heading\":\"RESULT\"}"
             }
