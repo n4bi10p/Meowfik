@@ -24,14 +24,25 @@ pub fn private_state(home: &Path) -> Result<()> {
     Ok(())
 }
 
+pub struct EditIntent<'a> {
+    pub path: &'a str,
+    pub sha256: &'a str,
+}
 pub enum Claim<'a> {
-    Edit {
+    Edits {
         worker: &'a str,
-        path: &'a str,
-        sha256: &'a str,
+        edits: &'a [EditIntent<'a>],
     },
     Check,
     Mcp,
+}
+
+pub fn edit_operation(approval: &str, index: usize) -> String {
+    if index == 0 {
+        approval.to_owned()
+    } else {
+        format!("{approval}-{index}")
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -89,6 +100,21 @@ fn emit(db: &Connection, id: &str, kind: &str, data: &Value) -> Result<()> {
 fn phase(db: &Connection, id: &str) -> Result<String> {
     Ok(db.query_row("SELECT phase FROM runs WHERE id=?1", [id], |r| r.get(0))?)
 }
+fn approval_state(db: &Connection, id: &str) -> Result<(String, String)> {
+    let (state, expires, operation): (String, u64, String) = db.query_row(
+        "SELECT phase,expiry,approval FROM runs JOIN devices ON devices.id=runs.device
+         WHERE runs.id=?1 AND devices.revoked=0 AND approval IS NOT NULL",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    ensure!(crate::now() < expires, "approval expired");
+    ensure!(
+        matches!(state.as_str(), "approval" | "approved"),
+        "run stopped"
+    );
+    Ok((state, operation))
+}
+
 fn transition(db: &Connection, id: &str, next: &str, data: Value) -> Result<()> {
     db.execute("UPDATE runs SET phase=?2 WHERE id=?1", params![id, next])?;
     emit(db, id, next, &data)
@@ -371,32 +397,48 @@ impl Db {
             Ok(json!({"run":run,"state":next}))
         })
     }
+    pub fn approval_ready(&self, id: &str) -> Result<bool> {
+        self.with(|db| Ok(approval_state(db, id)?.0 == "approved"))
+    }
+
     pub fn claim(&self, id: &str, claim: Claim<'_>) -> Result<Option<String>> {
         self.write(|db| {
-            let (state, expires, operation): (String, u64, String) = db.query_row(
-                "SELECT phase,expiry,approval FROM runs JOIN devices ON devices.id=runs.device
-                 WHERE runs.id=?1 AND devices.revoked=0 AND approval IS NOT NULL",
-                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            ensure!(crate::now() < expires, "approval expired");
-            if state == "approval" { return Ok(None) }
-            ensure!(state == "approved", "run stopped");
-            if let Claim::Edit { worker,path,sha256 } = claim {
-                db.execute(
-                    "INSERT INTO file_effects (operation,run,worker,path,sha256) VALUES (?1,?2,?3,?4,?5)",
-                    params![operation,id,worker,path,sha256],
-                )?;
+            let (state,operation)=approval_state(db,id)?;
+            if state=="approval" {return Ok(None)}
+            if let Claim::Edits {worker,edits} = claim {
+                for (index,edit) in edits.iter().enumerate(){
+                    db.execute(
+                        "INSERT INTO file_effects (operation,run,worker,path,sha256) VALUES (?1,?2,?3,?4,?5)",
+                        params![edit_operation(&operation,index),id,worker,edit.path,edit.sha256],
+                    )?;
+                }
             }
             transition(db,id,"executing",json!({"operation":operation,"cancellable":matches!(claim,Claim::Check)}))?;
             Ok(Some(operation))
         })
     }
-    pub fn applied(&self, id: &str, operation: Option<&str>, receipt: Value) -> Result<()> {
+    pub fn edit_applied(
+        &self,
+        id: &str,
+        operation: &str,
+        finished: bool,
+        receipt: Value,
+    ) -> Result<()> {
+        self.write(|db| {
+            ensure!(phase(db,id)?=="executing","not executing");
+            ensure!(db.execute("UPDATE file_effects SET received=1 WHERE run=?1 AND operation=?2 AND received=0",
+                params![id,operation])?==1,"file operation missing");
+            emit(db,id,"receipt",&receipt)?;
+            if finished {
+                db.execute("UPDATE runs SET phase='running' WHERE id=?1",[id])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn applied(&self, id: &str, receipt: Value) -> Result<()> {
         self.write(|db| {
             ensure!(phase(db, id)? == "executing", "not executing");
-            if let Some(operation)=operation {
-                ensure!(db.execute("UPDATE file_effects SET received=1 WHERE run=?1 AND operation=?2 AND received=0", params![id,operation])?==1,"file operation missing");
-            }
             emit(db, id, "receipt", &receipt)?;
             db.execute("UPDATE runs SET phase='running' WHERE id=?1", [id])?;
             Ok(())

@@ -1126,3 +1126,90 @@ fn reviewed_undo_survives_worker_restart_and_protects_later_edits() {
         "keep my local work"
     );
 }
+
+#[test]
+fn patch_checks_every_file_before_writing_and_records_separate_receipts() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("patch-fixture-")
+        .tempdir()
+        .unwrap();
+    let left = root.path().join("left.txt");
+    let right = root.path().join("right.txt");
+    std::fs::write(&left, "left before").unwrap();
+    std::fs::write(&right, "right before").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port.to_string()]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker = grant["device"].as_str().unwrap();
+    let _worker = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--allow-edits", "--root"])
+            .arg(root.path()),
+    );
+    wait(|| output(cli().arg("workers")).to_string().contains(worker));
+    let patch = format!(
+        "/patch {}",
+        json!([
+            {"path":"left.txt","old":"before","new":"after"},
+            {"path":"right.txt","old":"before","new":"after"}
+        ])
+    );
+    let thread = || output(cli().arg("threads"))[0].clone();
+    let review = || {
+        output(cli().args(["chat", "--detach", "--worker", worker, &patch]));
+        wait(|| thread()["state"] == "approval");
+        thread()["approval"].as_str().unwrap().to_owned()
+    };
+    let stale = review();
+    std::fs::write(&right, "edited externally").unwrap();
+    output(cli().args(["approve", &stale]));
+    wait(|| thread()["state"] == "failed");
+    assert_eq!(std::fs::read_to_string(&left).unwrap(), "left before");
+    assert_eq!(
+        std::fs::read_to_string(&right).unwrap(),
+        "edited externally"
+    );
+    let failure = output(cli().args(["log", "main"]));
+    assert!(failure.as_array().unwrap().iter().any(|e| {
+        e["kind"] == "failed"
+            && e["data"]
+                .as_str()
+                .unwrap()
+                .contains("patch stopped before writing")
+    }));
+
+    std::fs::write(&right, "right before").unwrap();
+    let fresh = review();
+    output(cli().args(["approve", &fresh]));
+    wait(|| thread()["state"] == "completed");
+    assert_eq!(std::fs::read_to_string(left).unwrap(), "left after");
+    assert_eq!(std::fs::read_to_string(right).unwrap(), "right after");
+    let events = output(cli().args(["log", "main"]));
+    let receipts = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "receipt")
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["data"]["path"], "left.txt");
+    assert_eq!(receipts[1]["data"]["path"], "right.txt");
+    assert_ne!(
+        receipts[0]["data"]["operation"],
+        receipts[1]["data"]["operation"]
+    );
+}

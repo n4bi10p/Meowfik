@@ -16,7 +16,9 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Migration preserves facts from earlier gateways.
 
-**Next backend work** covers patch sets, provider-side currency limits and board measurements.
+**Patch sets.** An operator can review up to four file replacements at once. The gateway preflights every base version and records one receipt per applied file.
+
+**Next backend work** covers extending workspace checks, provider-side currency limits and board measurements.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
 

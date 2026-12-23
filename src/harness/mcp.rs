@@ -180,7 +180,7 @@ impl Mcp {
             .collect::<Result<Vec<_>>>()?
             .join("\n");
         ensure!(text.len() <= workspace::LIMIT, "oversized MCP result");
-        db.applied(id, None, json!({"tool":name,"result_sha256":hash(&text)}))?;
+        db.applied(id, json!({"tool":name,"result_sha256":hash(&text)}))?;
         Ok(text)
     }
 }

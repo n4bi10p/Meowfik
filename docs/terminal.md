@@ -83,6 +83,12 @@ After approval, repeat the read to verify the content. Use `tui --worker ID --th
 | `cancel RUN` | Stop inference, a pending operation, or a running sandbox check. An edit already dispatched may finish. |
 | `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |
 
+## Review a patch set
+
+Use `/patch` with a JSON array of up to four `{"path","old","new"}` replacements, one per existing text file. Meowfik requests one approval showing every diff and checks every base version after approval, before the first write. The worker also checks each file again as it applies the edits. A file receipt is recorded separately for each successful write.
+
+Files are applied in order. If a concurrent change or failure stops a patch after some writes, inspect the recorded receipts and reconcile the interrupted run before deciding what to restore. A later failure can leave earlier files updated.
+
 ## Review a rollback
 
 Start the worker with `--allow-edits --checkpoints` to keep up to 20 pre-edit text snapshots per worker credential in its private SQLite journal. These snapshots contain file contents. Keep the worker state directory private and outside the shared workspace.

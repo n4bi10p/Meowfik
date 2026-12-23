@@ -1,6 +1,7 @@
 mod acp;
 mod agent;
 mod client;
+mod edits;
 mod feed;
 mod gateway;
 mod mcp;

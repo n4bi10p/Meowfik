@@ -67,10 +67,9 @@ enum Tool {
     Read {
         path: String,
     },
-    Replace {
-        path: String,
-        old: String,
-        new: String,
+    Replace(edits::Replacement),
+    Patch {
+        replacements: Vec<edits::Replacement>,
     },
     GitStatus {},
     GitDiff {
@@ -133,6 +132,17 @@ fn tools(worker: &Worker) -> Vec<Value> {
         tools.push(json!({"type":"function","function":{"name":name,"description":description,
  "parameters":{"type":"object","required":fields,"additionalProperties":false,"properties":props}}}));
     }
+    if worker.edits {
+        tools.push(json!({"type":"function","function":{
+            "name":"patch","description":"Request one review for exact substitutions in two to four files.",
+            "parameters":{"type":"object","required":["replacements"],"additionalProperties":false,"properties":{
+                "replacements":{"type":"array","minItems":2,"maxItems":4,"items":{
+                    "type":"object","required":["path","old","new"],"additionalProperties":false,
+                    "properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}}
+                }}
+            }}
+        }}));
+    }
     tools
 }
 
@@ -140,7 +150,8 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
     let (name, path) = match &tool {
         Tool::List { path } => ("list", path.as_str()),
         Tool::Read { path } => ("read", path.as_str()),
-        Tool::Replace { path, .. } => ("replace", path.as_str()),
+        Tool::Replace(replacement) => ("replace", replacement.path.as_str()),
+        Tool::Patch { .. } => ("patch", "."),
         Tool::GitStatus {} => ("git status", "."),
         Tool::GitDiff { path } | Tool::GitStaged { path } => ("git diff", path.as_str()),
         Tool::Check {} => ("check", "."),
@@ -166,115 +177,9 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
             .await
         }
         Tool::Check {} => run_check(db, id, w).await,
-        Tool::Replace { path, old, new } => {
-            ensure!(w.edits, "worker is read-only");
-            let before = w.call(Op::Read { path: path.clone() }).await?;
-            ensure!(
-                !old.is_empty()
-                    && old != new
-                    && before.find(&old).is_some()
-                    && before.find(&old) == before.rfind(&old),
-                "expected one distinct, non-empty match"
-            );
-            let contents = before.replacen(&old, &new, 1);
-            review_edit(db, id, w, path, before, contents).await
-        }
+        Tool::Replace(replacement) => edits::replace(db, id, w, vec![replacement]).await,
+        Tool::Patch { replacements } => edits::replace(db, id, w, replacements).await,
     }
-}
-
-async fn review_edit(
-    db: &Db,
-    id: &str,
-    worker: &Worker,
-    path: String,
-    before: String,
-    contents: String,
-) -> Result<String> {
-    ensure!(worker.edits, "worker is read-only");
-    ensure!(
-        contents != before && contents.len() <= workspace::LIMIT && !contents.contains('\0'),
-        "invalid or oversized result"
-    );
-    ensure!(
-        clean(&before) == before && clean(&contents) == contents && clean(&path) == path,
-        "control characters prevent safe review"
-    );
-    let diff = similar::TextDiff::configure()
-        .timeout(Duration::from_millis(100))
-        .diff_lines(&before, &contents)
-        .unified_diff()
-        .header("before", "after")
-        .to_string();
-    let expected = hash(&before);
-    let target = hash(&contents);
-    db.request(
-        id,
-        json!({"worker":worker.device,"path":path,"diff":diff,"base":expected,"target":target}),
-    )?;
-    let operation = loop {
-        if let Some(operation) = db.claim(
-            id,
-            store::Claim::Edit {
-                worker: &worker.device,
-                path: &path,
-                sha256: &target,
-            },
-        )? {
-            break operation;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let result = worker
-        .call_named(
-            operation.clone(),
-            Op::Apply {
-                path: path.clone(),
-                expected,
-                contents,
-            },
-        )
-        .await?;
-    ensure!(result == target, "mismatched file receipt");
-    db.applied(
-        id,
-        Some(&operation),
-        json!({"operation":operation,"worker":worker.device,"path":path,"sha256":target}),
-    )?;
-    Ok(format!("Updated {path} ({target})"))
-}
-
-async fn undo(db: &Db, id: &str, thread: &str, operation: &str, worker: &Worker) -> Result<String> {
-    ensure!(valid(operation), "expected /undo OPERATION_ID");
-    ensure!(
-        worker.checkpoints && worker.edits,
-        "worker needs --allow-edits and --checkpoints"
-    );
-    let effect = db.confirmed_effect(thread, operation)?;
-    ensure!(
-        effect.worker == worker.device,
-        "select the worker that applied the edit"
-    );
-    let snapshot: receipts::Checkpoint = serde_json::from_str(
-        &worker
-            .call(Op::Checkpoint {
-                operation: operation.to_owned(),
-            })
-            .await?,
-    )?;
-    ensure!(
-        snapshot.path == effect.path && snapshot.after_sha256 == effect.sha256,
-        "checkpoint does not match the file receipt"
-    );
-    let current = worker
-        .call(Op::Read {
-            path: effect.path.clone(),
-        })
-        .await?;
-    ensure!(
-        hash(&current) == effect.sha256,
-        "file has changed since the original edit; undo requires the original result"
-    );
-    review_edit(db, id, worker, effect.path, current, snapshot.before).await
 }
 
 async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
@@ -301,13 +206,12 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     let output = worker.call(Op::CheckRun { fingerprint }).await?;
     db.applied(
         id,
-        None,
         json!({"worker":worker.device,"tool":"check","result_sha256":hash(&output)}),
     )?;
     Ok(output)
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID";
+pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -321,7 +225,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             "/help" => return Ok(HELP.into()),
             "/check" if arg.is_empty() => Tool::Check {},
             "/undo" => {
-                return undo(
+                return edits::undo(
                     db,
                     id,
                     &cmd.thread,
@@ -376,6 +280,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                 },
             },
             "/read" => Tool::Read { path: arg.into() },
+            "/patch" => Tool::Patch {
+                replacements: serde_json::from_str(arg)?,
+            },
             "/replace" => serde_json::from_value(
                 json!({"name":"replace","arguments":serde_json::from_str::<Value>(arg)?}),
             )?,

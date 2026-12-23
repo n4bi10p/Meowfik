@@ -12,6 +12,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/list", "List workspace files"),
     ("/read", "Read a file on the worker"),
     ("/replace", "Propose a text replacement"),
+    ("/patch", "Review a small set of file replacements"),
     ("/undo", "Review a restore from a worker checkpoint"),
     ("/git", "Inspect Git status and file diffs"),
     ("/check", "Review and run the worker check"),
@@ -53,6 +54,7 @@ impl Editor {
     pub fn usage(&self) -> Option<&'static str> {
         let (command, _) = self.text.split_once(' ')?;
         Some(match command {
+            "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
             "/undo" => "/undo <operation ID from the file receipt>",
             "/git" => "/git status | /git diff PATH | /git staged PATH",
             "/remember" => "/remember <fact>",
