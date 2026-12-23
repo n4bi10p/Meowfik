@@ -6,6 +6,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show all commands"),
     ("/cost", "Show today's model usage and cost estimates"),
     ("/model", "Show or select a model profile for future turns"),
+    (
+        "/compare",
+        "Compare two model profiles on a built-in fixture",
+    ),
     ("/fork", "Start a branch from a completed exchange"),
     ("/goals", "List goals and checkpoint status in this thread"),
     ("/schedule", "Manage scheduled goal reviews"),
@@ -76,6 +80,7 @@ impl Editor {
         let (command, _) = self.text.split_once(' ')?;
         Some(match command {
             "/model" => "/model list | /model use PROFILE | /model reset",
+            "/compare" => "/compare LEFT RIGHT text|tool",
             "/schedule" => {
                 "/schedule add NAME MINUTES [START_AT] | list | pause NAME | resume NAME | cancel NAME | reviews NAME"
             }

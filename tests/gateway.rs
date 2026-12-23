@@ -71,6 +71,209 @@ fn git_fixture(directory: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_comparison_isolates_fixtures_and_reserves_both_attempts() {
+    use axum::{Json, Router, extract::Path as RouteParam, http::HeaderMap, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let seen = requests.clone();
+    let router = Router::new().route("/{profile}", post(move |
+        RouteParam(profile): RouteParam<String>, headers: HeaderMap, Json(body): Json<Value>
+    | {
+        let seen = seen.clone();
+        async move {
+            assert_eq!(headers["authorization"], format!("Bearer {profile}-key"));
+            assert_eq!(body["model"], format!("fixture-{profile}"));
+            let messages = body["messages"].as_array().unwrap();
+            let prompt = messages.last().unwrap()["content"].as_str().unwrap();
+            seen.lock().unwrap().push((profile.clone(), body.clone()));
+            let (delta, finish, usage) = match prompt {
+                "Private conversation marker" => (json!({"content":"remembered here"}), "stop", Some(2)),
+                "Check chat continuity" => {
+                    assert!(body.to_string().contains("Private conversation marker"));
+                    assert!(!body.to_string().contains("/compare"));
+                    (json!({"content":"continuity verified"}), "stop", Some(2))
+                }
+                _ => {
+                    assert_eq!(messages.len(), 1);
+                    assert_eq!(messages[0]["role"], "user");
+                    assert_eq!(body["max_tokens"], 16);
+                    match (prompt.contains("lavender"), profile.as_str()) {
+                        (true, "alpha") => (json!({"content":"lavender"}), "stop", Some(3)),
+                        (true, "beta") => (json!({"refusal":"fixture refusal"}), "stop", Some(4)),
+                        (_, "alpha") => (
+                            json!({"tool_calls":[{"index":0,"id":"ok","function":{"name":"select_item","arguments":"{\"id\":\"blue-mug\"}"}}]}),
+                            "tool_calls", Some(3)
+                        ),
+                        (_, "beta") => (
+                            json!({"tool_calls":[{"index":0,"id":"unexpected","function":{"name":"replace","arguments":"{\"id\":\"blue-mug\"}"}}]}),
+                            "tool_calls", None
+                        ),
+                        _ => panic!("unknown model profile"),
+                    }
+                }
+            };
+            let stats = usage.map_or_else(String::new, |tokens| format!(
+                "data: {}\n\n", json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":tokens}})
+            ));
+            format!("data: {}\n\n{stats}data: [DONE]\n\n", json!({"choices":[{"delta":delta,"finish_reason":finish}]}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let model = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let home = state.path().join("home");
+    let cli = || command(&home, &url);
+    let config = state.path().join("profiles.toml");
+    let profile = |name: &str, limit| {
+        let key_name = name.to_ascii_uppercase();
+        format!(
+            r#"
+[profiles.{name}]
+provider = "custom"
+model = "fixture-{name}"
+endpoint = "{origin}/{name}"
+key_env = "MEOWFIK_COMPARE_{key_name}"
+max_output_tokens = {limit}
+daily_output_tokens = 59
+
+[profiles.{name}.pricing]
+input_token_ceiling = 50
+input_microusd_per_million = 2000000
+output_microusd_per_million = 3000000
+"#
+        )
+    };
+    std::fs::write(
+        &config,
+        format!(
+            "default_profile = \"alpha\"\n{}{}",
+            profile("alpha", 16),
+            profile("beta", 24)
+        ),
+    )
+    .unwrap();
+    let _gateway = launch(
+        cli()
+            .env("MEOWFIK_COMPARE_ALPHA", "alpha-key")
+            .env("MEOWFIK_COMPARE_BETA", "beta-key")
+            .args([
+                "serve",
+                "--port",
+                &port.to_string(),
+                "--enable-inference-profile",
+                "beta",
+                "--inference-config",
+            ])
+            .arg(config),
+    );
+    wait(|| cli().arg("model-status").output().unwrap().status.success());
+    assert!(chat(cli().args(["chat", "Private conversation marker"])).contains("remembered here"));
+    let operator = std::fs::read_to_string(home.join("operator.token")).unwrap();
+    let submit = |token: &str, turn: Value| {
+        reqwest::Client::new()
+            .post(format!("{url}/v1/turns"))
+            .bearer_auth(token.trim())
+            .json(&turn)
+            .send()
+    };
+    let turn = |id, text| json!({"id":id,"thread":"main","text":text});
+    let text = turn("text-check", "/compare alpha beta text");
+    let viewer_file = state.path().join("viewer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer_file),
+    );
+    let viewer = std::fs::read_to_string(viewer_file).unwrap();
+    assert_eq!(submit(&viewer, text.clone()).await.unwrap().status(), 403);
+    let accepted: Value = submit(&operator, text.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let retry: Value = submit(&operator, text).await.unwrap().json().await.unwrap();
+    assert_eq!(accepted, retry);
+
+    let log = || {
+        output(cli().args(["log", "main"]))
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let find = |kind: &str, run: &Value| {
+        log()
+            .into_iter()
+            .find(|event| event["kind"] == kind && event["run"] == *run)
+            .map(|event| event["data"].clone())
+    };
+    wait(|| find("completed", &accepted["run"]).is_some());
+    let outcome = find("comparison", &accepted["run"]).unwrap();
+    assert_eq!(outcome["fixture"], "text-v1");
+    assert_eq!(outcome["output_limit"], 16);
+    assert_eq!(outcome["attempts"][0]["outcome"], "passed");
+    assert_eq!(outcome["attempts"][1]["outcome"], "declined");
+    assert_eq!(outcome["attempts"][0]["estimated_microusd"], 29);
+    assert!(outcome["attempts"][0]["first_output_ms"].as_u64().is_some());
+
+    let summary = chat(cli().args(["chat", "/compare alpha beta tool"]));
+    assert!(
+        summary.contains("tool-v1") && summary.contains("fixture mismatch"),
+        "{summary}"
+    );
+    let events = log();
+    assert!(
+        events
+            .iter()
+            .all(|event| event["kind"] != "approval" && event["kind"] != "receipt")
+    );
+    let tool = events
+        .iter()
+        .rev()
+        .find(|event| event["kind"] == "comparison")
+        .unwrap();
+    assert_eq!(tool["data"]["attempts"][0]["outcome"], "passed");
+    assert!(tool["data"]["attempts"][1]["output_tokens"].is_null());
+    let before = output(cli().arg("usage"));
+    assert_eq!(before["requests"], 5);
+    assert_eq!(before["output_reserved"], 16);
+    let limited = output(cli().args(["chat", "--detach", "/compare alpha beta text"]));
+    wait(|| find("failed", &limited["run"]).is_some());
+    assert!(
+        find("failed", &limited["run"])
+            .unwrap()
+            .to_string()
+            .contains("equal comparison requests")
+    );
+    assert_eq!(before, output(cli().arg("usage")));
+    let rejected = submit(&operator, json!({"id":"queue-check","thread":"main","enqueue":true,"text":"/compare alpha beta text"})).await.unwrap();
+    assert_eq!(rejected.status(), 409);
+    assert!(chat(cli().args(["chat", "Check chat continuity"])).contains("continuity verified"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let compared: Vec<_> = requests
+        .iter()
+        .filter(|(_, body)| body["messages"].as_array().unwrap().len() == 1)
+        .collect();
+    assert_eq!(compared.len(), 4);
+    for pair in compared.chunks_exact(2) {
+        assert_ne!(pair[0].0, pair[1].0);
+        assert_eq!(pair[0].1["messages"], pair[1].1["messages"]);
+        assert_eq!(pair[0].1["tools"], pair[1].1["tools"]);
+    }
+    assert_eq!(compared[2].1["tools"][0]["function"]["name"], "select_item");
+    model.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_switch_preserves_reviews_queue_routes_and_workspace_context() {
     use axum::{Json, Router, extract::Path as RouteParam, http::HeaderMap, routing::post};
     use std::sync::{Arc, Mutex};

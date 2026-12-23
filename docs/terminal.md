@@ -291,6 +291,20 @@ Enabled profiles share the lowest configured effective daily token and spending 
 
 The adapter reads SSE data lines and requires a finish reason and `[DONE]`. It rejects interrupted, repeated or parallel tool calls. `--no-stream-usage` omits the usage request field if the endpoint rejects it. `--no-model-tools` prevents inference from using workers or MCP. Use `--max-steps` and `--max-output-tokens` to change the defaults of six requests per turn and 2,048 generated tokens per request. `--context-bytes` limits serialized messages plus tool schemas, with a 128 KiB default. Under pressure, the gateway drops old conversation pairs first, then abbreviates large tool outputs while keeping the current request and tool-call associations intact. The TUI indicates when context was shortened. Check your provider's separate token limits. The run deadline is 360 seconds. Four concurrent runs are allowed, one per thread. Set `--daily-output-tokens N` to cap generated tokens across all turns for the UTC day. The gateway reserves the request's allowance before calling the provider and releases unused capacity when a complete stream reports usage. A disconnected or unmetered request retains its reservation through restart.
 
+### Compare two model profiles
+
+Choose two names from `meowfik model list`. In the TUI enter `/compare alpha beta text`. From the CLI use:
+
+```sh
+meowfik chat --thread comparison '/compare alpha beta text'
+meowfik chat --thread comparison '/compare alpha beta tool'
+meowfik log comparison
+```
+
+Each command sends one fixture request to each named endpoint and uses the shared daily token and spend budgets. The `text` fixture checks an exact answer. The `tool` fixture requires tools to be enabled on both profiles and checks a call to a fictional catalog tool. Only the versioned fixture message and, for the tool case, its synthetic schema are sent. The comparison leaves the selected model and ordinary chat context intact.
+
+The summary shows each outcome and available timings and usage. The `comparison` event in the thread log adds the fixture version, endpoint origin and estimated cost when rates and counts are available. How a profile did on a single fixture is a capability check. Repeat with the same configuration when comparing latency, since the two requests run concurrently and share local capacity.
+
 ### Track and limit spend
 
 Use `meowfik usage` for JSON or `/cost` in the TUI for today's token counts, model spend estimates and held reservations. Pricing is opt-in. Configure rates for a fixed model and use its provider's maximum billable input per request, including any hidden prompt and tool-schema tokens. Rates are in microdollars per million tokens and the daily limit is in microdollars. These are illustrative rates for a $1 daily ceiling.

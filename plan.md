@@ -8,6 +8,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Live profile switching.** The CLI and TUI select from operator-enrolled models for future turns in a thread and workspace. Active and queued work retains its accepted route. A stale selection requires review after restart, and the TUI preserves an unsent draft when another client changes its selected model.
 
+**Model comparison.** The CLI and TUI can score two enrolled profiles on the same versioned text or synthetic tool-call fixture. Both requests share the daily budgets, and neither carries thread context, filesystem data or live tool access. Outcomes, latency, usage and configured cost estimates are available in the thread journal.
+
 **Recovery and streaming.** Terminal subscriptions replay from a cursor, workers can reconnect without replaying jobs, and the original worker can confirm a lost file-edit receipt without repeating the write. Opt-in worker checkpoints support a reviewed rollback for a single confirmed edit.
 
 **Workspace checks.** The worker can offer bounded literal search. Git status and per-file diffs run in a read-only Bubblewrap namespace. A worker can register a fixed test command for explicit approval with the same isolation.
@@ -38,7 +40,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Web search and browser.** `/websearch` returns unvisited public candidates after query review. `/fetch` reads text on opt-in HTTPS origins. `/browse` renders a reviewed public HTML page in isolated worker Chromium with pinned, same-origin resource access and bounded parallel loading. `/browser open` keeps the page available for verified button clicks, reviewed same-origin links and exclusive operator takeover. `/browser frame` shows a viewport in the TUI and exports a JPEG from the CLI. The active operator can scroll the main document using a fresh viewport. `/preview` covers registered workspace HTML. Continuous viewport streaming, free-form input and private sign-in remain open.
 
-**Next backend work** covers interactive browser control, model comparison, background work, and live provider and board measurements.
+**Next backend work** covers interactive browser control, broader agent quality evaluations, background work, and live provider and board measurements.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
 

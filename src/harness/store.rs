@@ -209,6 +209,55 @@ fn set_phase(db: &Connection, id: &str, next: &str, data: Value) -> Result<()> {
     emit(db, id, next, &data)
 }
 
+fn reserve_inference(
+    db: &Connection,
+    run: &str,
+    config: &providers::Config,
+    day: u64,
+    mut output: u32,
+) -> Result<InferenceReservation> {
+    if let Some(limit) = config.daily_output_tokens {
+        let used = db.query_row(
+            "SELECT coalesce(sum(coalesce(output,reserved)),0) FROM inference_requests WHERE day=?1",
+            [day], |row| row.get::<_, u64>(0),
+        )?;
+        output = u64::from(limit).saturating_sub(used).min(output.into()) as u32;
+        ensure!(output > 0, "gateway daily output token budget exhausted");
+    }
+    if let Some(limit) = config.daily_spend_microusd {
+        let price = config
+            .pricing
+            .context("daily spend limit requires pricing")?;
+        let spend = Spend::for_day(db, day)?;
+        ensure!(
+            spend.unpriced == 0,
+            "unpriced inference already ran today; spend limit starts next UTC day"
+        );
+        ensure!(
+            spend.exceeded == 0,
+            "provider exceeded a pricing bound; spend limit paused for this UTC day"
+        );
+        output = price.fit(output, spend.remaining(limit));
+        ensure!(output > 0, "gateway daily inference spend budget exhausted");
+    }
+    let id = uuid();
+    db.execute(
+        "INSERT INTO inference_requests (id,run,day,reserved) VALUES (?1,?2,?3,?4)",
+        params![id, run, day, output],
+    )?;
+    if let Some(price) = config.pricing {
+        db.execute(
+            "INSERT INTO inference_costs (request,reserved) VALUES (?1,?2)",
+            params![id, price.reserve(output)],
+        )?;
+    }
+    Ok(InferenceReservation {
+        id,
+        output,
+        pricing: config.pricing,
+    })
+}
+
 impl Db {
     pub fn open(home: &Path) -> Result<Self> {
         private_state(home)?;
@@ -394,6 +443,11 @@ impl Db {
                         && scope.len() == 64
                         && scope.bytes().all(|b| b.is_ascii_hexdigit())),
             "invalid turn"
+        );
+        ensure!(
+            cmd.text.split_whitespace().next() != Some("/compare")
+                || (!cmd.enqueue && cmd.steer.is_none()),
+            "model comparisons must start as an explicit new turn"
         );
         let digest = hash(&serde_json::to_string(cmd)?);
         self.write(|db| {
@@ -786,34 +840,47 @@ impl Db {
         self.write(|db| {
             ensure!(phase(db, run)? == "running", "run stopped");
             let (requests, used) = children::inference_usage(db, run)?;
-            ensure!(requests < u64::from(config.max_steps), "parent model step budget exhausted");
+            ensure!(
+                requests < u64::from(config.max_steps),
+                "parent model step budget exhausted"
+            );
             let limit = u64::from(config.max_steps) * u64::from(config.max_output_tokens);
-            let mut output = limit.saturating_sub(used).min(config.max_output_tokens.into()) as u32;
+            let output = limit
+                .saturating_sub(used)
+                .min(config.max_output_tokens.into()) as u32;
             ensure!(output > 0, "parent output token budget exhausted");
-            if let Some(limit) = config.daily_output_tokens {
-                let used = db.query_row(
-                    "SELECT coalesce(sum(coalesce(output,reserved)),0) FROM inference_requests WHERE day=?1",
-                    [day], |row| row.get::<_, u64>(0),
-                )?;
-                output = u64::from(limit).saturating_sub(used).min(output.into()) as u32;
-                ensure!(output > 0, "gateway daily output token budget exhausted");
-            }
-            if let Some(limit) = config.daily_spend_microusd {
-                let price = config.pricing.context("daily spend limit requires pricing")?;
-                let spend = Spend::for_day(db, day)?;
-                ensure!(spend.unpriced == 0, "unpriced inference already ran today; spend limit starts next UTC day");
-                ensure!(spend.exceeded == 0, "provider exceeded a pricing bound; spend limit paused for this UTC day");
-                output = price.fit(output, spend.remaining(limit));
-                ensure!(output > 0, "gateway daily inference spend budget exhausted");
-            }
-            let id = uuid();
-            db.execute("INSERT INTO inference_requests (id,run,day,reserved) VALUES (?1,?2,?3,?4)",
-                params![id, run, day, output])?;
-            if let Some(price) = config.pricing {
-                db.execute("INSERT INTO inference_costs (request,reserved) VALUES (?1,?2)",
-                    params![id, price.reserve(output)])?;
-            }
-            Ok(InferenceReservation { id, output, pricing: config.pricing })
+            reserve_inference(db, run, config, day, output)
+        })
+    }
+
+    pub(super) fn reserve_comparison(
+        &self,
+        run: &str,
+        configs: [&providers::Config; 2],
+        limit: u32,
+    ) -> Result<[InferenceReservation; 2]> {
+        let day = crate::now() / 86400;
+        self.write(|db| {
+            ensure!(phase(db, run)? == "running", "run stopped");
+            let owner = db.query_row("SELECT device FROM runs WHERE id=?1", [run], |row| {
+                row.get::<_, String>(0)
+            })?;
+            ensure!(
+                operator_active(db, &owner)?,
+                "operator grant is unavailable"
+            );
+            ensure!(
+                children::inference_usage(db, run)? == (0, 0),
+                "comparison already dispatched"
+            );
+            let [left, right] = configs;
+            let first = reserve_inference(db, run, left, day, limit)?;
+            let second = reserve_inference(db, run, right, day, limit)?;
+            ensure!(
+                first.output == limit && second.output == limit,
+                "insufficient remaining budget for two equal comparison requests"
+            );
+            Ok([first, second])
         })
     }
 

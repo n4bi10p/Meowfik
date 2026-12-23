@@ -3,6 +3,7 @@ mod agent;
 mod backup;
 mod browser;
 mod client;
+mod comparison;
 mod context;
 mod delegation;
 mod edits;

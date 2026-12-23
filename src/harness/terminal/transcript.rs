@@ -32,7 +32,7 @@ fn message(text: &str, user: bool) -> Vec<Line<'static>> {
 fn help() -> Vec<Line<'static>> {
     let mut lines = vec![label("✦", "Commands", GOLD)];
     for (group, commands) in [
-        ("Conversation", "/fork /model /cost"),
+        ("Conversation", "/fork /model /compare /cost"),
         ("Memory", "/remember /recall /memory /correct /forget"),
         ("Background", "/goals /goal /schedule /inbox /delegate"),
         (

@@ -304,7 +304,7 @@ fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<Strin
     db.close_goal(run, thread, id, revision, verb == "archive")
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF] · /delegate CHILD_WORKER TASK\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost · /compare LEFT RIGHT text|tool\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF] · /delegate CHILD_WORKER TASK\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -323,6 +323,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         let tool = match verb {
             "/help" => return Ok(HELP.into()),
             "/cost" if arg.is_empty() => return Ok(pricing::summary(&s.usage()?)),
+            "/compare" => return comparison::run(s, id, arg).await,
             "/goals" => {
                 let before = (!arg.is_empty())
                     .then(|| arg.trim().parse())
@@ -731,13 +732,28 @@ pub struct Provider {
     pub(super) config: providers::Config,
 }
 #[derive(Default)]
-struct Completion {
-    text: String,
-    name: String,
-    args: String,
+pub(super) struct Completion {
+    pub text: String,
+    pub name: String,
+    pub args: String,
     call: String,
-    finish: String,
+    pub finish: String,
+    pub declined: bool,
+    pub first_output_ms: Option<u64>,
+    pub usage: (Option<u64>, Option<u64>),
 }
+
+#[derive(Debug)]
+pub(super) struct ProviderStatus(pub reqwest::StatusCode);
+
+impl std::fmt::Display for ProviderStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "provider returned {}", self.0)
+    }
+}
+
+impl std::error::Error for ProviderStatus {}
+
 impl Provider {
     pub fn new(config: providers::Config, client: reqwest::Client) -> Self {
         Self { client, config }
@@ -750,23 +766,35 @@ impl Provider {
         id: &str,
     ) -> Result<Completion> {
         let reservation = db.reserve_inference(id, &self.config)?;
-        let request = self.config.request(messages, tools, reservation.output);
         db.event(id, "model", json!(self.config.model))?;
+        self.stream(messages, tools, db, id, &reservation, true)
+            .await
+    }
+
+    pub(super) async fn stream(
+        &self,
+        messages: &[Value],
+        tools: Option<&Value>,
+        db: &Db,
+        id: &str,
+        reservation: &store::InferenceReservation,
+        publish_text: bool,
+    ) -> Result<Completion> {
+        let request = self.config.request(messages, tools, reservation.output);
         let mut request_builder = self.client.post(self.config.url.clone()).json(&request);
         if let Some(key) = &self.config.key {
             request_builder = request_builder.bearer_auth(key);
         }
+        let started = std::time::Instant::now();
         let mut response = request_builder
             .send()
             .await
             .context("model connection failed")?;
         ensure!(
             response.status().is_success(),
-            "provider returned {}",
-            response.status()
+            ProviderStatus(response.status())
         );
         let mut out = Completion::default();
-        let mut usage = (None, None);
         let mut buffer = Vec::new();
         let mut total = 0;
         let mut sent = 0;
@@ -787,29 +815,22 @@ impl Provider {
                     continue;
                 };
                 if data == "[DONE]" {
-                    db.settle_inference(id, &reservation, usage.0, usage.1)?;
-                    ensure!(
-                        match out.finish.as_str() {
-                            "tool_calls" =>
-                                !out.name.is_empty() && !out.call.is_empty() && !out.args.is_empty(),
-                            "stop" =>
-                                !out.text.is_empty()
-                                    && out.name.is_empty()
-                                    && out.call.is_empty()
-                                    && out.args.is_empty(),
-                            _ => false,
-                        },
-                        "incomplete or unsupported model response"
-                    );
-                    if sent < out.text.len() {
-                        db.event(id, "delta", json!(&out.text[sent..]))?;
+                    db.settle_inference(id, reservation, out.usage.0, out.usage.1)?;
+                    if publish_text {
+                        ensure!(
+                            out.valid_finish(),
+                            "incomplete or unsupported model response"
+                        );
+                        if sent < out.text.len() {
+                            db.event(id, "delta", json!(&out.text[sent..]))?;
+                        }
                     }
                     return Ok(out);
                 }
                 let v: Value = serde_json::from_str(data)?;
                 ensure!(v.get("error").is_none(), "provider stream error");
                 if v["usage"].is_object() {
-                    usage = (
+                    out.usage = (
                         v["usage"]["prompt_tokens"].as_u64(),
                         v["usage"]["completion_tokens"].as_u64(),
                     );
@@ -822,11 +843,19 @@ impl Provider {
                     "unexpected model choice"
                 );
                 let delta = &choice["delta"];
-                ensure!(delta["refusal"].is_null(), "provider declined");
-                if let Some(text) = delta["content"].as_str() {
+                let refused = !delta["refusal"].is_null();
+                ensure!(!publish_text || !refused, "provider declined");
+                out.declined |= refused;
+                let text = delta["content"].as_str().filter(|text| !text.is_empty());
+                let calls = delta["tool_calls"].as_array().filter(|c| !c.is_empty());
+                if out.first_output_ms.is_none() && (refused || text.is_some() || calls.is_some()) {
+                    out.first_output_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                if let Some(text) = text {
                     out.text.push_str(text);
                 }
-                if sent < out.text.len()
+                if publish_text
+                    && sent < out.text.len()
                     && (sent == 0
                         || out.text.len() - sent >= 128
                         || last.elapsed() > Duration::from_millis(150))
@@ -835,7 +864,7 @@ impl Provider {
                     sent = out.text.len();
                     last = tokio::time::Instant::now();
                 }
-                if let Some(calls) = delta["tool_calls"].as_array().filter(|c| !c.is_empty()) {
+                if let Some(calls) = calls {
                     ensure!(
                         calls.len() == 1 && calls[0]["index"] == 0,
                         "only one tool at a time"
@@ -861,5 +890,20 @@ impl Provider {
             buffer.drain(..consumed);
         }
         bail!("provider disconnected before [DONE]")
+    }
+}
+
+impl Completion {
+    pub(super) fn valid_finish(&self) -> bool {
+        match self.finish.as_str() {
+            "tool_calls" => !self.name.is_empty() && !self.call.is_empty() && !self.args.is_empty(),
+            "stop" => {
+                !self.text.is_empty()
+                    && self.name.is_empty()
+                    && self.call.is_empty()
+                    && self.args.is_empty()
+            }
+            _ => false,
+        }
     }
 }

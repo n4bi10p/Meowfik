@@ -90,7 +90,7 @@ pub struct Server {
     pub db: Db,
     workers: Arc<Mutex<HashMap<String, Worker>>>,
     pub provider: Option<Arc<agent::Provider>>,
-    models: Arc<model_routes::Registry>,
+    pub(super) models: Arc<model_routes::Registry>,
     schedules_wake: Option<Arc<Notify>>,
     pub profile: Arc<String>,
     pub skills: Arc<agent::Skills>,

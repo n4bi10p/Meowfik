@@ -39,6 +39,8 @@ Offer manual model selection, chat and tool-capable agent modes. Let users confi
 
 The gateway enrolls named inference profiles at startup and stores operator selection by thread and workspace. Admission pins each turn's provider configuration before dispatch or queueing. The TUI confirms the model revision when submitting a new model turn and keeps a draft if the selection changed. Model events record the selected provider, profile and origin. This follows T3 Code's next-turn selection rule. [T3 Code selection transition](https://github.com/pingdotgg/t3code/blob/b909bbbd0a8da0c9b31b77dae3cc741a07d1b2ac/packages/provider-core/src/server/selectionTransition.ts#L15).
 
+The operator can run a fixed text or tool-call fixture against two enrolled profiles using `/compare`. The gateway reserves both requests in one transaction with the same output cap, up to 128 tokens per request. Each provider receives the same fixture payload. Tool-call arguments are scored locally against a fictional catalog. Comparison events record each route, fixture outcome, first-output latency, elapsed time and available usage and cost estimates. Ordinary model turns continue with their existing route and conversation context. The test harness uses scripted endpoints, following the fixture approach in [T3 Code's benchmark guide](https://github.com/pingdotgg/t3code/blob/b909bbbd0a8da0c9b31b77dae3cc741a07d1b2ac/docs/internals/16_performance-regressions.md) and [ZeroClaw's agent benchmarks](https://github.com/zeroclaw-labs/zeroclaw/blob/f5e111e889bb8c3f3630003137b2ccab015321a8/benches/agent_benchmarks.rs).
+
 | Response | Decision |
 |---|---|
 | Valid answer or tool call | Retain the actual provider, model, token usage and finish reason. |
