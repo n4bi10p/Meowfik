@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto')
 
-async function observe(page, document) {
-  const raw = await page.locator('body').ariaSnapshot({ timeout: 1200 })
+async function observe(page, document, timeout = 1200) {
+  const raw = await page.locator('body').ariaSnapshot({ timeout })
   const snapshot = createHash('sha256').update(document).update('\0').update(raw).digest('hex')
   const bytes = Buffer.from(raw)
   const text = bytes.length <= 8000 ? raw : `${bytes.subarray(0, 7950).toString()}\n[Snapshot truncated]`

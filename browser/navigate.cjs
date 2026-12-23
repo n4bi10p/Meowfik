@@ -1,8 +1,10 @@
 const readline = require('node:readline')
-const { chromium } = require('/playwright')
+const { chromium, errors } = require('/playwright')
 const { randomUUID } = require('node:crypto')
 
 const write = message => process.stdout.write(`${JSON.stringify(message)}\n`)
+const READ_OBSERVATION_TIMEOUT = 2500
+let stage = 'startup'
 
 async function main() {
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
@@ -88,17 +90,25 @@ async function main() {
         .catch(() => {})
     })
     context.on('page', popup => { void popup.close().catch(() => {}) })
-    await page.goto(url, { waitUntil: 'load', timeout: 6500 })
-    if (page.url() !== url) throw new Error('Unexpected browser document')
+    stage = 'document'
+    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 6500 })
+    if (!response?.ok() || page.url() !== url) throw new Error('Unexpected browser document')
     let document = randomUUID()
-    let observation = await observe(page, document)
+    stage = 'observation'
+    let observation = await observe(page, document, READ_OBSERVATION_TIMEOUT)
     let viewportSession
     write({ observation: { ...observation, outcome: 'snapshot', url: page.url() } })
     while (retain) {
+      stage = 'session'
       const command = await nextCommand()
       if (!command) break
       if (page.url() !== expectedDocument) throw new Error('The approved document changed')
-      if (command.method !== 'frame' && command.method !== 'scroll') observation = await observe(page, document)
+      if (command.method === 'snapshot') {
+        stage = 'observation'
+        observation = await observe(page, document, READ_OBSERVATION_TIMEOUT)
+      } else if (command.method !== 'frame' && command.method !== 'scroll') {
+        observation = await observe(page, document)
+      }
       let reply
       switch (command.method) {
         case 'snapshot':
@@ -123,6 +133,7 @@ async function main() {
           const action = command.action
           reply = await checkLink(page, expectedDocument, document, observation, action)
           if (command.method === 'follow_link' && reply.outcome === 'verified') {
+            stage = 'document'
             expectedDocument = action.url
             documentRequested = false
             documentRequests = 0
@@ -130,6 +141,7 @@ async function main() {
             const response = await page.goto(expectedDocument, { waitUntil: 'domcontentloaded', timeout: 4700 })
             if (!response?.ok() || page.url() !== expectedDocument) throw new Error('Link document did not load')
             document = randomUUID()
+            stage = 'observation'
             reply = { ...await observe(page, document), outcome: 'verified' }
           }
           break
@@ -223,4 +235,9 @@ async function checkLink(page, source, document, before, action) {
   return { ...after, outcome: page.url() === source && after.snapshot === before.snapshot ? 'verified' : 'stale' }
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1 })
+main().catch(error => {
+  const failure = stage === 'observation' && error instanceof errors.TimeoutError ? 'observation_timeout' : stage
+  write({ failure })
+  console.error(error)
+  process.exitCode = 1
+})

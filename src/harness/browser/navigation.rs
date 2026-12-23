@@ -1,7 +1,11 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::{mpsc, oneshot},
@@ -12,6 +16,7 @@ const SCRIPT: &str = concat!(
     include_str!("../../../browser/navigate.cjs")
 );
 const REQUEST_LIMIT: u32 = 48;
+const IN_FLIGHT_LIMIT: usize = 4;
 pub(super) const DOCUMENT_LIMIT: u32 = 8;
 const RESOURCE_LIMIT: usize = 1024 * 1024;
 const TOTAL_LIMIT: usize = 4 * RESOURCE_LIMIT;
@@ -113,6 +118,35 @@ enum Message {
     Resource { request: Request },
     Navigation { navigation: String },
     Observation { observation: PageObservation },
+    Failure { failure: BrowserFailure },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BrowserFailure {
+    Startup,
+    Document,
+    Observation,
+    ObservationTimeout,
+    Session,
+}
+
+impl BrowserFailure {
+    fn reason(self, document_error: Option<anyhow::Error>) -> anyhow::Error {
+        match self {
+            Self::Startup => anyhow::anyhow!("isolated Chromium could not start"),
+            Self::Document => document_error.unwrap_or_else(|| {
+                anyhow::anyhow!("Chromium could not load the approved document")
+            }),
+            Self::Observation => {
+                anyhow::anyhow!("Chromium could not finish the accessibility observation")
+            }
+            Self::ObservationTimeout => {
+                anyhow::anyhow!("Chromium accessibility observation timed out")
+            }
+            Self::Session => anyhow::anyhow!("Chromium stopped the retained page command"),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,8 +258,9 @@ pub(super) struct Site {
     document_requested: bool,
     documents: u32,
     requests: u32,
-    bytes_left: usize,
+    bytes_read: Arc<AtomicUsize>,
     served: u32,
+    document_error: Option<anyhow::Error>,
 }
 
 impl Site {
@@ -237,8 +272,9 @@ impl Site {
             document_requested: false,
             documents: 1,
             requests: 0,
-            bytes_left: TOTAL_LIMIT,
+            bytes_read: Arc::new(AtomicUsize::new(0)),
             served: 0,
+            document_error: None,
         }
     }
 
@@ -259,8 +295,9 @@ impl Site {
         self.document_requested = false;
         self.documents += 1;
         self.requests = 0;
-        self.bytes_left = TOTAL_LIMIT;
+        self.bytes_read = Arc::new(AtomicUsize::new(0));
         self.served = 0;
+        self.document_error = None;
         Ok(())
     }
 
@@ -294,50 +331,95 @@ impl Site {
         }
     }
 
-    async fn resource(&mut self, request: &Request) -> Option<Resource> {
+    fn admit(&mut self, request: &Request) -> Option<Download> {
         if self.requests >= REQUEST_LIMIT {
             return None;
         }
         self.requests += 1;
         let url = self.validate(request)?;
-        let max = self.bytes_left.min(RESOURCE_LIMIT);
-        if max == 0 {
-            return None;
+        let document = request.kind == "document";
+        self.document_requested |= document;
+        Some(Download {
+            id: request.id,
+            url,
+            document,
+            client: self.client.clone(),
+            bytes_read: self.bytes_read.clone(),
+        })
+    }
+
+    fn completed(&mut self, document: bool, result: Result<Resource>) -> Option<Resource> {
+        match result {
+            Ok(resource) => {
+                self.served += 1;
+                self.document |= document;
+                Some(resource)
+            }
+            Err(error) => {
+                if document {
+                    self.document_error = Some(error);
+                }
+                None
+            }
         }
-        let is_document = request.kind == "document";
-        self.document_requested |= is_document;
+    }
+}
+
+struct Download {
+    id: u32,
+    url: reqwest::Url,
+    document: bool,
+    client: reqwest::Client,
+    bytes_read: Arc<AtomicUsize>,
+}
+
+impl Download {
+    async fn run(self) -> (u32, bool, Result<Resource>) {
+        (self.id, self.document, self.fetch().await)
+    }
+
+    async fn fetch(&self) -> Result<Resource> {
+        let remaining = TOTAL_LIMIT.saturating_sub(self.bytes_read.load(Ordering::Relaxed));
+        let max = remaining.min(RESOURCE_LIMIT);
+        ensure!(max > 0, "browser document resource budget exhausted");
         let mut response = self
             .client
-            .get(url)
+            .get(self.url.clone())
             .header(ACCEPT_ENCODING, "identity")
             .header("User-Agent", concat!("Meowfik/", env!("CARGO_PKG_VERSION")))
             .send()
             .await
-            .ok()?;
-        if !response.status().is_success()
-            || response.content_length().is_some_and(|n| n > max as u64)
-            || response
+            .map_err(upstream_error)?;
+        ensure!(
+            response.status().is_success(),
+            "browser origin returned HTTP {}",
+            response.status().as_u16()
+        );
+        ensure!(
+            response.content_length().is_none_or(|n| n <= max as u64),
+            "browser resource exceeds its byte limit"
+        );
+        ensure!(
+            response
                 .headers()
                 .get(CONTENT_ENCODING)
-                .is_some_and(|v| v != "identity")
-        {
-            return None;
-        }
+                .is_none_or(|v| v == "identity"),
+            "browser origin returned an unsupported content encoding"
+        );
         let mime = response
             .headers()
-            .get(CONTENT_TYPE)?
-            .to_str()
-            .ok()?
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .context("browser origin omitted a valid content type")?
             .to_owned();
-        if is_document
-            && !mime
-                .split(';')
-                .next()?
-                .trim()
-                .eq_ignore_ascii_case("text/html")
-        {
-            return None;
-        }
+        ensure!(
+            !self.document
+                || mime
+                    .split(';')
+                    .next()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/html")),
+            "browser origin did not return an HTML document"
+        );
         let mut headers = BTreeMap::from([("content-type", mime)]);
         let csp = response
             .headers()
@@ -350,19 +432,28 @@ impl Site {
             headers.insert("content-security-policy", csp);
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            self.bytes_left = self.bytes_left.saturating_sub(chunk.len());
-            if body.len() + chunk.len() > max {
-                return None;
-            }
+        while let Some(chunk) = response.chunk().await.map_err(upstream_error)? {
+            // In-flight responses debit the same document budget before retaining bytes.
+            let already_read = self.bytes_read.fetch_add(chunk.len(), Ordering::Relaxed);
+            ensure!(
+                chunk.len() <= TOTAL_LIMIT.saturating_sub(already_read)
+                    && body.len() + chunk.len() <= max,
+                "browser resource exceeds its byte limit"
+            );
             body.extend_from_slice(&chunk);
         }
-        self.served += 1;
-        self.document |= is_document;
-        Some(Resource {
+        Ok(Resource {
             headers,
             bytes: STANDARD.encode(body),
         })
+    }
+}
+
+fn upstream_error(error: reqwest::Error) -> anyhow::Error {
+    if error.is_timeout() {
+        anyhow::anyhow!("browser origin request timed out")
+    } else {
+        anyhow::anyhow!("browser origin request failed")
     }
 }
 
@@ -410,11 +501,18 @@ impl Browser {
             let mut approved_link = None;
             let mut expecting_frame = false;
             let mut expecting_movement = false;
+            let mut active = FuturesUnordered::new();
+            let mut waiting = VecDeque::<Download>::new();
+            let mut outstanding = BTreeSet::new();
             let result: Result<()> = async {
                 send_frame(&mut stdin, &json!({"url":site.url.as_str(),"retain":retain})).await?;
                 let mut previous = 0;
                 let mut line = Vec::new();
                 loop {
+                    while active.len() < IN_FLIGHT_LIMIT {
+                        let Some(download) = waiting.pop_front() else { break };
+                        active.push(download.run());
+                    }
                     let limit = if expecting_frame { frame::MAX_WIRE_BYTES } else { FRAME_LIMIT };
                     let capacity = (limit + 1).saturating_sub(line.len() as u64);
                     let mut reader = (&mut stdout).take(capacity);
@@ -427,13 +525,22 @@ impl Browser {
                                 Message::Resource { request } => {
                                     ensure!(request.id == previous + 1 && request.id <= REQUEST_LIMIT * DOCUMENT_LIMIT, "invalid browser resource sequence");
                                     previous = request.id;
-                                    let resource = site.resource(&request).await;
-                                    send_frame(&mut stdin, &json!({"id":request.id,"response":resource})).await?;
+                                    if let Some(download) = site.admit(&request) {
+                                        outstanding.insert(request.id);
+                                        waiting.push_back(download);
+                                    } else {
+                                        send_frame(&mut stdin, &json!({"id":request.id,"response":null})).await?;
+                                    }
                                 }
                                 Message::Navigation { navigation } => {
                                     ensure!(approved_link.take().as_deref() == Some(navigation.as_str()),
                                         "browser attempted an unapproved document navigation");
                                     site.advance(&navigation)?;
+                                    active.clear();
+                                    waiting.clear();
+                                    for id in std::mem::take(&mut outstanding) {
+                                        send_frame(&mut stdin, &json!({"id":id,"response":null})).await?;
+                                    }
                                 }
                                 Message::Observation { mut observation } => {
                                     ensure!(site.document && observation.text.len() <= 8192 && observation.snapshot.len() == 64
@@ -446,17 +553,25 @@ impl Browser {
                                     approved_link = None;
                                     observation.resources = site.served;
                                     observation.text = clean(&observation.text);
-                                    let reply = pending.take().context("unsolicited browser observation")?;
                                     if !retain {
                                         drop(stdin);
                                         ensure!(child.wait().await?.success(), "isolated Chromium navigation failed");
+                                        let reply = pending.take().context("unsolicited browser observation")?;
                                         let _ = reply.send(Ok(observation));
                                         return Ok(());
                                     }
+                                    let reply = pending.take().context("unsolicited browser observation")?;
                                     let _ = reply.send(Ok(observation));
                                 }
+                                Message::Failure { failure } => return Err(failure.reason(site.document_error.take())),
                             }
                             line.clear();
+                        }
+                        completed=active.next(), if !active.is_empty()=> {
+                            let (id, document, result) = completed.context("browser download disappeared")?;
+                            outstanding.remove(&id);
+                            let resource = site.completed(document, result);
+                            send_frame(&mut stdin, &json!({"id":id,"response":resource})).await?;
                         }
                         command=commands.recv(), if pending.is_none()=> {
                             let Some(command) = command else { return Ok(()) };
@@ -497,6 +612,138 @@ async fn send_frame(pipe: &mut tokio::process::ChildStdin, frame: &Value) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Chromium and a systemd user manager"]
+    async fn browser_opens_while_nonessential_resources_are_pending() -> Result<()> {
+        use axum::{Router, response::Html, routing::get};
+        use tokio::sync::{Barrier, Notify};
+
+        let scripts = Arc::new(Barrier::new(2));
+        let first = scripts.clone();
+        let image_started = Arc::new(Notify::new());
+        let image_request = image_started.clone();
+        let app = Router::new()
+            .route("/", get(|| async { Html(r#"<!doctype html><title>Readiness fixture</title>
+<script defer src="/one.js"></script><script defer src="/two.js"></script>
+<h1 id="title">Waiting for both scripts</h1><img src="/slow.png" alt="Pending image">"#) }))
+            .route("/one.js", get(move || {
+                let arrived = first.clone();
+                async move {
+                    arrived.wait().await;
+                    ([("content-type", "text/javascript")], "document.body.dataset.ready = 'first'")
+                }
+            }))
+            .route("/two.js", get(move || {
+                let arrived = scripts.clone();
+                async move {
+                    arrived.wait().await;
+                    ([("content-type", "text/javascript")], "if (document.body.dataset.ready === 'first') document.getElementById('title').textContent = 'Both scripts rendered'")
+                }
+            }))
+            .route("/slow.png", get(move || {
+                let image_request = image_request.clone();
+                async move {
+                    image_request.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            }))
+            .route("/oversized", get(|| async { Html("a".repeat(RESOURCE_LIMIT + 1)) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let source = reqwest::Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let service = tokio::spawn(async move { axum::serve(listener, app).await });
+        let browser = Browser {
+            html: None,
+            origins: web_fetch::Web::from_origins(vec!["https://example.org".into()])?,
+            node: std::env::var("MEOWFIK_TEST_NODE")?.into(),
+            playwright_core: std::env::var("MEOWFIK_TEST_PLAYWRIGHT_CORE")?.into(),
+            chromium: std::env::var("MEOWFIK_TEST_CHROMIUM")?.into(),
+        };
+        let (page, ready) = browser
+            .start_page(Site::new(source.clone(), http()?), true)
+            .await?;
+        assert!(
+            ready.text.contains("Both scripts rendered"),
+            "{}",
+            ready.text
+        );
+        assert_eq!(ready.resources, 3);
+        tokio::time::timeout(Duration::from_secs(1), image_started.notified()).await?;
+        drop(page);
+
+        let snapshot = browser
+            .navigate_site(Site::new(source.clone(), http()?))
+            .await?;
+        assert!(snapshot.snapshot.contains("Both scripts rendered"));
+        assert_eq!(snapshot.resources, 3);
+
+        let oversized = Site::new(source.join("/oversized")?, http()?);
+        let error = browser
+            .start_page(oversized, true)
+            .await
+            .err()
+            .context("oversized document was accepted")?;
+        assert_eq!(error.to_string(), "browser resource exceeds its byte limit");
+        service.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_resources_share_one_budget_until_the_document_changes() -> Result<()> {
+        use axum::{Router, body::Body, routing::get};
+        use tokio::sync::Barrier;
+
+        let requests = Arc::new(Barrier::new(2));
+        let app = Router::new().route(
+            "/script.js",
+            get(move || {
+                let requests = requests.clone();
+                async move {
+                    requests.wait().await;
+                    let stream = futures_util::stream::once(async {
+                        Ok::<_, std::convert::Infallible>([b'a'; 70].as_slice())
+                    });
+                    (
+                        [("content-type", "text/javascript")],
+                        Body::from_stream(stream),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let source = reqwest::Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let service = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut site = Site::new(source.clone(), http()?);
+        site.document = true;
+        site.bytes_read.store(TOTAL_LIMIT - 100, Ordering::Relaxed);
+        let url = source.join("/script.js")?.to_string();
+        let request = |id| Request {
+            id,
+            url: url.clone(),
+            kind: "script".into(),
+            method: "GET".into(),
+        };
+        let first = site.admit(&request(1)).context("first resource refused")?;
+        let second = site.admit(&request(2)).context("second resource refused")?;
+        let (left, right) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(first.fetch(), second.fetch())
+        })
+        .await?;
+        service.abort();
+        assert!(left.is_err() || right.is_err());
+        assert_eq!(
+            left.err()
+                .or_else(|| right.err())
+                .context("budget failure missing")?
+                .to_string(),
+            "browser resource exceeds its byte limit"
+        );
+
+        site.advance(source.join("/next")?.as_str())?;
+        assert_eq!(site.bytes_read.load(Ordering::Relaxed), 0);
+        assert!(first.bytes_read.load(Ordering::Relaxed) > TOTAL_LIMIT);
+        Ok(())
+    }
 
     #[test]
     fn allows_only_the_approved_document_and_its_same_origin_resources() -> Result<()> {
@@ -1003,6 +1250,41 @@ document.getElementById('release').onclick = () => {
             std::io::ErrorKind::WouldBlock
         );
         service.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Chromium worker and live public HTTPS access"]
+    async fn retained_public_root_zone_index_opens() -> Result<()> {
+        let browser = Browser {
+            html: None,
+            origins: web_fetch::Web::from_origins(vec!["https://www.iana.org".into()])?,
+            node: std::env::var("MEOWFIK_TEST_NODE")?.into(),
+            playwright_core: std::env::var("MEOWFIK_TEST_PLAYWRIGHT_CORE")?.into(),
+            chromium: std::env::var("MEOWFIK_TEST_CHROMIUM")?.into(),
+        };
+        let source = "https://www.iana.org/domains/root/db";
+        let (page, start) = browser.retained_page(source).await?;
+        assert!(
+            start.text.contains("Top-Level Domains"),
+            "observed {} resources: {}",
+            start.resources,
+            start.text.chars().take(350).collect::<String>()
+        );
+        let (mut session, _) = LiveSession::attach(page, start, source, "live-fixture")?;
+        let frame: Viewport = serde_json::from_str(
+            &session
+                .command(
+                    "fixture",
+                    "root-zone-frame",
+                    SessionCommand::Control {
+                        action: ControlCommand::Frame,
+                    },
+                )
+                .await?,
+        )?;
+        assert_eq!(frame.source, source);
+        assert!(!frame.bytes()?.is_empty());
         Ok(())
     }
 
