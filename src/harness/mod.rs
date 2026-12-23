@@ -1,5 +1,6 @@
 mod acp;
 mod agent;
+mod backup;
 mod client;
 mod context;
 mod edits;

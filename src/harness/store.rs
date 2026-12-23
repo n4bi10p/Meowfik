@@ -128,8 +128,18 @@ impl Db {
         db.pragma_update(None, "journal_mode", "WAL")?;
         let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version = migration.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?;
-        ensure!(version <= 5, "unsupported gateway schema");
+        ensure!(
+            version <= backup::SCHEMA_VERSION,
+            "unsupported gateway schema"
+        );
+        let application =
+            migration.query_row("PRAGMA application_id", [], |r| r.get::<_, u32>(0))?;
+        ensure!(
+            application == 0 || application == backup::APPLICATION_ID,
+            "not a Meowfik gateway database"
+        );
         migration.execute_batch(include_str!("schema.sql"))?;
+        migration.pragma_update(None, "application_id", backup::APPLICATION_ID)?;
         if version < 5 {
             migration.execute(
                 "INSERT INTO memory_versions(id) SELECT rowid FROM memory",
@@ -139,6 +149,14 @@ impl Db {
         migration.commit()?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
+    pub fn vacuum_into(&self, path: &Path) -> Result<()> {
+        let path = path.to_str().context("backup path must be UTF-8")?;
+        self.with(|db| {
+            db.execute("VACUUM INTO ?1", [path])?;
+            Ok(())
+        })
+    }
+
     fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let db = self
             .0

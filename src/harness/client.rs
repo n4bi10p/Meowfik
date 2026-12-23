@@ -37,6 +37,16 @@ pub enum Action {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Create an online snapshot of the local gateway database.
+    Backup {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Restore a snapshot to an unused gateway state directory.
+    Restore {
+        #[arg(long)]
+        from: PathBuf,
+    },
     /// List local device grants.
     Devices,
     /// Revoke a local device grant.
@@ -317,6 +327,8 @@ pub async fn run(action: Action) -> Result<()> {
         Action::Usage => client()?.request("usage", None).await?,
         Action::Pair { role, out } => Db::open(&home)?.pair(&role, &out)?,
         Action::Devices => Db::open(&home)?.devices()?,
+        Action::Backup { out } => backup::create(&home, &out)?,
+        Action::Restore { from } => backup::restore(&home, &from)?,
         Action::Revoke { device } => Db::open(&home)?.revoke(&device)?,
         Action::Worker {
             root,

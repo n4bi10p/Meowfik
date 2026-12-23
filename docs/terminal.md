@@ -135,6 +135,18 @@ The [ACP v1 bridge](https://agentclientprotocol.com/protocol/v1/prompt-turn) acc
 
 ACP sessions are stored by gateway device credential, workspace and worker. T3 Code can list, load or resume sessions created through this bridge. A load replays the text transcript. Resume attaches without replay. Keep the same device token and workspace registration across bridge restarts. The underlying thread is also available from the CLI and TUI.
 
+## Back up gateway state
+
+Run the backup command on the gateway host while the gateway is running or stopped. It publishes a private, consistent [SQLite snapshot](https://www.sqlite.org/lang_vacuum.html) and refuses an existing destination.
+
+```sh
+meowfik backup --out ./gateway-backup.sqlite3
+MEOWFIK_HOME=/path/to/fresh-state meowfik restore --from ./gateway-backup.sqlite3
+MEOWFIK_HOME=/path/to/fresh-state meowfik pair --role operator --out /path/to/fresh-state/operator.token
+```
+
+Restore requires an unused state directory and verifies the backup before publishing it. Use the original operator token or create a new one before starting the restored gateway on an available port. The snapshot includes threads, approvals, memory, usage and device grant hashes. It excludes device token files, provider credentials, skills on disk and worker-side receipt journals. Keep the snapshot private.
+
 ## Model, profile and skills
 
 Start the gateway with a built-in provider and enter its API key when prompted. For unattended use, supply the provider's key environment variable or use `--api-key-file` with a 0600 file. Bare `serve` still starts offline when no provider is configured.

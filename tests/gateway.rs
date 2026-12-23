@@ -1336,3 +1336,63 @@ fn worker_reconnects_with_no_job_replay_and_stops_on_revocation() {
     output(cli().args(["revoke", id]));
     wait(|| worker.0.try_wait().unwrap().is_some());
 }
+
+#[test]
+fn backup_restores_live_gateway_state_without_overwriting() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let original = fixture.path().join("original");
+    let restored = fixture.path().join("restored");
+    let snapshot = fixture.path().join("gateway-backup.sqlite3");
+    let reserve_port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let port = reserve_port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&original, &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port.to_string()]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    chat(cli().args(["chat", "/remember board from snapshot"]));
+    output(cli().args(["backup", "--out"]).arg(&snapshot));
+    assert_eq!(std::fs::metadata(&snapshot).unwrap().mode() & 0o777, 0o600);
+    assert!(
+        !cli()
+            .args(["backup", "--out"])
+            .arg(&snapshot)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    chat(cli().args(["chat", "/remember board after snapshot"]));
+
+    let restore = || command(&restored, &url);
+    output(restore().args(["restore", "--from"]).arg(&snapshot));
+    assert!(
+        !restore()
+            .args(["restore", "--from"])
+            .arg(&snapshot)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!restored.join("operator.token").exists());
+    output(
+        restore()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(restored.join("operator.token")),
+    );
+    let second_port = reserve_port();
+    let second_url = format!("http://127.0.0.1:{second_port}");
+    let second = || command(&restored, &second_url);
+    let _restarted = launch(second().args(["serve", "--port", &second_port.to_string()]));
+    wait(|| second().arg("threads").output().unwrap().status.success());
+    let facts = chat(second().args(["chat", "/recall board"]));
+    assert!(facts.contains("board from snapshot"));
+    assert!(!facts.contains("board after snapshot"));
+}

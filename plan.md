@@ -20,6 +20,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Extensions.** The gateway can register multiple explicitly allowed stdio MCP servers, distinguish namespaced tools, and recheck the selected schema after approval.
 
+**Backups.** Online SQLite snapshots can be restored into a clean gateway directory. The restore smoke test checks a state snapshot taken while the original daemon is serving.
+
 **Next backend work** covers extending workspace checks, provider-side currency limits and board measurements.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
@@ -52,7 +54,8 @@ The [scripted Ratatui demo](src/tui.rs) uses OpenCode's collapsible session layo
 - [x] Day 5 — Load the default persona and test streaming, tool validation and interrupted responses with a scripted provider.
 - [ ] Day 5 — Enforce spending limits and exercise cancellation during live inference.
 - [x] Day 6 — Preview and approve one version-checked patch from the second client.
-- [ ] Day 7 — Interrupt the connection and restart mid-edit. Reconcile receipts, restore a backup and measure board resource use.
+- [ ] Day 7 — Interrupt the connection and restart mid-edit. Measure board resource use and test recovery on the physical device.
+- [x] Day 7 — Reconcile receipts and restore a live gateway snapshot into fresh state.
 
 ## Release checklist
 
