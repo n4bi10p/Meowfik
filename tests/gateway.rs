@@ -797,15 +797,18 @@ fn acp_uses_scoped_worker_and_gateway_approvals() {
             .arg(root.path()),
     );
     wait(|| output(cli().arg("workers")).to_string().contains(worker));
-    let mut bridge = Process(
-        cli()
-            .args(["acp", "--worker", worker, "--root"])
-            .arg(root.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let open_bridge = || {
+        Process(
+            cli()
+                .args(["acp", "--worker", worker, "--root"])
+                .arg(root.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut bridge = open_bridge();
     let mut input = bridge.0.stdin.take().unwrap();
     let stdout = bridge.0.stdout.take().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -893,4 +896,62 @@ fn acp_uses_scoped_worker_and_gateway_approvals() {
     assert_eq!(std::fs::read_to_string(target).unwrap(), "after");
     drop(bridge);
     reader.join().unwrap();
+    let mut bridge = open_bridge();
+    let mut stdin = bridge.0.stdin.take().unwrap();
+    let mut stdout = BufReader::new(bridge.0.stdout.take().unwrap());
+    let mut next = || {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    writeln!(
+        stdin,
+        "{}",
+        rpc(6, "initialize", json!({"protocolVersion":1}))
+    )
+    .unwrap();
+    assert_eq!(next()["result"]["agentCapabilities"]["loadSession"], true);
+    writeln!(
+        stdin,
+        "{}",
+        rpc(7, "session/list", json!({"cwd":root.path()}))
+    )
+    .unwrap();
+    assert_eq!(next()["result"]["sessions"][0]["sessionId"], session);
+    writeln!(
+        stdin,
+        "{}",
+        rpc(
+            8,
+            "session/load",
+            json!({"sessionId":session,"cwd":root.path(),"mcpServers":[]})
+        )
+    )
+    .unwrap();
+    let mut restored = false;
+    loop {
+        let frame = next();
+        if frame["id"] == 8 {
+            assert!(frame.get("result").is_some(), "{frame}");
+            break;
+        }
+        if frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
+            restored |= frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Updated doc");
+        }
+    }
+    assert!(restored);
+    writeln!(
+        stdin,
+        "{}",
+        rpc(
+            9,
+            "session/resume",
+            json!({"sessionId":session,"cwd":root.path()})
+        )
+    )
+    .unwrap();
+    assert_eq!(next()["id"], 9);
 }

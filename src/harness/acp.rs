@@ -68,6 +68,92 @@ struct Bridge {
 }
 
 impl Bridge {
+    fn scope(&self) -> AcpScope {
+        AcpScope {
+            workspace: workspace_scope(&self.root),
+            worker: self.worker.clone(),
+        }
+    }
+
+    async fn restore(&self, id: &str, replay: bool) -> Result<()> {
+        ensure!(
+            valid(id) && id.starts_with("acp-"),
+            "invalid ACP session ID"
+        );
+        let result = self
+            .client
+            .request(
+                &format!("acp/sessions/{id}/resume"),
+                Some(json!(self.scope())),
+            )
+            .await?;
+        if !replay {
+            return Ok(());
+        }
+        let end = result["through"]
+            .as_u64()
+            .context("missing history cursor")?;
+        let mut after = 0;
+        while after < end {
+            let page = self
+                .client
+                .request(&format!("threads/{id}/events?after={after}"), None)
+                .await?;
+            let events: Vec<Event> = serde_json::from_value(page)?;
+            ensure!(
+                !events.is_empty(),
+                "ACP history ended before its saved cursor"
+            );
+            for event in events {
+                ensure!(
+                    after.checked_add(1) == Some(event.seq),
+                    "ACP history sequence gap"
+                );
+                after = event.seq;
+                if after > end {
+                    break;
+                }
+                match event.kind.as_str(){
+                    "user"=>self.output.update(id,json!({
+                        "sessionUpdate":"user_message_chunk","content":{"type":"text","text":event.data}
+                    })).await?,
+                    "completed"=>self.output.chunk(id,event.data.as_str().unwrap_or_default()).await?,
+                    "failed"=>self.output.chunk(id,&format!("Gateway run failed: {}",event.data.as_str().unwrap_or_default())).await?,
+                    _=>()
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn list(&self, params: &Value) -> Result<Value> {
+        if let Some(cwd) = params.get("cwd") {
+            let cwd = PathBuf::from(cwd.as_str().context("invalid ACP cwd")?);
+            ensure!(
+                cwd.is_absolute() && cwd.canonicalize()? == self.root,
+                "registered for a different workspace"
+            );
+        }
+        let cursor = params
+            .get("cursor")
+            .map(|value| value.as_str().context("invalid ACP cursor"))
+            .transpose()?;
+        let mut result = self
+            .client
+            .request(
+                "acp/list",
+                Some(json!({"scope":self.scope(),"cursor":cursor})),
+            )
+            .await?;
+        let sessions = result["sessions"]
+            .as_array_mut()
+            .context("invalid gateway session catalog")?;
+        for session in sessions {
+            session["cwd"] = json!(self.root);
+        }
+        Ok(result)
+    }
+
     async fn validate_workspace(&self, params: &Value) -> Result<()> {
         let cwd = PathBuf::from(
             params["cwd"]
@@ -331,7 +417,7 @@ pub async fn open(client: Client, root: PathBuf, worker: Option<String>) -> Resu
                 initialized = true;
                 output.result(id,json!({
                     "protocolVersion":1,"agentInfo":{"name":"meowfik","title":"Meowfik","version":env!("CARGO_PKG_VERSION")},
-                    "agentCapabilities":{"loadSession":false},"authMethods":[]
+                    "agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{}}},"authMethods":[]
                 })).await?;
             }
             "session/new" => {
@@ -342,11 +428,49 @@ pub async fn open(client: Client, root: PathBuf, worker: Option<String>) -> Resu
                 } else if let Err(error) = bridge.validate_workspace(params).await {
                     output.error(id, -32602, clean(&error.to_string())).await?;
                 } else {
-                    let session = format!("acp-{}", uuid());
-                    sessions.insert(session.clone(), None);
-                    output.result(id, json!({"sessionId":session})).await?;
+                    match bridge
+                        .client
+                        .request("acp/sessions", Some(json!(bridge.scope())))
+                        .await
+                    {
+                        Ok(result) => {
+                            let key = result["sessionId"]
+                                .as_str()
+                                .context("missing ACP session ID")?;
+                            sessions.insert(key.to_owned(), None);
+                            output.result(id, result).await?;
+                        }
+                        Err(error) => output.error(id, -32000, clean(&error.to_string())).await?,
+                    }
                 }
             }
+            "session/load" | "session/resume" => {
+                if sessions.get(session).is_some_and(Option::is_some)
+                    || sessions.len() >= 64 && !sessions.contains_key(session)
+                {
+                    output
+                        .error(
+                            id,
+                            -32000,
+                            "session is busy or ACP connection has reached 64 sessions",
+                        )
+                        .await?;
+                } else if let Err(error) = bridge.validate_workspace(params).await {
+                    output.error(id, -32602, clean(&error.to_string())).await?;
+                } else {
+                    match bridge.restore(session, method == "session/load").await {
+                        Ok(()) => {
+                            sessions.insert(session.to_owned(), None);
+                            output.result(id, json!({})).await?;
+                        }
+                        Err(error) => output.error(id, -32002, clean(&error.to_string())).await?,
+                    }
+                }
+            }
+            "session/list" => match bridge.list(params).await {
+                Ok(result) => output.result(id, result).await?,
+                Err(error) => output.error(id, -32602, clean(&error.to_string())).await?,
+            },
             "session/prompt" => {
                 let Some(slot) = sessions.get_mut(session) else {
                     output.error(id, -32002, "unknown ACP session").await?;

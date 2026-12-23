@@ -130,6 +130,9 @@ pub async fn serve(
         .route("/v1/turns", post(start))
         .route("/v1/decisions/{action}/{id}", post(decision))
         .route("/v1/runs/{run}/reconcile", post(reconcile))
+        .route("/v1/acp/sessions", post(acp_new))
+        .route("/v1/acp/sessions/{id}/resume", post(acp_resume))
+        .route("/v1/acp/list", post(acp_list))
         .route("/v1/control", get(control))
         .route("/v1/worker", get(worker))
         .layer(DefaultBodyLimit::max(65536))
@@ -247,6 +250,46 @@ async fn decision(
     let user = auth(&s.db, &h, &["operator"])?;
     Ok(Json(s.db.decide(&action, &id, &user.id).map_err(bad)?))
 }
+async fn acp_new(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Json(scope): Json<AcpScope>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        json!({"sessionId":s.db.acp_new(&user.id,&scope).map_err(bad)?}),
+    ))
+}
+
+async fn acp_resume(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(id): Param<String>,
+    Json(scope): Json<AcpScope>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        json!({"through":s.db.acp_resume(&user.id,&id,&scope).map_err(bad)?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct AcpList {
+    scope: AcpScope,
+    cursor: Option<String>,
+}
+async fn acp_list(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Json(query): Json<AcpList>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.acp_list(&user.id, &query.scope, query.cursor.as_deref())
+            .map_err(bad)?,
+    ))
+}
+
 async fn reconcile(
     State(s): State<Server>,
     h: HeaderMap,

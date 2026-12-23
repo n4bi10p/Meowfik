@@ -159,7 +159,7 @@ impl Client {
             token,
         })
     }
-    async fn request(&self, path: &str, data: Option<Value>) -> Result<Value> {
+    pub(super) async fn request(&self, path: &str, data: Option<Value>) -> Result<Value> {
         let url = self.url.join(&format!("/v1/{path}"))?;
         let req = if let Some(data) = data {
             self.http.post(url).json(&data)

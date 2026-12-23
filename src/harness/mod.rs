@@ -60,6 +60,23 @@ struct Turn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_scope: Option<String>,
 }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AcpScope {
+    workspace: String,
+    worker: Option<String>,
+}
+impl AcpScope {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.workspace.len() == 64
+                && self.workspace.bytes().all(|b| b.is_ascii_hexdigit())
+                && self.worker.as_deref().is_none_or(valid),
+            "invalid ACP workspace scope"
+        );
+        Ok(())
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct Job {
     id: String,

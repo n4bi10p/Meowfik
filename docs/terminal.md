@@ -121,7 +121,7 @@ The worker must be running for the same canonical directory. Omit `--worker` for
 
 The [ACP v1 bridge](https://agentclientprotocol.com/protocol/v1/prompt-turn) accepts text prompts, sends streaming updates, and handles cancellation. It rejects a different working directory, additional directories, and session-supplied MCP servers. The gateway's configured MCP tools and existing approval rules apply. When the bridge displays an approval request, switch to `meowfik tui --thread SESSION_ID` or use the CLI approval ID. T3 Code permission modes do not resolve Meowfik approvals.
 
-ACP sessions currently live for the lifetime of the bridge process. The underlying thread remains in the gateway and can be inspected or continued from the CLI or TUI after the process exits. Native ACP import and session reload remain open.
+ACP sessions are stored by gateway device credential, workspace and worker. T3 Code can list, load or resume sessions created through this bridge. A load replays the text transcript. Resume attaches without replay. Keep the same device token and workspace registration across bridge restarts. The underlying thread is also available from the CLI and TUI.
 
 ## Model, profile and skills
 

@@ -101,7 +101,7 @@ impl Db {
         db.busy_timeout(Duration::from_secs(3))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         ensure!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? <= 3,
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? <= 4,
             "unsupported gateway schema"
         );
         db.execute_batch(include_str!("schema.sql"))?;
@@ -396,6 +396,62 @@ impl Db {
             Ok(())
         })
     }
+    pub fn acp_new(&self, device: &str, scope: &AcpScope) -> Result<String> {
+        scope.validate()?;
+        let id = format!("acp-{}", uuid());
+        self.write(|db| {
+            db.execute(
+                "INSERT INTO acp_sessions (id,device,workspace,worker) VALUES (?1,?2,?3,?4)",
+                params![id, device, scope.workspace, scope.worker],
+            )?;
+            Ok(id)
+        })
+    }
+
+    pub fn acp_resume(&self, device: &str, id: &str, scope: &AcpScope) -> Result<u64> {
+        scope.validate()?;
+        self.with(|db| {
+            db.query_row(
+                "SELECT coalesce((SELECT max(seq) FROM events WHERE thread=s.id),0)
+                 FROM acp_sessions s WHERE id=?1 AND device=?2 AND workspace=?3 AND worker IS ?4",
+                params![id, device, scope.workspace, scope.worker],
+                |r| r.get::<_, u64>(0),
+            )
+            .context("ACP session is unknown in this workspace")
+        })
+    }
+
+    pub fn acp_list(&self, device: &str, scope: &AcpScope, cursor: Option<&str>) -> Result<Value> {
+        scope.validate()?;
+        ensure!(
+            cursor.is_none_or(|id| id.starts_with("acp-") && valid(id)),
+            "invalid ACP session cursor"
+        );
+        self.with(|db| {
+            let mut stmt=db.prepare(
+                "SELECT id, (SELECT substr(json_extract(data,'$'),1,72) FROM events
+                             WHERE thread=s.id AND kind='user' ORDER BY seq LIMIT 1)
+                 FROM acp_sessions s WHERE device=?1 AND workspace=?2 AND worker IS ?3
+                   AND id>?4 ORDER BY id LIMIT 41",
+            )?;
+            let mut rows=stmt.query(params![device,scope.workspace,scope.worker,cursor.unwrap_or_default()])?;
+            let mut sessions=Vec::<Value>::new();
+            let mut next=None;
+            while let Some(row)=rows.next()? {
+                if sessions.len()==40 {
+                    next=sessions.last().and_then(|s|s["sessionId"].as_str()).map(str::to_owned);
+                    break
+                }
+                sessions.push(json!({"sessionId":row.get::<_,String>(0)?,
+                    "title":row.get::<_,Option<String>>(1)?.map(|s|clean(&s).replace(['\t','\n']," "))
+                }));
+            }
+            let mut result=json!({"sessions":sessions});
+            if let Some(cursor)=next {result["nextCursor"]=json!(cursor);}
+            Ok(result)
+        })
+    }
+
     pub fn effects(&self, run: &str) -> Result<Vec<FileEffect>> {
         self.with(|db| {
             let mut stmt = db.prepare(
