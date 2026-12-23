@@ -22,4 +22,6 @@ CREATE INDEX IF NOT EXISTS inference_by_day ON inference_requests(day);
 CREATE TABLE IF NOT EXISTS acp_sessions (
  id TEXT PRIMARY KEY, device TEXT NOT NULL, workspace TEXT NOT NULL, worker TEXT);
 CREATE INDEX IF NOT EXISTS acp_sessions_scope ON acp_sessions(device, workspace, worker, id);
-PRAGMA user_version=4;
+CREATE TABLE IF NOT EXISTS memory_versions (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL DEFAULT 1);
+PRAGMA user_version=5;

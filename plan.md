@@ -14,6 +14,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Terminal integration.** The ACP v1 bridge starts scoped sessions, streams updates, and accepts cancellation. It lists, loads and resumes saved sessions within their registered workspace. It keeps approvals in the gateway so an operator can review them from the CLI or TUI.
 
+**Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Migration preserves facts from earlier gateways.
+
 **Next backend work** covers patch sets, provider-side currency limits and board measurements.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.

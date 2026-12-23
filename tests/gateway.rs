@@ -955,3 +955,65 @@ fn acp_uses_scoped_worker_and_gateway_approvals() {
     .unwrap();
     assert_eq!(next()["id"], 9);
 }
+
+#[test]
+fn memory_migrates_and_requires_the_current_thread_and_revision() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("state");
+    std::fs::DirBuilder::new().create(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    {
+        let db = rusqlite::Connection::open(dir.join("gateway.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE memory USING fts5(thread UNINDEXED,fact);
+            INSERT INTO memory(rowid,thread,fact) VALUES (7,'main','board is x86');
+            PRAGMA user_version=4;",
+        )
+        .unwrap();
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&dir, &url);
+    let start = || launch(cli().args(["serve", "--port", &port.to_string()]));
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    let gateway = start();
+    wait(ready);
+    assert!(chat(cli().args(["chat", "/memory"])).contains(r#""revision":1"#));
+    assert!(
+        !cli()
+            .args(["chat", "--thread", "other", "/correct 7 1 board is fake"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(chat(cli().args(["chat", "/correct 7 1 board is ARM64"])).contains("revision 2"));
+    assert!(
+        !cli()
+            .args(["chat", "/correct 7 1 board is stale"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    drop(gateway);
+    let _restarted = start();
+    wait(ready);
+    let recalled = chat(cli().args(["chat", "/recall board"]));
+    assert!(recalled.contains("board is ARM64") && recalled.contains(r#""revision":2"#));
+    assert!(!chat(cli().args(["chat", "--thread", "other", "/recall board"])).contains("ARM64"));
+    chat(cli().args(["chat", "/forget 7"]));
+    assert!(chat(cli().args(["chat", "/remember new board fact"])).contains("fact #8"));
+    assert!(
+        !cli()
+            .args(["chat", "/correct 7 2 old board"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}

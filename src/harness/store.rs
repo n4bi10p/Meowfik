@@ -97,14 +97,20 @@ fn transition(db: &Connection, id: &str, next: &str, data: Value) -> Result<()> 
 impl Db {
     pub fn open(home: &Path) -> Result<Self> {
         private_state(home)?;
-        let db = Connection::open(home.join("gateway.sqlite3"))?;
+        let mut db = Connection::open(home.join("gateway.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
-        ensure!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? <= 4,
-            "unsupported gateway schema"
-        );
-        db.execute_batch(include_str!("schema.sql"))?;
+        let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = migration.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?;
+        ensure!(version <= 5, "unsupported gateway schema");
+        migration.execute_batch(include_str!("schema.sql"))?;
+        if version < 5 {
+            migration.execute(
+                "INSERT INTO memory_versions(id) SELECT rowid FROM memory",
+                [],
+            )?;
+        }
+        migration.commit()?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
     fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -556,37 +562,95 @@ impl Db {
         }
         self.with(|db| {
             let mut stmt = db.prepare(
-                "SELECT rowid,fact FROM memory WHERE thread=?1 AND memory MATCH ?2 ORDER BY rank LIMIT 5"
+                "SELECT memory.rowid,fact,revision FROM memory JOIN memory_versions v ON v.id=memory.rowid
+                 WHERE memory.thread=?1 AND memory MATCH ?2 ORDER BY rank LIMIT 5"
             )?;
-            let rows = stmt.query_map(params![thread,terms],|r| {
-                Ok(json!({"id":r.get::<_,i64>(0)?,"fact":r.get::<_,String>(1)?}))
-            })?;
+            let rows = stmt.query_map(params![thread,terms],memory_json)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
-    pub fn remember(&self, id: &str, thread: &str, text: &str) -> Result<String> {
-        self.write(|db| {
-            ensure!(phase(db, id)? == "running", "run stopped");
-            if let Some(n) = text.strip_prefix("/forget ") {
-                ensure!(
-                    db.execute(
-                        "DELETE FROM memory WHERE thread=?1 AND rowid=?2",
-                        params![thread, n.parse::<i64>()?]
-                    )? == 1,
-                    "no such memory"
-                );
-                return Ok("Forgot fact.".into());
-            }
-            let fact = text.trim_start_matches("/remember ").trim();
-            ensure!(
-                !fact.is_empty() && fact.len() <= 1024,
-                "expected a fact up to 1024 bytes"
-            );
-            db.execute(
-                "INSERT INTO memory(thread,fact) VALUES(?1,?2)",
-                params![thread, fact],
+
+    pub fn memory(&self, thread: &str) -> Result<Vec<Value>> {
+        self.with(|db|{
+            let mut stmt=db.prepare(
+                "SELECT memory.rowid,fact,revision FROM memory JOIN memory_versions v ON v.id=memory.rowid
+                 WHERE memory.thread=?1 ORDER BY memory.rowid DESC LIMIT 25"
             )?;
-            Ok(format!("Saved fact #{}", db.last_insert_rowid()))
+            let rows=stmt.query_map([thread],memory_json)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+
+    pub fn remember(&self, run: &str, thread: &str, fact: &str) -> Result<String> {
+        let fact = bounded_fact(fact)?;
+        self.write(|db| {
+            ensure!(phase(db, run)? == "running", "run stopped");
+            db.execute("INSERT INTO memory_versions DEFAULT VALUES", [])?;
+            let id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO memory(rowid,thread,fact) VALUES(?1,?2,?3)",
+                params![id, thread, fact],
+            )?;
+            Ok(format!("Saved fact #{id} (revision 1)"))
+        })
+    }
+
+    pub fn forget(&self, run: &str, thread: &str, id: i64) -> Result<String> {
+        self.write(|db| {
+            ensure!(phase(db, run)? == "running", "run stopped");
+            let removed = db.execute(
+                "DELETE FROM memory WHERE thread=?1 AND rowid=?2",
+                params![thread, id],
+            )?;
+            ensure!(removed == 1, "no such memory");
+            db.execute("DELETE FROM memory_versions WHERE id=?1", [id])?;
+            Ok("Forgot fact.".into())
+        })
+    }
+
+    pub fn correct(
+        &self,
+        run: &str,
+        thread: &str,
+        id: i64,
+        revision: u32,
+        fact: &str,
+    ) -> Result<String> {
+        let fact = bounded_fact(fact)?;
+        self.write(|db| {
+            ensure!(phase(db, run)? == "running", "run stopped");
+            let matched = db.execute(
+                "UPDATE memory_versions SET revision=revision+1 WHERE id=?1 AND revision=?2
+                 AND EXISTS (SELECT 1 FROM memory WHERE rowid=?1 AND thread=?3)",
+                params![id, revision, thread],
+            )?;
+            ensure!(
+                matched == 1,
+                "fact is missing from this thread or the revision has changed; use /memory"
+            );
+            db.execute(
+                "UPDATE memory SET fact=?2 WHERE rowid=?1",
+                params![id, fact],
+            )?;
+            Ok(format!(
+                "Updated fact #{id} (revision {})",
+                u64::from(revision) + 1
+            ))
+        })
+    }
+}
+
+fn bounded_fact(text: &str) -> Result<&str> {
+    let fact = text.trim();
+    ensure!(
+        !fact.is_empty() && fact.len() <= 1024,
+        "expected a fact up to 1024 bytes"
+    );
+    Ok(fact)
+}
+
+fn memory_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"id":row.get::<_,i64>(0)?,"fact":row.get::<_,String>(1)?,"revision":row.get::<_,u64>(2)?}),
+    )
 }

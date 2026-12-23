@@ -43,7 +43,7 @@ struct View {
     reconnecting: bool,
     model: Option<String>,
     usage: Option<(u64, u64)>,
-    help_requested: bool,
+    response: transcript::Response,
     picker: Option<Picker>,
 }
 

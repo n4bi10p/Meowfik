@@ -19,7 +19,7 @@ In terminal B, from the same directory, start the TUI.
 ./target/release/meowfik tui
 ```
 
-Try `/help`, `/remember target board is ARM64`, `/recall board` and `/forget 1` using the returned fact ID. Recall matches up to five facts from the current thread. Forget removes a fact from search. Old messages, including answers that mention a fact, remain in the journal. Only completed model conversations enter the recent conversation history. Explicit local commands stay out of that history.
+Try `/help`, `/remember target board is ARM64`, and `/recall board`. Use `/memory` to list the latest 25 facts in the thread with their IDs and revisions. `/correct 1 1 target board is the UNO Q` updates fact 1 only if it is still at revision 1. Use `/forget 1` to delete that fact from recall. Recall matches up to five facts from the current thread. Forget removes a fact from search. Old messages, including answers that mention a fact, remain in the journal. Only completed model conversations enter the recent conversation history. Explicit local commands stay out of that history.
 
 ### Terminal controls
 

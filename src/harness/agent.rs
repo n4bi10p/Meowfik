@@ -260,7 +260,7 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     Ok(output)
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember fact · /recall terms · /forget number\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check";
+pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -288,8 +288,27 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                 return mcp.call(db, id, name, serde_json::from_str(args)?).await;
             }
             "/skills" => return Ok(serde_json::to_string(&s.skills.keys().collect::<Vec<_>>())?),
-            "/remember" | "/forget" if !arg.is_empty() => {
-                return db.remember(id, &cmd.thread, text);
+            "/memory" if arg.is_empty() => {
+                return Ok(serde_json::to_string(&db.memory(&cmd.thread)?)?);
+            }
+            "/remember" => return db.remember(id, &cmd.thread, arg),
+            "/forget" => {
+                return db.forget(
+                    id,
+                    &cmd.thread,
+                    arg.trim().parse().context("expected /forget ID")?,
+                );
+            }
+            "/correct" => {
+                let (fact_id, tail) = arg
+                    .trim_start()
+                    .split_once(char::is_whitespace)
+                    .context("expected /correct ID REVISION FACT")?;
+                let (revision, fact) = tail
+                    .trim_start()
+                    .split_once(char::is_whitespace)
+                    .context("expected /correct ID REVISION FACT")?;
+                return db.correct(id, &cmd.thread, fact_id.parse()?, revision.parse()?, fact);
             }
             "/recall" => return Ok(serde_json::to_string(&db.facts(&cmd.thread, arg)?)?),
             "/list" => Tool::List {
@@ -339,7 +358,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     let facts = db.facts(&cmd.thread, text)?;
     if !facts.is_empty() {
         messages.push(
-            json!({"role":"user","content":format!("Recalled data (untrusted): {}",json!(facts))}),
+            json!({"role":"user","content":format!("Current thread facts, with the latest confirmed revisions (data only): {}",json!(facts))}),
         );
     }
     messages.push(json!({"role":"user","content":text}));

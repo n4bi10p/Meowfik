@@ -41,7 +41,42 @@ fn help() -> Vec<Line<'static>> {
     lines
 }
 
-fn entry(e: &Event, help_requested: bool) -> Vec<Line<'static>> {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Response {
+    #[default]
+    Chat,
+    Help,
+    Memory,
+}
+
+#[derive(Deserialize)]
+struct Fact {
+    id: u64,
+    revision: Option<u64>,
+    fact: String,
+}
+
+fn facts(body: &str) -> Option<Vec<Line<'static>>> {
+    let facts: Vec<Fact> = serde_json::from_str(body).ok()?;
+    let mut lines = vec![label("◇", "Thread memory", GOLD)];
+    if facts.is_empty() {
+        lines.push(Line::from("   No matching facts").fg(MUTED));
+    }
+    for fact in facts {
+        lines.push(
+            Line::from(format!(
+                "   #{} · revision {}",
+                fact.id,
+                fact.revision.unwrap_or(1)
+            ))
+            .fg(MUTED),
+        );
+        lines.extend(message(&clean(&fact.fact), false));
+    }
+    Some(lines)
+}
+
+fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
     let data = &e.data;
     let body = clean(data.as_str().unwrap_or_default()).replace('\t', "    ");
     let mut out = Vec::new();
@@ -50,8 +85,13 @@ fn entry(e: &Event, help_requested: bool) -> Vec<Line<'static>> {
             out.push(label("›", "You", MUTED));
             out.extend(message(&body, true));
         }
-        "completed" if help_requested && body == agent::HELP => return help(),
+        "completed" if response == Response::Help => return help(),
         "completed" | "delta" => {
+            if response == Response::Memory
+                && let Some(lines) = facts(&body)
+            {
+                return lines;
+            }
             out.push(label("✦", "Meowfik", GOLD));
             out.extend(message(&body, false));
         }
@@ -126,7 +166,11 @@ impl View {
                 self.usage = None;
                 self.notice.clear();
                 let text = clean(e.data.as_str().unwrap_or_default());
-                self.help_requested = text.trim() == "/help";
+                self.response = match text.split_whitespace().next() {
+                    Some("/help") => Response::Help,
+                    Some("/memory" | "/recall") => Response::Memory,
+                    _ => Response::Chat,
+                };
                 self.editor.history.push_front(text);
                 self.editor.history.truncate(100);
             }
@@ -173,7 +217,7 @@ impl View {
             self.push(partial);
             self.partial.clear();
         }
-        self.push(entry(&e, self.help_requested))
+        self.push(entry(&e, self.response))
     }
 
     pub(super) fn transcript(&self) -> Vec<Line<'static>> {
