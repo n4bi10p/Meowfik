@@ -1,5 +1,6 @@
 mod agent;
 mod client;
+mod feed;
 mod gateway;
 mod mcp;
 mod providers;

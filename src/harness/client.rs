@@ -1,4 +1,5 @@
 use super::*;
+use feed::{Feed, Update};
 use futures_util::{SinkExt, StreamExt};
 use std::{io::Write, os::unix::fs::MetadataExt};
 use tokio_tungstenite::{
@@ -62,6 +63,9 @@ pub enum Action {
         thread: String,
         #[arg(long, default_value_t = 0)]
         after: u64,
+        /// Emit newline-delimited JSON events on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Start a turn. Supply --id for safe retries.
     Chat {
@@ -73,6 +77,9 @@ pub enum Action {
         id: Option<String>,
         #[arg(long)]
         detach: bool,
+        /// Emit newline-delimited JSON events on stdout.
+        #[arg(long)]
+        json: bool,
         text: String,
     },
     Approve {
@@ -191,12 +198,27 @@ impl Client {
         self.socket(&format!("control?thread={thread}&after={after}"))
             .await
     }
-    async fn follow(&self, thread: &str, after: u64, run: Option<&str>) -> Result<()> {
-        let mut socket = self.feed(thread, after).await?;
+    async fn follow(self, thread: String, after: u64, run: Option<&str>, json: bool) -> Result<()> {
+        let mut feed = Feed::open(self, thread, after).await?;
         let mut streaming = false;
         loop {
-            let event: Event = receive(&mut socket).await?;
+            let event = match feed.next().await? {
+                Update::Event(event) => event,
+                Update::Disconnected => {
+                    eprintln!("Gateway disconnected. Reconnecting to replay missed events.");
+                    continue;
+                }
+                Update::Connected => continue,
+            };
             if run.is_some_and(|r| event.run != r) {
+                continue;
+            }
+            if json {
+                crate::json(&event)?;
+                if run.is_some() && event.terminal() {
+                    ensure!(event.kind == "completed", "turn {}", event.kind);
+                    return Ok(());
+                }
                 continue;
             }
             let mut stdout = std::io::stdout().lock();
@@ -254,7 +276,11 @@ impl Client {
 }
 pub async fn receive<T: serde::de::DeserializeOwned>(socket: &mut Socket) -> Result<T> {
     loop {
-        match socket.next().await.context("gateway disconnected")?? {
+        match tokio::time::timeout(Duration::from_secs(45), socket.next())
+            .await
+            .context("gateway heartbeat timed out")?
+            .context("gateway disconnected")??
+        {
             Message::Text(text) => return Ok(serde_json::from_str(&text)?),
             Message::Ping(_) => socket.flush().await?,
             Message::Pong(_) => (),
@@ -307,12 +333,17 @@ pub async fn run(action: Action) -> Result<()> {
                 .request(&format!("threads/{thread}/events?after={after}"), None)
                 .await?
         }
-        Action::Attach { thread, after } => return client()?.follow(&thread, after, None).await,
+        Action::Attach {
+            thread,
+            after,
+            json,
+        } => return client()?.follow(thread, after, None, json).await,
         Action::Chat {
             thread,
             worker,
             id,
             detach,
+            json,
             text,
         } => {
             let client = client()?;
@@ -329,9 +360,10 @@ pub async fn run(action: Action) -> Result<()> {
                 eprintln!("Run {run}");
                 return client
                     .follow(
-                        &thread,
+                        thread,
                         receipt["after"].as_u64().context("missing cursor")?,
                         Some(run),
+                        json,
                     )
                     .await;
             }

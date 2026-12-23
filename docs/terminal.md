@@ -41,7 +41,7 @@ The welcome screen centers the pixel cat and composer. In a conversation the com
 
 The TUI uses an original pixel mascot with a warm accent inspired by the [Hermes banner](https://github.com/NousResearch/hermes-agent/blob/6b9936c12c3a467713029e6b27bac4dfdefe9917/hermes_cli/banner.py) and a centered prompt inspired by [OpenCode’s home view](https://github.com/anomalyco/opencode/blob/bd3006ee136168a4bca98a20f14e7a210ec3ecec/packages/tui/src/routes/home.tsx).
 
-Closing a terminal leaves submitted runs on the gateway. Reopen the same thread to replay events. A pending review takes over the transcript. Read the target and full diff or MCP arguments before pressing **Ctrl+Y** to approve once or **Ctrl+D** to deny. A review expires after 120 seconds.
+Closing a terminal leaves submitted runs on the gateway. The CLI event stream and TUI reconnect from their last event after an interruption. Reopen the same thread to replay it from the beginning. A pending review takes over the transcript. Read the target and full diff or MCP arguments before pressing **Ctrl+Y** to approve once or **Ctrl+D** to deny. A review expires after 120 seconds.
 
 ## Exercise a real worker locally
 
@@ -76,7 +76,7 @@ After approval, repeat the read to verify the content. Use `tui --worker ID --th
 | `chat --thread NAME --id KEY 'message'` | Stream a turn. Retrying identical input with the same key and operator returns the original run. Changing the payload under that key fails. |
 | `chat --detach 'message'` | Print the run ID and starting event cursor immediately. |
 | `log NAME --after N` | Read up to 128 later events as JSON. Use the last sequence as the next cursor. |
-| `attach NAME --after N` | Replay and follow the WebSocket stream. |
+| `attach NAME --after N` | Replay and follow the WebSocket stream. Use `--json` on attach or chat for one event per output line. |
 | `approve ID`, `deny ID` | Decide one approval ID. |
 | `cancel RUN` | Stop before execution. An operation already dispatched may finish. |
 | `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |

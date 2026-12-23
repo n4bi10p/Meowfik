@@ -410,3 +410,59 @@ fn viewer_disconnect_cancel_and_restart_pending_review() {
     );
     assert_eq!(std::fs::read_to_string(file).unwrap(), "unchanged");
 }
+
+#[test]
+fn json_attach_replays_only_missed_events_after_restart() {
+    use std::io::{BufRead, BufReader};
+    let state = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cli = || {
+        command(
+            &state.path().join("state"),
+            &format!("http://127.0.0.1:{port}"),
+        )
+    };
+    let start = || launch(cli().args(["serve", "--port", &port.to_string()]));
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    let gateway = start();
+    wait(ready);
+    let mut follower = Process(
+        cli()
+            .args(["attach", "--json", "main"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = follower.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let event = || -> Value {
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(7)).unwrap()).unwrap()
+    };
+    output(cli().args(["chat", "--detach", "/remember survive restart"]));
+    assert_eq!(event()["seq"], 1);
+    assert_eq!(event()["seq"], 2);
+    drop(gateway);
+    let _restarted = start();
+    wait(ready);
+    output(cli().args(["chat", "--detach", "/recall restart"]));
+    let after = event();
+    assert_eq!(after["seq"], 3);
+    assert_eq!(after["kind"], "user");
+    let result = event();
+    assert_eq!(result["seq"], 4);
+    assert!(result["data"].as_str().unwrap().contains("survive restart"));
+    drop(follower);
+    reader.join().unwrap();
+}

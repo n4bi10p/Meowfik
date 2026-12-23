@@ -36,11 +36,15 @@ impl View {
             "  /  ".fg(DIM),
             thread.to_owned().fg(MUTED),
         ]);
-        let right = Line::from(vec![
-            "● ".fg(MINT),
-            "Gateway online".fg(MUTED),
-            concat!("   v", env!("CARGO_PKG_VERSION")).fg(DIM),
-        ]);
+        let right = if self.reconnecting {
+            Line::from(vec!["◌ ".fg(GOLD), "Reconnecting".fg(INK)])
+        } else {
+            Line::from(vec![
+                "● ".fg(MINT),
+                "Gateway online".fg(MUTED),
+                concat!("   v", env!("CARGO_PKG_VERSION")).fg(DIM),
+            ])
+        };
         pair(f, row(area, area.y), left, right);
         f.render_widget(
             Line::from("─".repeat(area.width as usize)).fg(RULE),

@@ -8,6 +8,7 @@ use client::Client;
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEventKind, KeyModifiers,
 };
+use feed::{Feed, Update};
 use ratatui::prelude::*;
 use std::{collections::VecDeque, io::IsTerminal};
 
@@ -34,6 +35,7 @@ struct View {
     run: Option<String>,
     partial: String,
     legacy_gateway: bool,
+    reconnecting: bool,
     model: Option<String>,
     usage: Option<String>,
     help_requested: bool,
@@ -116,13 +118,13 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "use chat or log for pipes"
     );
-    let mut socket = client.feed(&thread, 0).await?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event>>(128);
+    let mut feed = Feed::open(client.clone(), thread.clone(), 0).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Update>>(128);
     let reader = tokio::spawn(async move {
         loop {
-            let event = client::receive(&mut socket).await;
-            let failed = event.is_err();
-            if tx.send(event).await.is_err() || failed {
+            let update = feed.next().await;
+            let failed = update.is_err();
+            if tx.send(update).await.is_err() || failed {
                 break;
             }
         }
@@ -145,10 +147,17 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
             ..View::default()
         };
         let mut dirty = true;
+        let mut pending: Option<(String, String)> = None;
         loop {
             for _ in 0..128 {
                 let Ok(e) = rx.try_recv() else { break };
-                view.accept(e?);
+                match e? {
+                    Update::Event(event) => view.accept(event),
+                    Update::Disconnected => {
+                        view.reconnecting = true;
+                    }
+                    Update::Connected => view.reconnecting = false,
+                }
                 dirty = true;
             }
             if dirty {
@@ -179,6 +188,10 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
                 Action::Continue => continue,
                 Action::Submit(text) => text,
             };
+            if view.reconnecting {
+                view.notice = "Wait for the gateway to reconnect".into();
+                continue;
+            }
             let decision = text
                 .split_once(' ')
                 .filter(|(v, _)| matches!(*v, "/approve" | "/deny" | "/cancel"));
@@ -192,12 +205,18 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
             let result = if let Some((verb, target)) = decision {
                 client.decide(&verb[1..], target).await
             } else {
+                let request = pending
+                    .take()
+                    .filter(|(draft, _)| draft == &text)
+                    .unwrap_or_else(|| (text.clone(), uuid()));
+                let id = request.1.clone();
+                pending = Some(request);
                 client
                     .submit(Turn {
                         thread: thread.clone(),
                         worker: worker.clone(),
                         text,
-                        id: uuid(),
+                        id,
                     })
                     .await
             };
@@ -205,6 +224,7 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
                 Ok(_) => {
                     if key.code == KeyCode::Enter {
                         view.editor.set(String::new());
+                        pending = None;
                     }
                     view.scroll = 0;
                     view.notice.clear()
