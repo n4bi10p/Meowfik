@@ -1,6 +1,7 @@
 //! Trusted MCP servers are explicitly registered by the operator. Each
 //! approved call verifies the selected server's allowlisted schemas again.
 mod remote;
+mod resources;
 use super::*;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -22,12 +23,16 @@ struct Settings {
     args: Vec<String>,
     endpoint: Option<String>,
     token_env: Option<String>,
+    #[serde(default)]
     allow: Vec<String>,
+    #[serde(default)]
+    allow_resources: BTreeMap<String, String>,
 }
 struct Config {
     namespace: Option<String>,
     transport: Transport,
     allow: Vec<String>,
+    allow_resources: BTreeMap<String, String>,
 }
 enum Transport {
     Stdio { command: PathBuf, args: Vec<String> },
@@ -36,11 +41,13 @@ enum Transport {
 struct Mcp {
     config: Config,
     tools: BTreeMap<String, Value>,
+    resources: BTreeMap<String, String>,
 }
 pub struct Registry {
     servers: Vec<Mcp>,
     manual: BTreeMap<String, (usize, String)>,
     model: BTreeMap<String, (usize, String)>,
+    resources: BTreeMap<String, (usize, String)>,
 }
 
 impl Registry {
@@ -52,6 +59,7 @@ impl Registry {
         let mut servers = Vec::new();
         let mut manual = BTreeMap::new();
         let mut model = BTreeMap::new();
+        let mut resources = BTreeMap::new();
         let mut namespaces = HashSet::new();
         let multiple = paths.len() > 1;
         for path in paths {
@@ -81,12 +89,27 @@ impl Registry {
                 );
                 ensure!(model.len() <= 32, "combined MCP catalog exceeds 32 tools");
             }
+            for (name, uri) in &server.config.allow_resources {
+                let alias = server
+                    .config
+                    .namespace
+                    .as_ref()
+                    .map_or_else(|| name.clone(), |namespace| format!("{namespace}.{name}"));
+                ensure!(
+                    resources
+                        .insert(alias, (servers.len(), uri.clone()))
+                        .is_none()
+                        && resources.len() <= 32,
+                    "MCP resource name collision or combined limit exceeded"
+                );
+            }
             servers.push(server);
         }
         let registry = Self {
             servers,
             manual,
             model,
+            resources,
         };
         ensure!(
             serde_json::to_vec(&registry.definitions())?.len() <= 48 * 1024,
@@ -96,7 +119,8 @@ impl Registry {
     }
 
     pub fn definitions(&self) -> Vec<Value> {
-        self.model
+        let mut definitions = self
+            .model
             .iter()
             .map(|(alias, (server, name))| {
                 let tool = &self.servers[*server].tools[name];
@@ -104,7 +128,16 @@ impl Registry {
                 "description":tool["description"].as_str().unwrap_or("Requires explicit approval."),
                 "parameters":tool["inputSchema"]}})
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if !self.resources.is_empty() {
+            definitions.push(json!({"type":"function","function":{
+                "name":"read_mcp_resource",
+                "description":"Request approval to read an enrolled MCP text resource by its registered name.",
+                "parameters":{"type":"object","required":["name"],"additionalProperties":false,
+                    "properties":{"name":{"type":"string","enum":self.resources.keys().collect::<Vec<_>>()}}}
+            }}));
+        }
+        definitions
     }
 
     pub async fn call_manual(&self, db: &Db, id: &str, name: &str, args: Value) -> Result<String> {
@@ -123,9 +156,43 @@ enum Session {
     Http(remote::Session),
 }
 
+#[derive(Clone, Copy)]
+enum Catalog {
+    Tools,
+    Resources,
+}
+
+impl Catalog {
+    fn fields(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Tools => ("tools", "tools/list", "name"),
+            Self::Resources => ("resources", "resources/list", "uri"),
+        }
+    }
+
+    fn validate(self, item: &Value) -> bool {
+        match self {
+            Self::Tools => item["inputSchema"]["type"] == "object",
+            Self::Resources => {
+                item["name"].as_str().is_some_and(|name| !name.is_empty())
+                    && item.to_string().len() <= 4096
+            }
+        }
+    }
+}
+
 fn parse_reply(msg: Value, id: u8, method: &str) -> Result<Option<Value>> {
     ensure!(msg["jsonrpc"] == "2.0", "invalid MCP response");
-    if msg.get("id").is_none() && msg["method"] == "notifications/message" {
+    if msg.get("id").is_none()
+        && matches!(
+            msg["method"].as_str(),
+            Some(
+                "notifications/message"
+                    | "notifications/tools/list_changed"
+                    | "notifications/resources/list_changed"
+            )
+        )
+    {
         return Ok(None);
     }
     ensure!(
@@ -203,14 +270,14 @@ impl Session {
         }
     }
 
-    async fn open(config: &Config) -> Result<(Self, BTreeMap<String, Value>)> {
+    async fn open(config: &Config) -> Result<(Self, Value)> {
         let mut session = match &config.transport {
             Transport::Stdio { command, args } => Self::Process(StdioSession::open(command, args)?),
             Transport::Http(endpoint) => Self::Http(remote::Session::new(endpoint.clone())),
         };
         let hello=session.rpc(1,"initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"meowfik","version":env!("CARGO_PKG_VERSION")}})).await?;
         ensure!(
-            hello["protocolVersion"] == VERSION && hello["capabilities"]["tools"].is_object(),
+            hello["protocolVersion"] == VERSION && hello["capabilities"].is_object(),
             "unsupported MCP server"
         );
         match &mut session {
@@ -221,23 +288,42 @@ impl Session {
             }
             Self::Http(http) => http.initialized().await?,
         }
-        let mut tools = BTreeMap::new();
+        Ok((session, hello["capabilities"].clone()))
+    }
+
+    async fn list(
+        &mut self,
+        capabilities: &Value,
+        kind: Catalog,
+        first: u8,
+        allowed: &[impl AsRef<str>],
+    ) -> Result<BTreeMap<String, Value>> {
+        let mut items = BTreeMap::new();
+        if allowed.is_empty() {
+            return Ok(items);
+        }
+        let (field, method, identity) = kind.fields();
+        ensure!(
+            capabilities[field].is_object(),
+            "MCP server did not negotiate {field}"
+        );
         let mut cursor: Option<String> = None;
         let mut visited = HashSet::new();
-        for page_id in 2..=5 {
+        for page_id in first..first + 4 {
             let params = cursor
                 .take()
                 .map_or_else(|| json!({}), |value| json!({"cursor":value}));
-            let catalog = session.rpc(page_id, "tools/list", params).await?;
-            for tool in catalog["tools"].as_array().context("missing MCP tools")? {
-                let name = tool["name"]
+            let catalog = self.rpc(page_id, method, params).await?;
+            for item in catalog[field]
+                .as_array()
+                .with_context(|| format!("missing MCP {field}"))?
+            {
+                let name = item[identity]
                     .as_str()
-                    .context("missing tool name")?
-                    .to_owned();
-                if config.allow.contains(&name) {
+                    .with_context(|| format!("missing MCP {identity}"))?;
+                if allowed.iter().any(|allowed| allowed.as_ref() == name) {
                     ensure!(
-                        tool["inputSchema"]["type"] == "object"
-                            && tools.insert(name, tool.clone()).is_none(),
+                        kind.validate(item) && items.insert(name.into(), item.clone()).is_none(),
                         "invalid or duplicate MCP definition"
                     );
                 }
@@ -249,7 +335,7 @@ impl Session {
                 .as_str()
                 .context("invalid MCP cursor")?;
             ensure!(
-                page_id < 5
+                page_id < first + 3
                     && !next.is_empty()
                     && next.len() <= 512
                     && visited.insert(next.to_owned()),
@@ -258,10 +344,10 @@ impl Session {
             cursor = Some(next.to_owned());
         }
         ensure!(
-            tools.len() == config.allow.len(),
-            "missing or duplicate allowlisted tool"
+            items.len() == allowed.len(),
+            "missing or duplicate allowlisted MCP {field}"
         );
-        Ok((session, tools))
+        Ok(items)
     }
     async fn close(self) {
         match self {
@@ -295,7 +381,7 @@ impl Mcp {
             "invalid MCP namespace"
         );
         ensure!(
-            !settings.allow.is_empty()
+            (!settings.allow.is_empty() || !settings.allow_resources.is_empty())
                 && settings.allow.len() <= 16
                 && settings
                     .allow
@@ -303,6 +389,7 @@ impl Mcp {
                     .all(|n| valid(n) && n.len() <= 58 && !n.contains('.')),
             "expected an explicit MCP allowlist"
         );
+        resources::validate(&settings.allow_resources)?;
         let transport = match (settings.command, settings.endpoint) {
             (Some(command), None) => {
                 ensure!(
@@ -330,10 +417,33 @@ impl Mcp {
             namespace: settings.namespace,
             transport,
             allow: settings.allow,
+            allow_resources: settings.allow_resources,
         };
-        let (session, tools) = timeout(Duration::from_secs(10), Session::open(&config)).await??;
-        session.close().await;
-        Ok(Self { config, tools })
+        let (tools, resources) = timeout(Duration::from_secs(10), async {
+            let (mut session, capabilities) = Session::open(&config).await?;
+            let result = async {
+                let tools = session
+                    .list(&capabilities, Catalog::Tools, 2, &config.allow)
+                    .await?;
+                let uris = config.allow_resources.values().cloned().collect::<Vec<_>>();
+                let resources = session
+                    .list(&capabilities, Catalog::Resources, 6, &uris)
+                    .await?;
+                Ok::<_, anyhow::Error>((tools, resources))
+            }
+            .await;
+            session.close().await;
+            result
+        })
+        .await??;
+        Ok(Self {
+            config,
+            tools,
+            resources: resources
+                .into_iter()
+                .map(|(uri, descriptor)| (uri, resources::descriptor_digest(&descriptor)))
+                .collect(),
+        })
     }
     pub async fn call(&self, db: &Db, id: &str, name: &str, args: Value) -> Result<String> {
         let definition = self.tools.get(name).context("MCP tool not allowed")?;
@@ -358,8 +468,11 @@ impl Mcp {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let (operation, response) = timeout(Duration::from_secs(20), async {
-            let (mut session, tools) = Session::open(&self.config).await?;
+            let (mut session, capabilities) = Session::open(&self.config).await?;
             let result = async {
+                let tools = session
+                    .list(&capabilities, Catalog::Tools, 2, &self.config.allow)
+                    .await?;
                 ensure!(
                     tools == self.tools,
                     "MCP definitions changed, restart and review"

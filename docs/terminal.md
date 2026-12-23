@@ -438,7 +438,17 @@ For a trusted remote server, replace `command` and `args` with an endpoint and a
 {"namespace":"notes","endpoint":"https://notes.example.org/mcp","token_env":"NOTES_MCP_TOKEN","allow":["lookup"]}
 ```
 
-The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with JSON or SSE replies and bounded sessions. The token stays in the request headers. Discovery, revalidation and session closure use the same endpoint, with redirects disabled. If the result stream disconnects after dispatch, the turn records an uncertain outcome and leaves the tool call unrepeated. This adapter handles allowlisted tools with text responses. OAuth, resource subscriptions and newer MCP revisions remain separate work.
+The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with JSON or SSE replies and bounded sessions. The token stays in the request headers. Discovery, revalidation and session closure use the same endpoint, with redirects disabled. A result stream disconnect after dispatch records an uncertain outcome. OAuth, resource subscriptions and newer MCP revisions remain separate work.
+
+### Read an MCP text resource
+
+Add an `allow_resources` map of local names to exact server-advertised URIs. A resource-only server can omit `allow`. The same mapping works for stdio and Streamable HTTP. [MCP resources specification](https://modelcontextprotocol.io/specification/2025-06-18/server/resources).
+
+```json
+{"namespace":"notes","endpoint":"https://notes.example.org/mcp","token_env":"NOTES_MCP_TOKEN","allow_resources":{"guide":"memo://team/guide"}}
+```
+
+Enter `/mcp-resource` to list the registered names, then `/mcp-resource notes.guide` to review the exact server and URI. The provider can request a read by registered name, including during a skill turn. That approval explicitly describes the model disclosure. Meowfik rechecks the selected descriptor before sending `resources/read` to its configured server. The response must contain text for the approved URI and stay within 32 KiB. The receipt records the resource and result digest.
 
 ## Limits and recovery
 

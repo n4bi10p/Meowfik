@@ -66,12 +66,14 @@ Start with a **client** on the worker owning the tool. Later expose a small read
 - Add Streamable HTTP for remote servers with pinned origins, per-server credentials and appropriate authorization. Keep an OAuth token bound to its intended server. Treat callbacks, redirects, resources and elicitation as new trust decisions.
 - Initialize and negotiate capabilities. Page through tools/list, validate schemas, map upstream names to stable provider-safe aliases and keep a reverse map keyed by worker, server and tool. Detect collisions. Advertise a compact summary and expand only relevant tools. Apply the same authorization path to tools/call as to built-ins.
 - Connect lazily. Pool by workspace, server configuration digest and security identity. Bound concurrent starts, startup time, result size, idle lifetime and retries. Mark cached entries stale on disconnect. A schema change requires fresh validation and invalidates pending approval. Never retry an uncertain mutation as a transport recovery.
-- Add resource reads, resource templates, prompt selection, progress, cancellation and list-change notifications by negotiated capability. Roots are hints to a server. Enforce actual filesystem scope outside the MCP process. Keep sampling, server-originated tool requests and automatic elicitation disabled until user-visible limits exist.
+- Add resource templates, prompt selection, progress, cancellation and list-change updates by negotiated capability. Roots are hints to a server. Enforce actual filesystem scope outside the MCP process. Keep sampling, server-originated tool requests and automatic elicitation disabled until user-visible limits exist.
 - A Meowfik MCP server could expose thread status, approved artifact reads and task submission under distinct grants. Avoid self-registration and recursive agent calls. Hide admin, credentials, raw terminals and permission-granting methods.
 
 **First fixture** — a local stdio server offers a deterministic read tool and an approval-gated write. Simulate slow initialization, name collisions, malformed JSON, updated schemas, cancellation and a disconnect after the write. Prove that the MCP and built-in versions share authorization and receipts.
 
 The gateway currently supports operator-registered stdio and [Streamable HTTP 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) servers. Both share the namespace map, allowlist and approval checks. A loopback HTTP fixture covers bearer headers, session reuse within a single call, schema drift, an SSE result and disconnect without replay.
+
+Operator-enrolled resources use separate exact URI grants and a cached name list. When a model requests a read, the operator reviews the server, URI and disclosure to the selected model. The gateway looks up the selected descriptor again after approval, verifies the response URI and records a bounded text result with its source and digest. It uses the same one-time claim and receipt path as MCP tool calls. [MCP resources specification](https://modelcontextprotocol.io/specification/2025-06-18/server/resources).
 
 ## Skills and project instructions
 

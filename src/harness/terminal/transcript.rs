@@ -43,7 +43,7 @@ fn help() -> Vec<Line<'static>> {
             "/list /read /search /replace /patch /undo /git /check /worktree",
         ),
         ("Browser", "/websearch /fetch /browse /browser /preview"),
-        ("Extensions", "/skills /skill /mcp"),
+        ("Extensions", "/skills /skill /mcp /mcp-resource"),
     ] {
         lines.push(Line::from(vec![
             format!("   {group:<14}").fg(MUTED),

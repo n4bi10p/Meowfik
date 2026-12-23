@@ -3451,6 +3451,253 @@ async fn remote_mcp_rechecks_schema_and_never_resends_an_uncertain_call() {
     mock.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_resources_require_review_and_preserve_provenance_across_transports() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const REMOTE: &str = "memo://fixture/guide";
+    let mode = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (remote_mode, remote_reads) = (mode.clone(), reads.clone());
+    let router = Router::new()
+        .route("/resources", post(move |headers: HeaderMap, Json(rpc): Json<Value>| {
+            let mode = remote_mode.load(Ordering::SeqCst);
+            let reads = remote_reads.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer fixture-resource-key");
+                let result = match rpc["method"].as_str().unwrap() {
+                    "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"resources":{}}}),
+                    "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                    "resources/list" if rpc["params"]["cursor"].is_null() => json!({
+                        "resources":[{"uri":"memo://fixture/private","name":"private"}],"nextCursor":"next"
+                    }),
+                    "resources/list" => {
+                        assert_eq!(rpc["params"]["cursor"], "next");
+                        let name = if mode == 1 { "changed" } else { "Guide" };
+                        json!({"resources":[{"uri":REMOTE,"name":name,"mimeType":"text/plain","size":20+mode}]})
+                    }
+                    "resources/read" => {
+                        assert_eq!(rpc["params"], json!({"uri":REMOTE}));
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        if mode == 4 {
+                            return ([( "content-type", "text/event-stream")],
+                                "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n").into_response();
+                        }
+                        let uri = if mode == 2 { "memo://fixture/private" } else { REMOTE };
+                        let text = if mode == 3 { "x".repeat(32769) } else { "Verified resource text".into() };
+                        json!({"contents":[{"uri":uri,"mimeType":"text/plain","text":text}]})
+                    }
+                    other => panic!("unnegotiated resource RPC {other}"),
+                };
+                Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":result})).into_response()
+            }
+        }))
+        .route("/infer", post(|Json(request): Json<Value>| async move {
+            let messages = request["messages"].as_array().unwrap();
+            assert!(messages[0]["content"].as_str().unwrap().contains("Fixture skill for MCP resource selection"));
+            let tools = request["tools"].as_array().unwrap();
+            let resource = tools.iter().find(|tool| tool["function"]["name"] == "read_mcp_resource").unwrap();
+            assert_eq!(resource["function"]["parameters"]["properties"]["name"]["enum"],
+                json!(["local.guide","remote.guide"]));
+            assert!(!tools.iter().any(|tool| tool.to_string().contains("memo://")));
+            let last = messages.last().unwrap();
+            let (delta, finish) = if last["role"] == "tool" {
+                let evidence = last["content"].as_str().unwrap();
+                assert!(evidence.contains(REMOTE) && evidence.contains("Verified resource text"));
+                (json!({"content":"The approved guide reached this turn."}), "stop")
+            } else {
+                assert_eq!(last["content"], "Read the approved guide");
+                (json!({"tool_calls":[{"index":0,"id":"resource-call","function":{
+                    "name":"read_mcp_resource","arguments":"{\"name\":\"remote.guide\"}"
+                }}]}), "tool_calls")
+            };
+            format!("data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":delta,"finish_reason":finish}]}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("resources.py");
+    let counter = temp.path().join("stdio-reads.txt");
+    std::fs::write(&script, r#"
+import json, pathlib, sys
+uri = "file:///fixture/guide"
+for line in sys.stdin:
+    cmd = json.loads(line)
+    method = cmd["method"]
+    if method == "notifications/initialized":
+        continue
+    if method == "initialize":
+        result = {"protocolVersion":"2025-06-18","capabilities":{"resources":{"listChanged":True}}}
+    elif method == "resources/list":
+        print(json.dumps({"jsonrpc":"2.0","method":"notifications/resources/list_changed"}), flush=True)
+        result = {"resources":[{"uri":uri,"name":"Local guide"}]}
+    elif method == "resources/read":
+        assert cmd["params"] == {"uri":uri}
+        with pathlib.Path(sys.argv[1]).open("a") as file:
+            file.write("read\n")
+        result = {"contents":[{"uri":uri,"text":"Local resource text"}]}
+    else:
+        raise ValueError(method)
+    print(json.dumps({"jsonrpc":"2.0","id":cmd["id"],"result":result}), flush=True)
+"#).unwrap();
+    let local = temp.path().join("local.json");
+    let remote = temp.path().join("remote.json");
+    std::fs::write(
+        &local,
+        json!({"namespace":"local","command":"/usr/bin/python3",
+        "args":[script,counter],"allow_resources":{"guide":"file:///fixture/guide"}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &remote,
+        json!({"namespace":"remote","endpoint":format!("{base}/resources"),
+        "token_env":"FIXTURE_RESOURCE_KEY","allow_resources":{"guide":REMOTE}})
+        .to_string(),
+    )
+    .unwrap();
+    let skills = temp.path().join("skills");
+    std::fs::create_dir_all(skills.join("guide")).unwrap();
+    std::fs::write(
+        skills.join("guide/SKILL.md"),
+        "Fixture skill for MCP resource selection",
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let home = temp.path().join("state");
+    let cli = || command(&home, &url);
+    let _gateway = launch(
+        cli()
+            .env("FIXTURE_RESOURCE_KEY", "fixture-resource-key")
+            .args([
+                "serve",
+                "--port",
+                &port.to_string(),
+                "--model",
+                "fixture",
+                "--no-api-key",
+                "--endpoint",
+                &format!("{base}/infer"),
+                "--skills",
+            ])
+            .arg(skills)
+            .arg("--mcp")
+            .arg(local)
+            .arg("--mcp")
+            .arg(remote),
+    );
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let listing = chat(cli().args(["chat", "/mcp-resource"]));
+    assert!(listing.contains("local.guide") && listing.contains(REMOTE));
+    assert!(!listing.contains("memo://fixture/private"));
+    let start = |id: &str, text: &str| {
+        output(cli().args(["chat", "--id", id, "--detach", text]))["run"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let events = || {
+        output(cli().args(["log", "main"]))
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let event = |run: &str, phase: &str| {
+        let mut data = None;
+        wait(|| {
+            data = events()
+                .into_iter()
+                .find(|event| event["run"] == run && event["kind"] == phase)
+                .map(|event| event["data"].clone());
+            data.is_some()
+        });
+        data.unwrap()
+    };
+    let decide =
+        |verb, approval: &Value| output(cli().args([verb, approval["id"].as_str().unwrap()]));
+    let unknown = start("unknown", "/mcp-resource memo://fixture/private");
+    assert!(
+        event(&unknown, "failed")
+            .as_str()
+            .unwrap()
+            .contains("not enrolled")
+    );
+    let denied = start("denied", "/mcp-resource local.guide");
+    decide("deny", &event(&denied, "approval"));
+    event(&denied, "denied");
+    assert!(!counter.exists());
+    let stdio = start("stdio", "/mcp-resource local.guide");
+    decide("approve", &event(&stdio, "approval"));
+    assert!(
+        event(&stdio, "completed")
+            .as_str()
+            .unwrap()
+            .contains("Local resource text")
+    );
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "read\n");
+    let command = "/mcp-resource remote.guide";
+    for (state, name, expected) in [
+        (1, "definition-drift", "definition changed"),
+        (2, "wrong-uri", "different URI"),
+        (3, "over-limit", "oversized MCP resource text"),
+        (4, "disconnect", "outcome uncertain"),
+    ] {
+        let run = start(name, command);
+        let approval = event(&run, "approval");
+        assert_eq!(approval["resource_uri"], REMOTE);
+        assert!(approval["diff"].as_str().unwrap().contains(&base));
+        assert!(!approval.to_string().contains("fixture-resource-key"));
+        mode.store(state, Ordering::SeqCst);
+        assert_eq!(reads.load(Ordering::SeqCst), state.saturating_sub(2));
+        decide("approve", &approval);
+        assert!(event(&run, "failed").as_str().unwrap().contains(expected));
+        assert_eq!(start(name, command), run);
+        assert!(
+            events()
+                .iter()
+                .all(|event| event["run"] != run || event["kind"] != "receipt")
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    mode.store(0, Ordering::SeqCst);
+    let modeled = start("skill-resource", "/skill guide Read the approved guide");
+    event(&modeled, "skill");
+    let approval = event(&modeled, "approval");
+    assert!(
+        approval["diff"]
+            .as_str()
+            .unwrap()
+            .contains("Send the returned text to the model")
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    decide("approve", &approval);
+    let receipt = event(&modeled, "receipt");
+    assert_eq!(receipt["resource_uri"], REMOTE);
+    assert_eq!(receipt["operation"], approval["id"]);
+    assert_eq!(
+        event(&modeled, "completed"),
+        "The approved guide reached this turn."
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    mock.abort();
+}
+
 #[test]
 fn opted_in_goal_reviews_report_due_checkpoints_without_model_usage() {
     let home = tempfile::tempdir().unwrap();

@@ -48,6 +48,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/skills", "List installed skills"),
     ("/skill", "Run a skill with a task"),
     ("/mcp", "Inspect or call an MCP tool"),
+    (
+        "/mcp-resource",
+        "List or review an enrolled MCP text resource",
+    ),
 ];
 
 #[derive(Default)]
@@ -118,6 +122,7 @@ impl Editor {
             "/replace" => r#"/replace {"path":"file","old":"before","new":"after"}"#,
             "/skill" => "/skill <name> <task>",
             "/mcp" => "/mcp [tool] [JSON arguments]",
+            "/mcp-resource" => "/mcp-resource [NAME]",
             _ => return None,
         })
     }

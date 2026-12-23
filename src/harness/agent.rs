@@ -309,7 +309,7 @@ fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<Strin
     db.close_goal(run, thread, id, revision, verb == "archive")
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost · /compare LEFT RIGHT text|tool\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF] · /delegate CHILD_WORKER TASK · /integrate CHILD_RUN\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost · /compare LEFT RIGHT text|tool\n/skills · /skill name task · /mcp [tool JSON] · /mcp-resource [NAME]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF] · /delegate CHILD_WORKER TASK · /integrate CHILD_RUN\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -467,6 +467,15 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                     _ => bail!(
                         "use /browser open URL, /browser click JSON, /browser follow JSON, or browser controls in the terminal"
                     ),
+                };
+            }
+            "/mcp-resource" => {
+                let mcp = s.mcp.as_ref().context("MCP disabled")?;
+                let name = arg.trim();
+                return if name.is_empty() {
+                    Ok(mcp.resource_list())
+                } else {
+                    mcp.read_resource(db, id, name, false).await
                 };
             }
             "/mcp" => {
@@ -725,6 +734,18 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                 true,
             )
             .await?
+        } else if reply.name == "read_mcp_resource" {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Resource {
+                name: String,
+            }
+            let resource: Resource = serde_json::from_value(args)?;
+            s.mcp
+                .as_ref()
+                .context("MCP disabled")?
+                .read_resource(db, id, &resource.name, true)
+                .await?
         } else if let Some(name) = reply.name.strip_prefix("mcp_") {
             s.mcp
                 .as_ref()
