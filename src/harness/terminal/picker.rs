@@ -90,6 +90,9 @@ impl Picker {
                     if row["public_browser"] == true {
                         grants.push("public browser");
                     }
+                    if row["browser_frames"] == true {
+                        grants.push("browser viewport");
+                    }
                     (Some(id.to_owned()), grants.join(" · "))
                 };
                 choices.push(Choice {

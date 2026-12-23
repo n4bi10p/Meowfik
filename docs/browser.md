@@ -49,6 +49,12 @@ Reviewed link navigation checks a unique visible anchor's accessible name and ab
 
 The terminal supports accessibility text, reviewed buttons and reviewed public links. The Chromium fixture checks one verified navigation, a mismatched destination, replay rejection, and operator handback. The gateway fixture covers takeover during a pending agent approval, approval of the exact destination, and reconnect without retrying a lost input. The release TUI followed the public Domains link after a takeover and handed back the newly loaded page. [IANA source page](https://www.iana.org/domains/reserved) · [IANA destination](https://www.iana.org/domains).
 
+### On-demand viewport
+
+`/browser frame SESSION` in the TUI shows a still from the retained tab. Press **R** for a fresh frame and **Esc** to return to the conversation. The frame shows its capture time, sequence and controller epoch. The CLI can save the same JPEG to a new private file. The worker captures the visible Chromium viewport, caps it at 1280 × 720 pixels and 160 KiB, and serializes capture with reviewed page actions. [Playwright screenshot API](https://playwright.dev/docs/api/class-page#page-screenshot).
+
+Operator credentials, the worker and thread scope, and any active controller lease govern access. A frame preserves the current epoch and pending approvals. The gateway forwards the response with `Cache-Control: no-store`. Frame bytes stay outside chat history, model tools and the approval journal. The Chromium fixture verifies that the pixels change after a reviewed click and that a different operator is denied during exclusive control.
+
 Viewport video, free-form input and private sign-in remain open.
 
 ## The interaction loop

@@ -169,7 +169,7 @@ pub enum Action {
     Cancel {
         run: String,
     },
-    /// Inspect, take control of, return, or close a retained browser page.
+    /// Inspect, capture, take control of, return, or close a retained browser page.
     Browser {
         #[arg(value_enum)]
         action: browser::ControlCommand,
@@ -178,6 +178,9 @@ pub enum Action {
         worker: String,
         #[arg(long, default_value = "main")]
         thread: String,
+        /// Save a frame as a new private JPEG file.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Run the Agent Client Protocol v1 bridge on stdin and stdout.
     Acp {
@@ -402,6 +405,26 @@ impl Client {
             Some(serde_json::to_value(control)?),
         )
         .await
+    }
+    pub async fn browser_frame(
+        &self,
+        worker: &str,
+        thread: &str,
+        session: &str,
+    ) -> Result<browser::Viewport> {
+        let response = self
+            .browser(
+                worker,
+                browser::Control {
+                    action: browser::ControlCommand::Frame,
+                    thread: thread.into(),
+                    session: session.into(),
+                },
+            )
+            .await?;
+        let viewport: browser::Viewport = serde_json::from_value(response)?;
+        viewport.check(session)?;
+        Ok(viewport)
     }
     pub async fn session(&self) -> Result<Value> {
         self.request("session", None).await
@@ -639,17 +662,28 @@ pub async fn run(action: Action) -> Result<()> {
             session,
             worker,
             thread,
+            out,
         } => {
-            client()?
-                .browser(
-                    &worker,
-                    browser::Control {
-                        action,
-                        session,
-                        thread,
-                    },
-                )
-                .await?
+            if matches!(action, browser::ControlCommand::Frame) {
+                let path =
+                    out.context("use --out to name a new JPEG file for the browser frame")?;
+                client()?
+                    .browser_frame(&worker, &thread, &session)
+                    .await?
+                    .export(&path)?
+            } else {
+                ensure!(out.is_none(), "--out is only available for browser frame");
+                client()?
+                    .browser(
+                        &worker,
+                        browser::Control {
+                            action,
+                            session,
+                            thread,
+                        },
+                    )
+                    .await?
+            }
         }
         Action::Threads => client()?.threads().await?,
         Action::Schedule { action } => client()?.schedule(action).await?,

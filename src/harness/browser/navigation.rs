@@ -124,6 +124,8 @@ pub(super) struct PageObservation {
     url: Option<String>,
     #[serde(default)]
     pub resources: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frame: Option<frame::Capture>,
 }
 
 type Reply = oneshot::Sender<Result<PageObservation>>;
@@ -132,6 +134,7 @@ type Reply = oneshot::Sender<Result<PageObservation>>;
 #[serde(tag = "method", rename_all = "snake_case")]
 enum PageInput {
     Snapshot,
+    Frame,
     Click { action: Click },
     CheckLink { action: Link },
     FollowLink { action: Link },
@@ -154,6 +157,13 @@ impl Drop for Page {
 }
 
 impl Page {
+    pub async fn frame(&self) -> Result<frame::Capture> {
+        self.command(PageInput::Frame)
+            .await?
+            .frame
+            .context("Chromium could not capture a bounded browser viewport")
+    }
+
     pub async fn observe(&self, action: Option<Click>) -> Result<PageObservation> {
         self.command(action.map_or(PageInput::Snapshot, |action| PageInput::Click { action }))
             .await
@@ -386,17 +396,19 @@ impl Browser {
         let task = tokio::spawn(async move {
             let mut pending = Some(ready);
             let mut approved_link = None;
+            let mut expecting_frame = false;
             let result: Result<()> = async {
                 send_frame(&mut stdin, &json!({"url":site.url.as_str(),"retain":retain})).await?;
                 let mut previous = 0;
                 let mut line = Vec::new();
                 loop {
-                    let capacity = (FRAME_LIMIT + 1).saturating_sub(line.len() as u64);
+                    let limit = if expecting_frame { frame::MAX_WIRE_BYTES } else { FRAME_LIMIT };
+                    let capacity = (limit + 1).saturating_sub(line.len() as u64);
                     let mut reader = (&mut stdout).take(capacity);
                     tokio::select! {
                         received=reader.read_until(b'\n', &mut line) => {
                             received?;
-                            ensure!(line.len() <= FRAME_LIMIT as usize && line.ends_with(b"\n"),
+                            ensure!(line.len() <= limit as usize && line.ends_with(b"\n"),
                                 "Chromium exited or returned an invalid navigation frame");
                             match serde_json::from_slice::<Message>(&line)? {
                                 Message::Resource { request } => {
@@ -413,7 +425,9 @@ impl Browser {
                                 Message::Observation { mut observation } => {
                                     ensure!(site.document && observation.text.len() <= 8192 && observation.snapshot.len() == 64
                                         && observation.snapshot.bytes().all(|b| b.is_ascii_hexdigit())
+                                        && (expecting_frame || observation.frame.is_none())
                                         && observation.url.as_deref() == Some(site.url.as_str()), "invalid browser observation");
+                                    expecting_frame = false;
                                     approved_link = None;
                                     observation.resources = site.served;
                                     observation.text = clean(&observation.text);
@@ -435,6 +449,7 @@ impl Browser {
                             if let PageInput::FollowLink { action } = &command.command {
                                 approved_link = Some(action.url.clone());
                             }
+                            expecting_frame = matches!(command.command, PageInput::Frame);
                             pending = Some(command.reply);
                             send_frame(&mut stdin, &json!({"command":command.command})).await?;
                         }
@@ -538,7 +553,7 @@ mod tests {
         let cross_origin = std::net::TcpListener::bind("127.0.0.1:0")?;
         cross_origin.set_nonblocking(true)?;
         let html = format!(
-            r#"<!doctype html><html lang="en"><body>
+            r#"<!doctype html><html lang="en"><body style="background:#1c74cf">
 <h1 id="title">Before script</h1><button id="release">Show Linux</button><script src="/page.js" defer></script>
 <a id="next" href="/next">Continue to releases</a>
 <iframe src="/blocked"></iframe><img src="http://{}/blocked">
@@ -562,6 +577,7 @@ document.getElementById('next').onclick = event => {
 let clicks = 0
 document.getElementById('release').onclick = () => {
   document.getElementById('title').textContent = `Linux downloads ${++clicks}`
+  document.body.style.backgroundColor = '#208040'
 }
 "#,
                     )
@@ -608,6 +624,48 @@ document.getElementById('release').onclick = () => {
         let (mut session, _) = LiveSession::attach(page, initial, url.as_str(), "fixture-thread")?;
         assert!(session.in_scope(&session.id, "fixture-thread"));
         assert!(!session.in_scope(&session.id, "other-thread"));
+        let frame = SessionCommand::Control {
+            action: ControlCommand::Frame,
+        };
+        let started = std::time::Instant::now();
+        let initial_frame: Viewport = serde_json::from_str(
+            &session
+                .command("operator-a", "viewport", frame.clone())
+                .await?,
+        )?;
+        eprintln!(
+            "Warm browser viewport capture {} ms",
+            started.elapsed().as_millis()
+        );
+        let verify_pixel = |image: &Viewport, dominant: usize| -> Result<()> {
+            let bytes = image.bytes()?;
+            let mut decoder = image.decoder(&bytes)?;
+            let info = decoder.info().context("missing Chromium JPEG metadata")?;
+            assert_eq!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24);
+            let pixels = decoder.decode()?;
+            let center = (usize::from(info.height / 2) * usize::from(info.width)
+                + usize::from(info.width / 2))
+                * 3;
+            let pixel = &pixels[center..center + 3];
+            assert!(
+                pixel
+                    .iter()
+                    .enumerate()
+                    .all(|(channel, value)| channel == dominant
+                        || pixel[dominant].saturating_sub(*value) > 45),
+                "unexpected viewport pixel {pixel:?}"
+            );
+            Ok(())
+        };
+        verify_pixel(&initial_frame, 2)?;
+        let directory = tempfile::tempdir()?;
+        let exported = directory.path().join("viewport.jpg");
+        initial_frame.export(&exported)?;
+        assert_eq!(std::fs::read(&exported)?, initial_frame.bytes()?);
+        assert!(initial_frame.export(&exported).is_err());
+        assert_eq!(initial_frame.epoch, 1);
+        assert_eq!(initial_frame.sequence, 1);
+        assert_eq!(initial_frame.controller, "agent");
         let click = Click {
             snapshot: before.clone(),
             button: "Show Linux".into(),
@@ -633,6 +691,14 @@ document.getElementById('release').onclick = () => {
                 },
             )
             .await?;
+        let denied_frame = session.command("operator-a", "peek", frame.clone()).await;
+        assert!(
+            denied_frame
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("held by another operator")
+        );
         let stale = session
             .command(
                 "operator-a",
@@ -688,6 +754,17 @@ document.getElementById('release').onclick = () => {
         let changed: Value = serde_json::from_str(&changed)?;
         assert_eq!(changed["observation"]["outcome"], "verified");
         assert_ne!(changed["observation"]["snapshot"], before);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let changed_frame: Viewport = serde_json::from_str(
+            &session
+                .command("operator-b", "viewport-after-click", frame)
+                .await?,
+        )?;
+        verify_pixel(&changed_frame, 1)?;
+        assert_eq!(changed_frame.epoch, 2);
+        assert_eq!(changed_frame.sequence, 2);
+        assert_eq!(changed_frame.controller, "operator");
+        assert_ne!(initial_frame.sha256, changed_frame.sha256);
         assert!(
             session
                 .command(

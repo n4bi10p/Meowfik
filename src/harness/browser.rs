@@ -1,6 +1,8 @@
 use super::*;
+mod frame;
 mod navigation;
 mod session;
+pub use frame::Viewport;
 pub use navigation::{Open, open_page};
 pub use session::{
     Control, ControlCommand, LiveSession, SessionCommand, State, advisor_snapshot, click_page,

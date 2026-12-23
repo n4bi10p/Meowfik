@@ -2025,7 +2025,10 @@ async fn steering_stops_the_old_inference_stream_before_publishing_any_more_text
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click() {
     use axum::{Json, Router, routing::post};
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use futures_util::{SinkExt, StreamExt};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
     use tokio_tungstenite::{
         MaybeTlsStream, WebSocketStream, connect_async,
         tungstenite::{Message, client::IntoClientRequest},
@@ -2108,7 +2111,7 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     let bearer = std::fs::read_to_string(token).unwrap();
     let connect = || async {
         let mut request = format!(
-            "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true"
+            "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true"
         )
         .into_client_request()
         .unwrap();
@@ -2179,6 +2182,56 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     )
     .await;
     finished(run, "completed");
+
+    let viewer_path = state.path().join("viewer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer_path),
+    );
+    let viewer_key = std::fs::read_to_string(&viewer_path).unwrap();
+    let denied = reqwest::Client::new()
+        .post(format!("{url}/v1/browser/{worker}/control"))
+        .bearer_auth(viewer_key.trim())
+        .json(&json!({"thread":"work","session":session,"action":"frame"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    // The fake worker's 16×16 blue JPEG exercises the operator transport and file export.
+    let jpeg = concat!(
+        "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACAQEBAQEBQUFBQUF",
+        "BgYGBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEwAAQEAAAAAAAAAAAAAAAAAAAAH",
+        "AQEBAAAAAAAAAAAAAAAAAAAFBxABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AI4Av4p//9k="
+    );
+    let jpeg_bytes = STANDARD.decode(jpeg).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&jpeg_bytes));
+    let export = state.path().join("viewport.jpg");
+    let mut capture = cli();
+    capture
+        .args([
+            "browser", "frame", session, "--thread", "work", "--worker", &worker, "--out",
+        ])
+        .arg(&export);
+    let capture = tokio::task::spawn_blocking(move || output(&mut capture));
+    let frame = receive(&mut wire).await;
+    assert_eq!(frame["op"]["session"], session);
+    assert_eq!(frame["op"]["thread"], "work");
+    assert_eq!(frame["op"]["command"]["action"], "frame");
+    reply(&mut wire, &frame, json!({"session":session,"source":source,"controller":"agent","epoch":1,
+        "captured_at":1,"sequence":1,"sha256":digest,"capture":{"width":16,"height":16,"jpeg":jpeg}}).to_string()).await;
+    let saved = capture.await.unwrap();
+    assert_eq!(saved["sha256"], digest);
+    assert_eq!(std::fs::read(&export).unwrap(), jpeg_bytes);
+    assert_eq!(
+        std::fs::metadata(&export).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        !output(cli().args(["log", "work"]))
+            .to_string()
+            .contains(jpeg)
+    );
 
     let agent = output(cli().args([
         "chat",

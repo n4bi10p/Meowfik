@@ -30,6 +30,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde"] 
 
 tempfile = "3"
 html2text = { version = "0.17", default-features = false }
+jpeg-decoder = { version = "0.3.2", default-features = false }
 
 [profile.release]
 strip = true

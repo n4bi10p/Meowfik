@@ -87,7 +87,7 @@ impl Editor {
             "/websearch" => "/websearch <public search query>",
             "/browse" => "/browse <HTTPS page on a configured worker origin>",
             "/browser" => {
-                "/browser open URL | snapshot SESSION | take SESSION | handback SESSION | click JSON | follow JSON | close SESSION"
+                "/browser open URL | snapshot SESSION | frame SESSION | take SESSION | handback SESSION | click JSON | follow JSON | close SESSION"
             }
             "/preview" => {
                 "/preview | /preview click {\"snapshot\":\"ID\",\"button\":\"NAME\",\"heading\":\"RESULT\"}"

@@ -5,6 +5,7 @@ mod layout;
 mod models;
 mod picker;
 mod transcript;
+mod viewport;
 
 use super::*;
 use client::Client;
@@ -262,6 +263,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             models::refresh(&mut view, &client, &thread, worker.as_deref()).await;
         }
         let mut dirty = true;
+        let mut viewport: Option<viewport::Panel> = None;
         let mut pending: Option<PendingTurn> = None;
         let mut drafts = HashMap::new();
         loop {
@@ -282,7 +284,10 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 dirty = true;
             }
             if dirty {
-                term.draw(|f| view.draw(f, &thread, worker.as_deref()))?;
+                term.draw(|f| match &viewport {
+                    Some(panel) => panel.draw(f, view.reconnecting),
+                    None => view.draw(f, &thread, worker.as_deref()),
+                })?;
                 dirty = false;
             }
             if !event::poll(Duration::ZERO)? {
@@ -292,7 +297,9 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             dirty = true;
             let key = match event::read()? {
                 event::Event::Key(key) => key,
-                event::Event::Paste(s) if !view.review_visible() && view.picker.is_none() => {
+                event::Event::Paste(s)
+                    if viewport.is_none() && !view.review_visible() && view.picker.is_none() =>
+                {
                     let paste =
                         clean(&s.replace("\r\n", "\n").replace('\r', "\n")).replace('\t', "    ");
                     if view.editor.text.len() + paste.len() > 16384 {
@@ -304,6 +311,24 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 }
                 _ => continue,
             };
+            if let Some(panel) = &mut viewport {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match (key.code, key.modifiers) {
+                    (KeyCode::Esc, _) => viewport = None,
+                    (KeyCode::Char('c'), modifiers)
+                        if modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        return Ok(());
+                    }
+                    (KeyCode::Char('r'), KeyModifiers::NONE) if !view.reconnecting => {
+                        panel.refresh(&client, &thread).await
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if let Some(picker) = &mut view.picker {
                 if key.kind == KeyEventKind::Release {
                     continue;
@@ -481,14 +506,15 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 }
                 continue;
             }
-            if mode == ComposeMode::Send
-                && let Some((action, session)) = text
-                    .strip_prefix("/browser ")
-                    .and_then(|tail| tail.split_once(' '))
-                    .and_then(|(verb, session)| {
-                        browser::ControlCommand::from_text(verb)
-                            .map(|action| (action, session.trim()))
-                    })
+            if let Some((action, session)) = text
+                .strip_prefix("/browser ")
+                .and_then(|tail| tail.split_once(' '))
+                .and_then(|(verb, session)| {
+                    browser::ControlCommand::from_text(verb).map(|action| (action, session.trim()))
+                })
+                && (mode == ComposeMode::Send
+                    || (mode == ComposeMode::Queue
+                        && matches!(action, browser::ControlCommand::Frame)))
             {
                 let review_worker = view
                     .approval
@@ -499,6 +525,17 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                     view.notice = "Select the retained browser worker".into();
                     continue;
                 };
+                if matches!(action, browser::ControlCommand::Frame) {
+                    match viewport::Panel::open(&client, &thread, target, session).await {
+                        Ok(panel) => {
+                            viewport = Some(panel);
+                            view.editor.set(String::new());
+                            view.mode = ComposeMode::Send;
+                        }
+                        Err(error) => view.notice = clean(&error.to_string()),
+                    }
+                    continue;
+                }
                 match client
                     .browser(
                         target,

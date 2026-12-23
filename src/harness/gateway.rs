@@ -33,6 +33,7 @@ pub struct Worker {
     pub public_browser: bool,
     pub browser_sessions: bool,
     pub browser_links: bool,
+    pub browser_frames: bool,
     pub worktrees: bool,
     pub delegation_parent: bool,
     workspace: Option<String>,
@@ -483,7 +484,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -616,7 +617,7 @@ async fn browser_control(
     h: HeaderMap,
     Param(worker): Param<String>,
     Json(request): Json<browser::Control>,
-) -> Api<Json<Value>> {
+) -> Api<impl IntoResponse> {
     let user = auth(&s.db, &h, &["operator"])?;
     let worker = s
         .workers
@@ -644,8 +645,14 @@ async fn browser_control(
                 .map_err(bad)?;
         }
         browser::ControlCommand::Snapshot => {}
+        browser::ControlCommand::Frame => {
+            auth(&s.db, &h, &["operator"])?;
+        }
     }
-    Ok(Json(state))
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(state),
+    ))
 }
 async fn acp_new(
     State(s): State<Server>,
@@ -805,6 +812,8 @@ struct Grant {
     #[serde(default)]
     browser_links: bool,
     #[serde(default)]
+    browser_frames: bool,
+    #[serde(default)]
     worktrees: bool,
     #[serde(default)]
     delegation_parent: bool,
@@ -850,6 +859,9 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 browser_links: grant.public_browser
                     && grant.browser_sessions
                     && grant.browser_links,
+                browser_frames: grant.public_browser
+                    && grant.browser_sessions
+                    && grant.browser_frames,
                 worktrees: grant.worktrees,
                 delegation_parent: grant.worktrees && grant.delegation_parent,
                 workspace: grant.workspace,

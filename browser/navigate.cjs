@@ -97,12 +97,26 @@ async function main() {
       const command = await nextCommand()
       if (!command) break
       if (page.url() !== expectedDocument) throw new Error('The approved document changed')
-      observation = await observe(page, document)
+      if (command.method !== 'frame') observation = await observe(page, document)
       let reply
       switch (command.method) {
         case 'snapshot':
           reply = { ...observation, outcome: 'snapshot' }
           break
+        case 'frame': {
+          const viewport = page.viewportSize()
+          reply = { snapshot: observation.snapshot, text: '', outcome: 'snapshot' }
+          if (viewport && viewport.width <= 1280 && viewport.height <= 720) {
+            for (const quality of [55, 30, 12]) {
+              const jpeg = await page.screenshot({ type: 'jpeg', quality, scale: 'css', caret: 'initial', timeout: 1400 }).catch(() => null)
+              if (!jpeg) break
+              if (jpeg.length > 160 * 1024) continue
+              reply.frame = { width: viewport.width, height: viewport.height, jpeg: jpeg.toString('base64') }
+              break
+            }
+          }
+          break
+        }
         case 'click':
           reply = await clickButton(page, expectedDocument, document, observation, command.action)
           break

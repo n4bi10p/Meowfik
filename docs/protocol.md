@@ -25,8 +25,8 @@ SQLite tables on the board should include devices, worker registrations, workspa
 | GET /v1/artifacts/{id} | Authorize by project and run, enforce size, expiry and type |
 | WS /v1/control | Operator and read-only client RPC with per-method authorization |
 | WS /v1/worker | Outbound worker connection. Registration, heartbeat, bounded dispatch, progress, cancel and reconciliation |
-| POST /v1/browser/{worker}/control | Operator-only control of a retained page. Match the thread and session ID on the worker. Takeover advances the controller epoch and invalidates older click approvals. |
-| WS /v1/browser/stream | Optional, separate authenticated binary preview with a tab-bound subscription, bounded frame window and viewer acknowledgments. No keyboard or tool dispatch through the preview socket. |
+| POST /v1/browser/{worker}/control | Operator-only control of a retained page. Match the thread and session ID on the worker. Takeover advances the controller epoch and invalidates older click approvals. The `frame` action returns a bounded JPEG with capture time, sequence and controller metadata. |
+| WS /v1/browser/stream | Planned binary preview with a tab-bound subscription, bounded frame window and viewer acknowledgments. Control stays on the authenticated command channel. |
 | browser.open, browser.snapshot, browser.click, browser.pause, browser.take_over, browser.resume | Operator actions on the control connection. Scope by worker, project, session, tab and current controller epoch. See [browser evidence](browser.md). |
 | memory.inspect, memory.confirm, memory.correct, memory.forget, goals.revise, schedules.enable | Require an authorized owner, explicit scope and expected version for changes. A worker or model cannot impersonate the owner. See [private profile](memory.md). |
 | hello, subscribe, resume | Negotiate versions and capabilities. Subscribe after a per-thread cursor. Detect missing sequences. |

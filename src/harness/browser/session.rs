@@ -10,6 +10,7 @@ const LIFETIME: Duration = Duration::from_secs(900);
 #[serde(rename_all = "snake_case")]
 pub enum ControlCommand {
     Snapshot,
+    Frame,
     Take,
     Handback,
     Close,
@@ -19,6 +20,7 @@ impl ControlCommand {
     pub fn from_text(verb: &str) -> Option<Self> {
         match verb {
             "snapshot" => Some(Self::Snapshot),
+            "frame" => Some(Self::Frame),
             "take" => Some(Self::Take),
             "handback" => Some(Self::Handback),
             "close" => Some(Self::Close),
@@ -114,6 +116,8 @@ pub struct LiveSession {
     active_at: Instant,
     attempted: HashSet<String>,
     documents: u32,
+    frames: u32,
+    last_frame: Option<Instant>,
 }
 
 impl LiveSession {
@@ -140,6 +144,8 @@ impl LiveSession {
             active_at: now,
             attempted: HashSet::new(),
             documents: 1,
+            frames: 0,
+            last_frame: None,
         };
         let reply = session.state(observation)?;
         Ok((session, reply))
@@ -186,14 +192,38 @@ impl LiveSession {
             session: self.id.clone(),
             source: self.source.clone(),
             epoch: self.epoch,
-            controller: if self.owner.is_some() {
-                "operator"
-            } else {
-                "agent"
-            }
-            .into(),
+            controller: self.controller().into(),
             observation,
         })?)
+    }
+
+    fn controller(&self) -> &'static str {
+        if self.owner.is_some() {
+            "operator"
+        } else {
+            "agent"
+        }
+    }
+
+    async fn viewport(&mut self) -> Result<String> {
+        ensure!(
+            self.last_frame
+                .is_none_or(|time| time.elapsed() >= Duration::from_millis(500)),
+            "browser viewport captured recently; refresh in a moment"
+        );
+        self.last_frame = Some(Instant::now());
+        let capture = self.page.frame().await?;
+        self.frames += 1;
+        self.active_at = Instant::now();
+        let frame = Viewport::from_capture(
+            capture,
+            &self.id,
+            &self.source,
+            self.epoch,
+            self.controller(),
+            self.frames,
+        )?;
+        Ok(serde_json::to_string(&frame)?)
     }
 
     fn link_destination(&self, action: &Link) -> Result<reqwest::Url> {
@@ -219,6 +249,9 @@ impl LiveSession {
         let observation = match command {
             SessionCommand::Control { action } => {
                 self.operator_access(device)?;
+                if matches!(action, ControlCommand::Frame) {
+                    return self.viewport().await;
+                }
                 let observation = self.page.observe(None).await?;
                 match action {
                     ControlCommand::Take if self.owner.is_none() => {
@@ -317,6 +350,11 @@ pub async fn control(worker: &gateway::Worker, device: &str, request: Control) -
         worker.browser_sessions,
         "retained browser sessions are unavailable on the selected worker"
     );
+    let frame = matches!(request.action, ControlCommand::Frame);
+    ensure!(
+        !frame || worker.browser_frames,
+        "viewport capture is unavailable on the selected worker"
+    );
     let raw = worker
         .call(session_op(
             &request.thread,
@@ -327,6 +365,15 @@ pub async fn control(worker: &gateway::Worker, device: &str, request: Control) -
             },
         )?)
         .await?;
+    if frame {
+        ensure!(
+            raw.len() <= frame::MAX_WIRE_BYTES as usize,
+            "oversized browser viewport response"
+        );
+        let viewport: Viewport = serde_json::from_str(&raw)?;
+        viewport.check(&request.session)?;
+        return Ok(serde_json::to_value(viewport)?);
+    }
     Ok(serde_json::from_str(&raw)?)
 }
 
