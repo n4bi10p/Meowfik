@@ -111,6 +111,9 @@ pub enum Action {
         /// Emit newline-delimited JSON events on stdout.
         #[arg(long)]
         json: bool,
+        /// Replace this active run with the new prompt at a safe boundary.
+        #[arg(long)]
+        steer: Option<String>,
         text: String,
     },
     Approve {
@@ -432,6 +435,7 @@ pub async fn run(action: Action) -> Result<()> {
             id,
             detach,
             json,
+            steer,
             text,
         } => {
             let client = client()?;
@@ -440,6 +444,7 @@ pub async fn run(action: Action) -> Result<()> {
                     thread: thread.clone(),
                     worker,
                     worker_scope: None,
+                    steer,
                     id: id.unwrap_or_else(uuid),
                     text,
                 })

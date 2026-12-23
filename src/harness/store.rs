@@ -284,12 +284,21 @@ impl Db {
         })
     }
 
-    pub fn begin(&self, device: &str, cmd: &Turn) -> Result<(Value, bool)> {
+    pub fn begin(
+        &self,
+        device: &str,
+        cmd: &Turn,
+        workspace: Option<&str>,
+    ) -> Result<(Value, bool)> {
         ensure!(
             !cmd.text.trim().is_empty()
                 && cmd.text.len() <= 16384
                 && valid(&cmd.thread)
                 && valid(&cmd.id)
+                && cmd
+                    .steer
+                    .as_deref()
+                    .is_none_or(|id| uuid::Uuid::parse_str(id).is_ok())
                 && cmd.worker.as_deref().is_none_or(valid)
                 && cmd
                     .worker_scope
@@ -301,6 +310,10 @@ impl Db {
         );
         let digest = hash(&serde_json::to_string(cmd)?);
         self.write(|db| {
+            ensure!(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND role='operator' AND revoked=0)",
+                [device], |row| row.get::<_, bool>(0),
+            )?, "operator grant is unavailable");
             let old = db.query_row(
                 "SELECT id,cursor,digest FROM runs WHERE device=?1 AND request=?2",
                 params![device,cmd.id],
@@ -310,11 +323,22 @@ impl Db {
                 ensure!(saved==digest, "id reused with different input");
                 return Ok((json!({"run":id,"after":cursor}),false))
             }
+            let id = uuid();
+            if let Some(previous) = &cmd.steer {
+                let state = db.query_row(
+                    "SELECT r.phase FROM runs r LEFT JOIN run_workspaces w ON w.run=r.id
+                     WHERE r.id=?1 AND r.thread=?2 AND r.worker IS ?3 AND w.workspace IS ?4",
+                    params![previous,cmd.thread,cmd.worker,workspace], |row| row.get::<_,String>(0),
+                ).optional()?.context("steering target does not match this thread and worker workspace")?;
+                ensure!(cmd.worker.is_none() || workspace.is_some(), "the original worker workspace must be online to steer this run");
+                ensure!(state != "executing", "wait for the approved operation to finish before steering");
+                ensure!(matches!(state.as_str(), "running" | "approval" | "approved"), "steering target is no longer active");
+                transition(db,previous,"cancelled",json!({"reason":"steered","replacement":id,"device":device}))?;
+            }
             let cursor = db.query_row(
                 "SELECT coalesce(max(seq),0) FROM events WHERE thread=?1",
                 [&cmd.thread], |r| r.get::<_,u64>(0)
             )?;
-            let id = uuid();
             let count:u64 = db.query_row(
                 "SELECT count(*) FROM runs WHERE phase NOT IN ('failed','completed','cancelled','denied')",
                 [], |r| r.get(0)
@@ -325,6 +349,9 @@ impl Db {
                  VALUES(?1,?2,?3,?4,?5,?6,?7,'running')",
                 params![id,cmd.thread,device,cmd.id,digest,cmd.worker,cursor]
             ).context("thread already busy or storage unavailable")?;
+            if let Some(workspace) = workspace {
+                db.execute("INSERT INTO run_workspaces (run,workspace) VALUES (?1,?2)",params![id,workspace])?;
+            }
             emit(db,&id,"user",&json!(cmd.text))?;
             Ok((json!({"run":id,"after":cursor}),true))
         })

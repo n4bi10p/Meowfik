@@ -200,6 +200,7 @@ impl Bridge {
                 text,
                 worker: self.worker.clone(),
                 worker_scope,
+                steer: None,
             })
             .await?;
         let run = request["run"].as_str().context("missing run ID")?;

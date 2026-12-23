@@ -78,7 +78,7 @@ impl View {
         worker: Option<&str>,
         input: &(Vec<String>, usize, usize),
     ) {
-        let (review, compact) = (self.approval.is_some(), area.height < 5);
+        let (review, compact) = (self.review_visible(), area.height < 5);
         let rail = if review { MINT } else { GOLD };
         f.render_widget(Block::default().bg(PANEL), area);
         for y in area.y..area.bottom() {
@@ -98,9 +98,14 @@ impl View {
                     ("ctrl+y", "approve once"),
                     ("ctrl+d", "deny"),
                     ("ctrl+b", "take control"),
+                    ("ctrl+e", "steer"),
                 ])
             } else {
-                keys(&[("ctrl+y", "approve once"), ("ctrl+d", "deny")])
+                keys(&[
+                    ("ctrl+y", "approve once"),
+                    ("ctrl+d", "deny"),
+                    ("ctrl+e", "steer"),
+                ])
             };
             pair(f, row(inside, y), hint, keys(&[("pgup/dn", "review")]));
             return;
@@ -110,7 +115,9 @@ impl View {
         let first = (*y + 1).saturating_sub(h);
         let start = area.y + u16::from(!compact);
         if self.editor.text.is_empty() {
-            let prompt = if self.model.as_deref() == Some("Tools only") {
+            let prompt = if self.steering.is_some() {
+                "Enter the replacement prompt…"
+            } else if self.model.as_deref() == Some("Tools only") {
                 "Type / to run a command…"
             } else {
                 "Ask Meowfik anything…"
@@ -125,7 +132,9 @@ impl View {
         let worker = worker
             .map(|id| format!("Worker {}", id.chars().take(8).collect::<String>()))
             .unwrap_or_else(|| "No worker".into());
-        let mode = if self.run.is_some() {
+        let mode = if self.steering.is_some() {
+            "Steering"
+        } else if self.run.is_some() {
             "Working"
         } else if self.model.as_deref() == Some("Tools only") {
             "Local"
@@ -144,7 +153,9 @@ impl View {
             "  ·  ".fg(DIM),
             worker.fg(MUTED),
         ]);
-        let hint = if self.run.is_some() {
+        let hint = if self.steering.is_some() {
+            keys(&[("↵", "replace turn"), ("esc", "back")])
+        } else if self.run.is_some() {
             keys(&[("ctrl+x", "cancel")])
         } else {
             keys(&[("↵", "send")])
@@ -166,7 +177,7 @@ impl View {
             f.render_widget(self.notice.as_str().fg(RED), area);
             return;
         }
-        if self.approval.is_none()
+        if !self.review_visible()
             && let Some(usage) = self.editor.usage()
         {
             f.render_widget(usage.fg(MUTED), area);
@@ -174,8 +185,10 @@ impl View {
         }
         let left = if palette {
             keys(&[("↑↓", "select"), ("tab", "fill"), ("esc", "close")])
-        } else if self.approval.is_some() {
+        } else if self.review_visible() {
             keys(&[("ctrl+x", "cancel run")])
+        } else if self.run.is_some() && self.steering.is_none() {
+            keys(&[("ctrl+e", "steer"), ("ctrl+x", "cancel run")])
         } else {
             keys(&[
                 ("/", "commands"),
@@ -190,11 +203,11 @@ impl View {
                 self.editor.choices().len()
             ))
             .fg(MUTED)
-        } else if self.scroll > 0 && self.approval.is_none() {
+        } else if self.scroll > 0 && !self.review_visible() {
             Line::from(format!("↑ {} lines   pgdn ↓", self.scroll)).fg(GOLD)
         } else if let Some((input, output)) = self.usage {
             Line::from(format!("{input} in  {output} out")).fg(MUTED)
-        } else if home || self.approval.is_some() {
+        } else if home || self.review_visible() {
             keys(&[("esc", "exit")])
         } else {
             keys(&[("pgup/dn", "scroll"), ("esc", "exit")])
@@ -226,7 +239,7 @@ impl View {
             },
         );
         let home = self.messages.is_empty() && self.run.is_none();
-        let review = self.approval.is_some();
+        let review = self.review_visible();
         let width = outer.width.min(if home { 80 } else { 104 });
         let column = inset(outer, (outer.width - width) / 2);
         let input = self.editor.rows((column.width - 6) as usize);

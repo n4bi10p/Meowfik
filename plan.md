@@ -14,6 +14,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Currency reservations.** Named model profiles can track estimated inference spend and set a daily ceiling at configured rate and token bounds. The CLI and TUI show estimated spend and money held for requests with missing usage. A streaming fixture verifies concurrent enforcement and cancellation.
 
+**Turn steering.** The CLI and TUI can replace an active run with a new prompt in one transaction. Undispatched approvals are retired, the worker workspace is matched, and an approved operation already executing keeps its original run and receipt path.
+
 **Terminal integration.** The ACP v1 bridge starts scoped sessions, streams updates, and accepts cancellation. It lists, loads and resumes saved sessions within their registered workspace. It keeps approvals in the gateway so an operator can review them from the CLI or TUI.
 
 **Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Trusted personal files and opt-in workspace AGENTS.md are wired into prompts. Migration preserves facts from earlier gateways.

@@ -38,6 +38,7 @@ struct View {
     notice: String,
     approval: Option<Value>,
     run: Option<String>,
+    steering: Option<String>,
     partial: String,
     legacy_gateway: bool,
     reconnecting: bool,
@@ -53,9 +54,19 @@ enum Action {
     Pick(Kind),
     Continue,
 }
+struct PendingTurn {
+    text: String,
+    steer: Option<String>,
+    id: String,
+}
+
 impl View {
     fn approval_id(&self) -> Option<&str> {
         self.approval.as_ref()?.get("id")?.as_str()
+    }
+
+    fn review_visible(&self) -> bool {
+        self.approval.is_some() && self.steering.is_none()
     }
 
     fn key(&mut self, key: event::KeyEvent) -> Action {
@@ -66,25 +77,32 @@ impl View {
         }
         self.notice.clear();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let review = self.review_visible();
         let edit = &mut self.editor;
         match (key.code, ctrl) {
-            (Esc, _) if self.approval.is_none() && !edit.choices().is_empty() => {
-                edit.dismissed = true
+            (Esc, _) if self.steering.is_some() => {
+                self.steering = None;
+                self.scroll = 0;
             }
+            (Char('e'), true) if key.kind == KeyEventKind::Press => {
+                if self.steering.take().is_none() {
+                    self.steering = self.run.clone();
+                }
+                self.scroll = 0;
+            }
+            (Esc, _) if !review && !edit.choices().is_empty() => edit.dismissed = true,
             (Esc, _) | (Char('c'), true) => return Exit,
             (Char('t'), true) => return Pick(Kind::Threads),
             (Char('w'), true) => return Pick(Kind::Workers),
             (PageUp | PageDown, _) => {
-                let forward = (key.code == PageDown) == self.approval.is_some();
+                let forward = (key.code == PageDown) == review;
                 self.scroll = if forward {
                     self.scroll.saturating_add(self.page)
                 } else {
                     self.scroll.saturating_sub(self.page)
                 };
             }
-            (Char('y' | 'd'), true)
-                if self.approval.is_some() && key.kind == KeyEventKind::Press =>
-            {
+            (Char('y' | 'd'), true) if review && key.kind == KeyEventKind::Press => {
                 let name = if key.code == Char('y') {
                     "approve"
                 } else {
@@ -99,7 +117,7 @@ impl View {
                     return Submit(format!("/cancel {id}"));
                 }
             }
-            (Char('b'), true) if key.kind == KeyEventKind::Press => {
+            (Char('b'), true) if review && key.kind == KeyEventKind::Press => {
                 if let Some(session) = self
                     .approval
                     .as_ref()
@@ -109,7 +127,7 @@ impl View {
                     return Submit(format!("/browser take {session}"));
                 }
             }
-            _ if self.approval.is_some() => (),
+            _ if review => (),
             (Char('u'), true) => edit.set(String::new()),
             (Char('p'), true) if edit.text.is_empty() => edit.set("/".into()),
             (Backspace | Delete | Left | Right | Home | End, _) => edit.edit(key.code),
@@ -174,7 +192,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             ..View::default()
         };
         let mut dirty = true;
-        let mut pending: Option<(String, String)> = None;
+        let mut pending: Option<PendingTurn> = None;
         let mut drafts = HashMap::new();
         loop {
             for _ in 0..128 {
@@ -199,7 +217,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             dirty = true;
             let key = match event::read()? {
                 event::Event::Key(key) => key,
-                event::Event::Paste(s) if view.approval.is_none() && view.picker.is_none() => {
+                event::Event::Paste(s) if !view.review_visible() && view.picker.is_none() => {
                     let paste =
                         clean(&s.replace("\r\n", "\n").replace('\r', "\n")).replace('\t', "    ");
                     if view.editor.text.len() + paste.len() > 16384 {
@@ -253,17 +271,19 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                                         std::mem::take(&mut view.editor.text),
                                         pending.take(),
                                         worker.take(),
+                                        view.steering.take(),
                                     ),
                                 );
                                 thread = choice.id;
-                                let (draft, request, saved_worker) = drafts
+                                let (draft, request, saved_worker, steering) = drafts
                                     .remove(&thread)
-                                    .unwrap_or((String::new(), None, choice.worker));
+                                    .unwrap_or((String::new(), None, choice.worker, None));
                                 pending = request;
                                 worker = saved_worker;
                                 view = View {
                                     legacy_gateway: session.is_null(),
                                     model: model.clone(),
+                                    steering,
                                     ..View::default()
                                 };
                                 view.editor.set(draft);
@@ -306,12 +326,17 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 view.notice = "Wait for the gateway to reconnect".into();
                 continue;
             }
-            if let Some((action, session)) = text
-                .strip_prefix("/browser ")
-                .and_then(|tail| tail.split_once(' '))
-                .and_then(|(verb, session)| {
-                    browser::ControlCommand::from_text(verb).map(|action| (action, session.trim()))
-                })
+            let steer = (key.code == KeyCode::Enter)
+                .then(|| view.steering.clone())
+                .flatten();
+            if steer.is_none()
+                && let Some((action, session)) = text
+                    .strip_prefix("/browser ")
+                    .and_then(|tail| tail.split_once(' '))
+                    .and_then(|(verb, session)| {
+                        browser::ControlCommand::from_text(verb)
+                            .map(|action| (action, session.trim()))
+                    })
             {
                 let review_worker = view
                     .approval
@@ -352,7 +377,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             }
             let decision = text
                 .split_once(' ')
-                .filter(|(v, _)| matches!(*v, "/approve" | "/deny" | "/cancel"));
+                .filter(|(v, _)| steer.is_none() && matches!(*v, "/approve" | "/deny" | "/cancel"));
             if let Some(("/approve", target)) = decision {
                 let size = term.size()?;
                 if view.approval_id() != Some(target) || size.width < 48 || size.height < 12 {
@@ -365,15 +390,20 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             } else {
                 let request = pending
                     .take()
-                    .filter(|(draft, _)| draft == &text)
-                    .unwrap_or_else(|| (text.clone(), uuid()));
-                let id = request.1.clone();
+                    .filter(|draft| draft.text == text && draft.steer == steer)
+                    .unwrap_or_else(|| PendingTurn {
+                        text: text.clone(),
+                        steer: steer.clone(),
+                        id: uuid(),
+                    });
+                let id = request.id.clone();
                 pending = Some(request);
                 client
                     .submit(Turn {
                         thread: thread.clone(),
                         worker: worker.clone(),
                         worker_scope: None,
+                        steer,
                         text,
                         id,
                     })
@@ -383,6 +413,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 Ok(_) => {
                     if key.code == KeyCode::Enter {
                         view.editor.set(String::new());
+                        view.steering = None;
                         pending = None;
                     }
                     view.scroll = 0;

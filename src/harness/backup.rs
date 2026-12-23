@@ -7,7 +7,7 @@ use std::{
 };
 
 pub const APPLICATION_ID: u32 = 0x4d454f57;
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 pub fn create(home: &Path, out: &Path) -> Result<Value> {
     let source = home.join("gateway.sqlite3");

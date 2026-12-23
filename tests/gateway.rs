@@ -46,6 +46,297 @@ fn output(c: &mut Command) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_retires_only_the_matching_approval_and_leaves_dispatched_work_alone() {
+    use futures_util::{SinkExt, StreamExt};
+    use sha2::{Digest, Sha256};
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    type Wire = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+    async fn receive(wire: &mut Wire) -> Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(7), wire.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                Message::Ping(_) => wire.flush().await.unwrap(),
+                frame => panic!("unexpected worker frame: {frame:?}"),
+            }
+        }
+    }
+    async fn reply(wire: &mut Wire, job: &Value, value: &str) {
+        wire.send(Message::Text(
+            json!({"id":job["id"],"result":{"Ok":value}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    }
+    let state = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let _server = launch(cli().args([
+        "serve",
+        "--provider",
+        "offline",
+        "--port",
+        &port.to_string(),
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker.token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker = grant["device"].as_str().unwrap();
+    let peer_token = state.path().join("peer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&peer_token),
+    );
+    let peer = || {
+        let mut peer = cli();
+        peer.env("MEOWFIK_TOKEN_FILE", &peer_token);
+        peer
+    };
+    let bearer = std::fs::read_to_string(token).unwrap();
+    let connect = |scope: String| {
+        let bearer = bearer.clone();
+        async move {
+            let mut request = format!(
+                "ws://127.0.0.1:{port}/v1/worker?edits=true&receipts=true&workspace={scope}"
+            )
+            .into_client_request()
+            .unwrap();
+            request.headers_mut().insert(
+                "Authorization",
+                format!("Bearer {}", bearer.trim()).parse().unwrap(),
+            );
+            connect_async(request).await.unwrap().0
+        }
+    };
+    let original_scope = "a".repeat(64);
+    let other_scope = "b".repeat(64);
+    let ready = |scope: &str| {
+        wait(|| {
+            output(cli().arg("workers"))
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["workspace"] == scope)
+        })
+    };
+    let mut wire = connect(original_scope.clone()).await;
+    ready(&original_scope);
+    let replace = |new: &str| format!(r#"/replace {{"path":"doc","old":"before","new":"{new}"}}"#);
+    let initial = output(cli().args([
+        "chat",
+        "--thread",
+        "work",
+        "--worker",
+        worker,
+        "--detach",
+        &replace("old-proposal"),
+    ]));
+    let old = initial["run"].as_str().unwrap();
+    let read = receive(&mut wire).await;
+    assert_eq!(read["op"]["op"], "read");
+    reply(&mut wire, &read, "before").await;
+    let log = || output(cli().args(["log", "work"]));
+    let approval = |run: &str| {
+        let mut approval = None;
+        wait(|| {
+            approval = log()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["run"] == run && e["kind"] == "approval")
+                .and_then(|e| e["data"]["id"].as_str())
+                .map(str::to_owned);
+            approval.is_some()
+        });
+        approval.unwrap()
+    };
+    let obsolete = approval(old);
+    let submit = |thread: &str, target: &str, id: &str, text: &str| {
+        let mut c = peer();
+        c.args([
+            "chat", "--thread", thread, "--worker", worker, "--steer", target, "--id", id,
+            "--detach", text,
+        ]);
+        c
+    };
+    let rejected = submit("other", old, "wrong-scope", &replace("other-thread"))
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("does not match this thread"));
+    drop(wire);
+    wait(|| output(cli().arg("workers")).as_array().unwrap().is_empty());
+    let changed = connect(other_scope.clone()).await;
+    ready(&other_scope);
+    let rejected = submit("work", old, "wrong-workspace", &replace("other-workspace"))
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("worker workspace"));
+    assert!(
+        !log()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["run"] == old && e["kind"] == "cancelled")
+    );
+    drop(changed);
+    wait(|| output(cli().arg("workers")).as_array().unwrap().is_empty());
+    let mut wire = connect(original_scope.clone()).await;
+    ready(&original_scope);
+
+    let replacement = replace("new-proposal");
+    let corrected = output(&mut submit("work", old, "replace-active", &replacement));
+    let current = corrected["run"].as_str().unwrap();
+    assert_ne!(current, old);
+    assert_eq!(
+        output(&mut submit("work", old, "replace-active", &replacement)),
+        corrected
+    );
+    assert!(
+        !cli()
+            .args(["approve", &obsolete])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let read = receive(&mut wire).await;
+    assert_eq!(read["op"]["op"], "read");
+    reply(&mut wire, &read, "before").await;
+    let approval = approval(current);
+    output(cli().args(["approve", &approval]));
+    let dispatched = receive(&mut wire).await;
+    assert_eq!(dispatched["id"], approval);
+    assert_eq!(dispatched["op"]["contents"], "new-proposal");
+    let rejected = submit("work", current, "executing", &replace("wrong"))
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("approved operation to finish"));
+    let sha = format!("{:x}", Sha256::digest(b"new-proposal"));
+    reply(&mut wire, &dispatched, &sha).await;
+    wait(|| {
+        log()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["run"] == current && e["kind"] == "completed")
+    });
+    let journal = log();
+    let events = journal.as_array().unwrap();
+    let cancellation = events
+        .iter()
+        .find(|e| e["run"] == old && e["kind"] == "cancelled")
+        .unwrap();
+    assert_eq!(cancellation["data"]["replacement"], current);
+    assert_eq!(cancellation["seq"], corrected["after"]);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "receipt").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_stops_the_old_inference_stream_before_publishing_any_more_text() {
+    use axum::{Json, Router, body::Body, routing::post};
+    use futures_util::StreamExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct StopFlag(Arc<AtomicBool>);
+    impl Drop for StopFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let old_closed = Arc::new(AtomicBool::new(false));
+    let stream_flag = old_closed.clone();
+    let service = Router::new().route("/infer",post(move |Json(body):Json<Value>| {
+        let flag = stream_flag.clone();
+        async move {
+            let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            if prompt == "Obsolete request" {
+                let guard = StopFlag(flag);
+                let delta = futures_util::stream::once(async { Ok::<_,std::convert::Infallible>("data: {\"choices\":[{\"delta\":{\"content\":\"Old fragment\"}}]}\n\n") });
+                let pending = futures_util::stream::once(async move {
+                    let _guard = guard;
+                    std::future::pending::<Result<&str,std::convert::Infallible>>().await
+                });
+                Body::from_stream(delta.chain(pending))
+            } else {
+                assert_eq!(prompt,"Corrected request");
+                assert!(!body.to_string().contains("Old fragment"));
+                Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"Replacement answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/infer", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let _server = launch(cli().args([
+        "serve",
+        "--port",
+        &port.to_string(),
+        "--endpoint",
+        &endpoint,
+        "--model",
+        "fixture",
+        "--no-api-key",
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let obsolete = output(cli().args(["chat", "--detach", "Obsolete request"]));
+    let run = obsolete["run"].as_str().unwrap();
+    let events = || output(cli().args(["log", "main"]));
+    wait(|| {
+        events()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "delta" && event["data"] == "Old fragment")
+    });
+    assert!(
+        chat(cli().args(["chat", "--steer", run, "Corrected request"]))
+            .contains("Replacement answer")
+    );
+    wait(|| old_closed.load(Ordering::SeqCst));
+    let actual = events();
+    let mut old_events = actual
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["run"] == run);
+    assert_eq!(old_events.next_back().unwrap()["kind"], "cancelled");
+    assert!(!old_events.any(|event| event["kind"] == "completed"));
+    fixture.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_takeover_cancels_a_pending_agent_click_across_operator_devices() {
     use axum::{Json, Router, routing::post};
     use futures_util::{SinkExt, StreamExt};

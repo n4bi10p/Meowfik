@@ -272,17 +272,21 @@ async fn events(
 }
 async fn start(State(s): State<Server>, h: HeaderMap, Json(cmd): Json<Turn>) -> Api<Json<Value>> {
     let user = auth(&s.db, &h, &["operator"])?;
-    let (receipt, fresh) = s.db.begin(&user.id, &cmd).map_err(bad)?;
+    let worker = cmd
+        .worker
+        .as_ref()
+        .and_then(|name| s.workers.lock().unwrap().get(name).cloned())
+        .filter(|worker| {
+            cmd.worker_scope
+                .as_ref()
+                .is_none_or(|scope| worker.workspace.as_ref() == Some(scope))
+        });
+    let workspace = worker
+        .as_ref()
+        .and_then(|w| w.workspace.as_deref())
+        .filter(|scope| scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit()));
+    let (receipt, fresh) = s.db.begin(&user.id, &cmd, workspace).map_err(bad)?;
     if fresh {
-        let worker = cmd
-            .worker
-            .as_ref()
-            .and_then(|name| s.workers.lock().unwrap().get(name).cloned())
-            .filter(|worker| {
-                cmd.worker_scope
-                    .as_ref()
-                    .is_none_or(|scope| worker.workspace.as_ref() == Some(scope))
-            });
         let id = receipt["run"].as_str().unwrap().to_owned();
         tokio::spawn(async move {
             let stop = async {

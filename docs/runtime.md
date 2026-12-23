@@ -27,6 +27,8 @@ When a tool cannot run, give the actual reason and complete independent parts of
 
 Use explicit states queued, generating, waiting_for_approval, waiting_for_worker, executing, reconciling, completed, cancelled, failed and budget_exhausted. New user input either queues a turn or steers at a safe boundary. A steer that changes a pending operation invalidates the old proposal.
 
+The gateway currently implements restart-based steering at a safe boundary. The operator supplies a full replacement prompt and the target run ID. One transaction validates the thread and worker workspace, cancels the target, invalidates its undispatched approval, and admits the replacement. Dispatched operations retain their run and receipts. T3 Code also distinguishes a [targeted active steer from a restart](https://github.com/pingdotgg/t3code/blob/b909bbbd0a8da0c9b31b77dae3cc741a07d1b2ac/packages/contracts/src/orchestrationV2.ts#L3986).
+
 ## Model choice
 
 Offer manual model selection, chat and tool-capable agent modes. Let users configure a direct system prompt and choose a hosted endpoint per project, including a custom OpenAI-compatible endpoint. Keep tool permissions independent of text generation. Store a tested capability matrix per provider, endpoint and model revision. Include tool schema support, parallel calls, stream termination, usage fields, context limit, data handling, price and observed latency. A marketing label cannot establish these properties.

@@ -67,6 +67,8 @@ struct Turn {
     worker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer: Option<String>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -160,6 +160,9 @@ fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
             out.extend(message(&body, false));
         }
         "approved" => out.push(label("✓", "Approved once", MINT)),
+        "cancelled" if data["reason"] == "steered" => {
+            out.push(label("■", "Replaced by a new prompt", MUTED))
+        }
         "cancelled" => out.push(label("■", "Cancelled", MUTED)),
         "denied" => out.push(label("×", "Denied", RED)),
         "context_trimmed" => out.push(label("·", "Shortened model context", MUTED)),

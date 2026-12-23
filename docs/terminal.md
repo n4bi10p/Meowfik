@@ -37,6 +37,7 @@ The welcome screen centers the pixel cat and composer. In a conversation the com
 | **←**, **→**, **Home**, **End**, **Backspace**, **Delete** | Edit the draft. Pasting multiple lines keeps them together in terminals with bracketed paste support. |
 | **Enter** | Submit a complete command or message. On a partial command it fills the highlighted choice. |
 | **Ctrl+U**, **Ctrl+X** | Clear the draft or cancel the current run, respectively. |
+| **Ctrl+E** | Edit a replacement prompt for the active run. Press **Enter** to steer or **Esc** to return to the current transcript or review. |
 | **PgUp**, **PgDn** | Scroll the conversation or inspect a long diff. |
 | **Esc** | Dismiss the picker. With the picker closed, exit the client. |
 
@@ -81,7 +82,14 @@ After approval, repeat the read to verify the content. Use `tui --worker ID --th
 | `approve ID`, `deny ID` | Decide one approval ID. |
 | `reconcile RUN` | Recover matching receipts for an interrupted file edit without executing a new write. |
 | `cancel RUN` | Stop inference, a pending operation, or a running sandbox check. An edit already dispatched may finish. |
+| `chat --thread NAME --steer RUN 'replacement instruction'` | Replace the active run in that thread. Supply the same `--worker ID` if the original turn used a worker. |
 | `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |
+
+## Steer an active turn
+
+Press **Ctrl+E** while a turn is running or waiting for approval, enter the complete replacement instruction, and press **Enter**. The gateway commits cancellation of the active run and admission of the replacement together. The previous approval expires immediately. Press **Esc** before submitting to return to the review without changing the run.
+
+In the CLI, target the active run ID explicitly. The original worker must still be registered to the same workspace. Completed thread history stays available to the replacement prompt. A dispatched operation must finish before you can steer. Use `--id` when retrying a steering request after a connection error so the gateway can return the same replacement run.
 
 ## Review a patch set
 
@@ -334,6 +342,6 @@ The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://m
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline coding smoke test started with 12,400 KiB RSS and peaked at 13,540 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search and control handoff on a retained public page. The ARM64 release binary was 11,580,080 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline coding smoke test started with 12,032 KiB RSS and peaked at 13,580 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified steering with a pending edit, a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search and control handoff on a retained public page. The ARM64 release binary was 11,577,136 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

@@ -76,6 +76,39 @@ fn command_picker_completes_and_restores_drafts() {
 }
 
 #[test]
+fn steering_draft_keeps_the_review_inactive_until_back_or_replacement() {
+    let mut view = View::default();
+    view.accept(item("user", json!("Old instruction")));
+    view.accept(item(
+        "approval",
+        json!({"id":"previous","path":"doc","diff":"Review old change"}),
+    ));
+    assert!(render(&mut view, 100, 30).contains("Approval required"));
+    view.key(event::KeyEvent::new(
+        KeyCode::Char('e'),
+        KeyModifiers::CONTROL,
+    ));
+    assert_eq!(view.steering.as_deref(), Some("run"));
+    assert!(render(&mut view, 100, 30).contains("Enter the replacement prompt"));
+    assert!(!render(&mut view, 100, 30).contains("Approval required"));
+    assert!(matches!(
+        view.key(event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL
+        )),
+        Action::Continue
+    ));
+    view.editor.insert("Replacement instruction");
+    assert!(
+        matches!(key(&mut view,KeyCode::Enter),Action::Submit(text) if text=="Replacement instruction")
+    );
+    assert_eq!(view.approval_id(), Some("previous"));
+    key(&mut view, KeyCode::Esc);
+    assert!(view.steering.is_none());
+    assert!(render(&mut view, 100, 30).contains("Approval required"));
+}
+
+#[test]
 fn unicode_input_and_small_windows() {
     let mut view = View::default();
     view.editor.insert("ab猫e\u{301}");
