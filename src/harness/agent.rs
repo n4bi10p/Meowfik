@@ -110,6 +110,10 @@ enum Tool {
     Read {
         path: String,
     },
+    Search {
+        path: String,
+        query: String,
+    },
     Replace(edits::Replacement),
     Patch {
         replacements: Vec<edits::Replacement>,
@@ -133,6 +137,11 @@ fn tools(worker: &Worker) -> Vec<Value> {
             &["path"][..],
         ),
         ("read", "Read a small UTF-8 file.", &["path"][..]),
+        (
+            "search",
+            "Find a literal string in visible workspace files. Use . for the root.",
+            &["path", "query"][..],
+        ),
         (
             "replace",
             "Request approval to replace one unique, exact substring in an existing file.",
@@ -161,6 +170,7 @@ fn tools(worker: &Worker) -> Vec<Value> {
     ] {
         let enabled = match name {
             "replace" => worker.edits,
+            "search" => worker.search,
             "git_status" | "git_diff" | "git_staged" => worker.git,
             "check" => worker.check,
             _ => true,
@@ -193,6 +203,7 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
     let (name, path) = match &tool {
         Tool::List { path } => ("list", path.as_str()),
         Tool::Read { path } => ("read", path.as_str()),
+        Tool::Search { path, .. } => ("search", path.as_str()),
         Tool::Replace(replacement) => ("replace", replacement.path.as_str()),
         Tool::Patch { .. } => ("patch", "."),
         Tool::GitStatus {} => ("git status", "."),
@@ -207,6 +218,10 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
     match tool {
         Tool::List { path } => w.call(Op::List { path }).await,
         Tool::Read { path } => w.call(Op::Read { path }).await,
+        Tool::Search { path, query } => {
+            ensure!(w.search, "worker has no workspace search grant");
+            w.call(Op::Search { path, query }).await
+        }
         Tool::GitStatus {} => {
             ensure!(w.git, "worker has no Git inspection grant");
             w.call(Op::GitStatus).await
@@ -254,7 +269,7 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     Ok(output)
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON · /fetch HTTPS_URL";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON · /fetch HTTPS_URL";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -337,6 +352,10 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                 },
             },
             "/read" => Tool::Read { path: arg.into() },
+            "/search" => Tool::Search {
+                path: ".".into(),
+                query: arg.into(),
+            },
             "/patch" => Tool::Patch {
                 replacements: serde_json::from_str(arg)?,
             },

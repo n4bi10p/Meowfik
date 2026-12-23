@@ -71,6 +71,9 @@ pub enum Action {
         /// Send the root AGENTS.md as project context for model turns.
         #[arg(long)]
         project_instructions: bool,
+        /// Enable bounded literal search in this workspace.
+        #[arg(long)]
+        search: bool,
         /// Enable read-only Git status and diff in Bubblewrap.
         #[arg(long)]
         git_inspect: bool,
@@ -343,6 +346,7 @@ pub async fn run(action: Action) -> Result<()> {
             checkpoints,
             reconnect,
             project_instructions,
+            search,
             git_inspect,
             check_config,
         } => {
@@ -362,6 +366,7 @@ pub async fn run(action: Action) -> Result<()> {
                 allow_edits,
                 checkpoints,
                 project_instructions,
+                search,
             )
             .run(&client, reconnect)
             .await;

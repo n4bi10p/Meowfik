@@ -11,6 +11,7 @@ pub struct Runtime {
     edits: bool,
     checkpoints: bool,
     project_instructions: bool,
+    search: bool,
 }
 
 impl Runtime {
@@ -21,6 +22,7 @@ impl Runtime {
         edits: bool,
         checkpoints: bool,
         project_instructions: bool,
+        search: bool,
     ) -> Self {
         Self {
             root: Arc::new(root),
@@ -29,6 +31,7 @@ impl Runtime {
             edits,
             checkpoints,
             project_instructions,
+            search,
         }
     }
 
@@ -36,12 +39,13 @@ impl Runtime {
         let root = self.root.descriptor_path().canonicalize()?;
         let workspace = workspace_scope(&root);
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
             self.checkpoints,
             self.project_instructions,
+            self.search,
         );
         let mut delay = Duration::from_millis(250);
         loop {
@@ -96,6 +100,18 @@ impl Runtime {
                             .map_err(|error| error.to_string())
                     } else {
                         Err("project instructions are disabled".into())
+                    };
+                    Reply { id: job.id, result }
+                }
+                Op::Search { path, query } => {
+                    let result = if self.search {
+                        let root = self.root.clone();
+                        let (path, query) = (path.clone(), query.clone());
+                        tokio::task::spawn_blocking(move || root.search(&path, &query))
+                            .await?
+                            .map_err(|error| error.to_string())
+                    } else {
+                        Err("workspace search is disabled".into())
                     };
                     Reply { id: job.id, result }
                 }

@@ -47,6 +47,7 @@ pub enum Response {
     Chat,
     Help,
     Memory,
+    Search,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +77,27 @@ fn facts(body: &str) -> Option<Vec<Line<'static>>> {
     Some(lines)
 }
 
+fn search_results(body: &str) -> Option<Vec<Line<'static>>> {
+    let result: Value = serde_json::from_str(body).ok()?;
+    let matches = result["matches"].as_array()?;
+    let mut lines = vec![label("◇", "Workspace search", GOLD)];
+    if matches.is_empty() {
+        lines.push(Line::from("   No matches in scanned files").fg(MUTED));
+    }
+    for item in matches {
+        let path = field(item, "path");
+        let line = item["line"].as_u64()?;
+        lines.push(Line::from(vec![
+            format!("   {path}:{line}  ").fg(GOLD),
+            field(item, "text").fg(INK),
+        ]));
+    }
+    if result["truncated"] == true {
+        lines.push(Line::from("   Reached a scan or result limit. Narrow the query.").fg(MUTED));
+    }
+    Some(lines)
+}
+
 fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
     let data = &e.data;
     let body = clean(data.as_str().unwrap_or_default()).replace('\t', "    ");
@@ -89,6 +111,11 @@ fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
         "completed" | "delta" => {
             if response == Response::Memory
                 && let Some(lines) = facts(&body)
+            {
+                return lines;
+            }
+            if response == Response::Search
+                && let Some(lines) = search_results(&body)
             {
                 return lines;
             }
@@ -173,6 +200,7 @@ impl View {
                 self.response = match text.split_whitespace().next() {
                     Some("/help") => Response::Help,
                     Some("/memory" | "/recall") => Response::Memory,
+                    Some("/search") => Response::Search,
                     _ => Response::Chat,
                 };
                 self.editor.history.push_front(text);

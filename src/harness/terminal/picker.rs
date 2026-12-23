@@ -56,6 +56,9 @@ impl Picker {
                     } else {
                         "read only"
                     }];
+                    if row["search"] == true {
+                        grants.push("search");
+                    }
                     if row["git"] == true {
                         grants.push("Git")
                     }

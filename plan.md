@@ -8,7 +8,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Recovery and streaming.** Terminal subscriptions replay from a cursor, workers can reconnect without replaying jobs, and the original worker can confirm a lost file-edit receipt without repeating the write. Opt-in worker checkpoints support a reviewed rollback for a single confirmed edit.
 
-**Workspace checks.** Git status and per-file diffs run in a read-only Bubblewrap namespace. A worker can register a fixed test command for explicit approval with the same isolation.
+**Workspace checks.** The worker can offer bounded literal search. Git status and per-file diffs run in a read-only Bubblewrap namespace. A worker can register a fixed test command for explicit approval with the same isolation.
 
 **Worker checks and model usage.** Running sandbox checks can be cancelled without disconnecting the worker. The gateway can enforce a daily output-token budget with reservations that survive restart and reduce the context size without splitting old message pairs or active tool calls.
 

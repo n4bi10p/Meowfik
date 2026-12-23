@@ -99,6 +99,8 @@ Copy the operation ID from a file receipt in the TUI or `meowfik log THREAD`. On
 
 On a worker with Bubblewrap, `worker --git-inspect` adds `/git status`, `/git diff PATH` and `/git staged PATH`. Diffs take one visible, existing UTF-8 file and support a repository with its own `.git` directory. Use the disposable checkout you have authorized the agent to inspect.
 
+Start the worker with `--search` for literal text search. Use `/search TODO` with that worker selected. It returns relative paths, line numbers and snippets. The scan skips hidden paths, symlinks, binary files and common generated directories. It caps scanning at 512 files and 4 MiB, returning up to 32 matches and indicating when it reaches a limit. The model can narrow a search to a subdirectory.
+
 To register a repeatable test or lint command, write its literal argument vector in a trusted file outside the workspace and start `worker --check-config PATH`.
 
 ```json

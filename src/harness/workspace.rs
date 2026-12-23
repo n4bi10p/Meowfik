@@ -1,3 +1,5 @@
+mod search;
+
 use super::*;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, openat, renameat, unlinkat};
 use std::{
@@ -15,6 +17,10 @@ pub enum Op {
     },
     Read {
         path: String,
+    },
+    Search {
+        path: String,
+        query: String,
     },
     Instructions,
     GitStatus,

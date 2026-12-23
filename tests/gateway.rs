@@ -1320,7 +1320,7 @@ fn worker_reconnects_with_no_job_replay_and_stops_on_revocation() {
     let mut worker = launch(
         cli()
             .env("MEOWFIK_TOKEN_FILE", token)
-            .args(["worker", "--reconnect", "--root"])
+            .args(["worker", "--reconnect", "--search", "--root"])
             .arg(root.path()),
     );
     let connected = || {
@@ -1330,6 +1330,8 @@ fn worker_reconnects_with_no_job_replay_and_stops_on_revocation() {
     };
     wait(connected);
     assert!(chat(cli().args(["chat", "--worker", id, "/read doc"])).contains("fixture"));
+    let found = chat(cli().args(["chat", "--worker", id, "/search fixture"]));
+    assert!(found.contains(r#""path":"doc""#) && found.contains(r#""line":1"#));
     let before = output(cli().args(["log", "main"]));
     drop(gateway);
     let _restarted = start();
