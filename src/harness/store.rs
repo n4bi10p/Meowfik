@@ -24,6 +24,16 @@ pub fn private_state(home: &Path) -> Result<()> {
     Ok(())
 }
 
+pub enum Claim<'a> {
+    Edit {
+        worker: &'a str,
+        path: &'a str,
+        sha256: &'a str,
+    },
+    Check,
+    Mcp,
+}
+
 #[derive(serde::Serialize)]
 pub struct FileEffect {
     pub operation: String,
@@ -314,13 +324,18 @@ impl Db {
     pub fn decide(&self, action: &str, target: &str, device: &str) -> Result<Value> {
         self.write(|db| {
             let (run, next) = if action == "cancel" {
-                ensure!(
-                    matches!(
-                        phase(db, target)?.as_str(),
-                        "running" | "approval" | "approved"
-                    ),
-                    "cannot cancel a finished or executing run"
-                );
+                let state = phase(db, target)?;
+                let cancellable = match state.as_str() {
+                    "running" | "approval" | "approved" => true,
+                    "executing" => db.query_row(
+                        "SELECT coalesce(json_extract(data,'$.cancellable'),0) FROM events
+                         WHERE run=?1 AND kind='executing' ORDER BY seq DESC LIMIT 1",
+                        [target],
+                        |row| row.get::<_, bool>(0),
+                    )?,
+                    _ => false,
+                };
+                ensure!(cancellable, "run cannot be cancelled in its current state");
                 (target.to_owned(), "cancelled")
             } else {
                 ensure!(matches!(action, "approve" | "deny"), "invalid decision");
@@ -344,7 +359,7 @@ impl Db {
             Ok(json!({"run":run,"state":next}))
         })
     }
-    pub fn claim(&self, id: &str, edit: Option<(&str, &str, &str)>) -> Result<Option<String>> {
+    pub fn claim(&self, id: &str, claim: Claim<'_>) -> Result<Option<String>> {
         self.write(|db| {
             let (state, expires, operation): (String, u64, String) = db.query_row(
                 "SELECT phase,expiry,approval FROM runs JOIN devices ON devices.id=runs.device
@@ -354,13 +369,13 @@ impl Db {
             ensure!(crate::now() < expires, "approval expired");
             if state == "approval" { return Ok(None) }
             ensure!(state == "approved", "run stopped");
-            if let Some((worker,path,sha256)) = edit {
+            if let Claim::Edit { worker,path,sha256 } = claim {
                 db.execute(
                     "INSERT INTO file_effects (operation,run,worker,path,sha256) VALUES (?1,?2,?3,?4,?5)",
                     params![operation,id,worker,path,sha256],
                 )?;
             }
-            transition(db,id,"executing",json!({"operation":operation}))?;
+            transition(db,id,"executing",json!({"operation":operation,"cancellable":matches!(claim,Claim::Check)}))?;
             Ok(Some(operation))
         })
     }

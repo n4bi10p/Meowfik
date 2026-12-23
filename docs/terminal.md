@@ -79,7 +79,7 @@ After approval, repeat the read to verify the content. Use `tui --worker ID --th
 | `attach NAME --after N` | Replay and follow the WebSocket stream. Use `--json` on attach or chat for one event per output line. |
 | `approve ID`, `deny ID` | Decide one approval ID. |
 | `reconcile RUN` | Recover matching receipts for an interrupted file edit without executing a new write. |
-| `cancel RUN` | Stop before execution. An operation already dispatched may finish. |
+| `cancel RUN` | Stop inference, a pending operation, or a running sandbox check. An edit already dispatched may finish. |
 | `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |
 
 ## Git and registered checks

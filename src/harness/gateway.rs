@@ -362,7 +362,12 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
             },
         );
     }
-    let mut pending: Option<(String, oneshot::Sender<Reply>)> = None;
+    struct Pending {
+        id: String,
+        reply: oneshot::Sender<Reply>,
+        cancel_check: bool,
+    }
+    let mut pending: Option<Pending> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut ping = tokio::time::interval(Duration::from_secs(10));
     let mut seen = tokio::time::Instant::now();
@@ -371,6 +376,13 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
             _ = tick.tick() => {
                 if s.db.auth(&user.digest).is_err() || seen.elapsed() > Duration::from_secs(35) {
                     break
+                }
+                if let Some(job)=&mut pending && job.cancel_check && job.reply.is_closed() {
+                    job.cancel_check=false;
+                    let cancel=Message::Text(json!({"cancel":job.id}).to_string().into());
+                    if !matches!(tokio::time::timeout(Duration::from_secs(5),socket.send(cancel)).await,Ok(Ok(()))) {
+                        break
+                    }
                 }
             },
             _ = ping.tick() => {
@@ -384,16 +396,20 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 if !matches!(tokio::time::timeout(Duration::from_secs(5), write).await, Ok(Ok(()))) {
                     break
                 }
-                pending = Some((job.id, reply));
+                pending = Some(Pending {
+                    id:job.id,
+                    reply,
+                    cancel_check:matches!(job.op,Op::CheckRun{..}),
+                });
             },
             msg = socket.recv() => {
                 seen = tokio::time::Instant::now();
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        let (Ok(reply), Some((id, tx))) =
+                        let (Ok(reply), Some(job)) =
                             (serde_json::from_str::<Reply>(&text), pending.take()) else { break };
-                        if id != reply.id || s.db.auth(&user.digest).is_err() { break }
-                        let _ = tx.send(reply);
+                        if job.id != reply.id || s.db.auth(&user.digest).is_err() { break }
+                        let _ = job.reply.send(reply);
                     },
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
                     _ => break,

@@ -279,15 +279,33 @@ impl Client {
         );
         let mut worker = (root, journal);
         loop {
-            let job: Job = receive(&mut socket).await?;
+            let WorkerFrame::Job(job) = receive(&mut socket).await? else {
+                continue;
+            };
             let reply = if matches!(
                 &job.op,
                 Op::GitStatus | Op::GitDiff { .. } | Op::CheckInfo | Op::CheckRun { .. }
             ) {
-                let result = sandbox
-                    .handle(&worker.0, &job.op)
-                    .await
-                    .map_err(|e| e.to_string());
+                let result = if matches!(job.op,Op::CheckRun{..}) {
+                    let task=sandbox.handle(&worker.0,&job.op);
+                    tokio::pin!(task);
+                    loop {
+                        tokio::select! {
+                            result=&mut task=>break result,
+                            frame=receive(&mut socket)=>{
+                                match frame? {
+                                    WorkerFrame::Cancel{cancel} if cancel==job.id=>{
+                                        break Err(anyhow::anyhow!("workspace check cancelled"));
+                                    }
+                                    WorkerFrame::Cancel{..}=>continue,
+                                    WorkerFrame::Job(_)=>bail!("unexpected job during running check"),
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    sandbox.handle(&worker.0,&job.op).await
+                }.map_err(|error|error.to_string());
                 Reply { id: job.id, result }
             } else {
                 let (returned, reply) = tokio::task::spawn_blocking(move || {

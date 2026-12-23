@@ -611,3 +611,68 @@ async fn lost_write_acknowledgment_is_reconciled_without_redispatch() {
     assert_eq!(thread()["state"], "failed");
     assert_eq!(std::fs::read_to_string(target).unwrap(), "after");
 }
+
+#[test]
+fn cancelling_a_running_check_releases_the_worker() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("cancel-check-")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("doc"), "fixture").unwrap();
+    let config = state.path().join("check.json");
+    std::fs::write(&config, r#"["/usr/bin/sleep","9"]"#).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port.to_string()]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let id = grant["device"].as_str().unwrap();
+    let mut worker = Process(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--root"])
+            .arg(root.path())
+            .arg("--check-config")
+            .arg(config)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait(|| {
+        worker.0.try_wait().unwrap().is_some()
+            || output(cli().arg("workers")).to_string().contains(id)
+    });
+    if worker.0.try_wait().unwrap().is_some() {
+        let mut error = String::new();
+        std::io::Read::read_to_string(&mut worker.0.stderr.take().unwrap(), &mut error).unwrap();
+        assert!(error.contains("Bubblewrap"), "{error}");
+        eprintln!("Running-check test requires Bubblewrap: {error}");
+        return;
+    }
+    let started = output(cli().args(["chat", "--detach", "--worker", id, "/check"]));
+    let run = started["run"].as_str().unwrap();
+    let status = || output(cli().arg("threads"))[0].clone();
+    wait(|| status()["state"] == "approval");
+    output(cli().args(["approve", status()["approval"].as_str().unwrap()]));
+    wait(|| status()["state"] == "executing");
+    sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    output(cli().args(["cancel", run]));
+    assert_eq!(status()["state"], "cancelled");
+    assert!(chat(cli().args(["chat", "--worker", id, "/read doc"])).contains("fixture"));
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "check did not release worker promptly"
+    );
+}

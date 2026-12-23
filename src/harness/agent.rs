@@ -198,7 +198,14 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
                 json!({"worker":w.device,"path":path,"diff":diff,"base":expected,"target":target}),
             )?;
             let operation = loop {
-                if let Some(operation) = db.claim(id, Some((&w.device, &path, &target)))? {
+                if let Some(operation) = db.claim(
+                    id,
+                    store::Claim::Edit {
+                        worker: &w.device,
+                        path: &path,
+                        sha256: &target,
+                    },
+                )? {
                     break operation;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -241,7 +248,7 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
         id,
         json!({"worker":worker.device,"path":"workspace check","diff":review}),
     )?;
-    while db.claim(id, None)?.is_none() {
+    while db.claim(id, store::Claim::Check)?.is_none() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let output = worker.call(Op::CheckRun { fingerprint }).await?;

@@ -147,7 +147,7 @@ impl Mcp {
             "cannot safely display MCP arguments"
         );
         db.request(id,json!({"worker":"gateway MCP","path":name,"diff":review,"schema":hash(&definition.to_string())}))?;
-        while db.claim(id, None)?.is_none() {
+        while db.claim(id, store::Claim::Mcp)?.is_none() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let response = timeout(Duration::from_secs(20), async {

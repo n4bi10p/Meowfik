@@ -58,6 +58,12 @@ struct Job {
     id: String,
     op: Op,
 }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerFrame {
+    Job(Job),
+    Cancel { cancel: String },
+}
 #[derive(Serialize, Deserialize)]
 struct Reply {
     id: String,
