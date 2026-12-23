@@ -45,16 +45,22 @@ impl Runtime {
     pub async fn run(&self, client: &Client, reconnect: bool) -> Result<()> {
         let root = self.root.descriptor_path().canonicalize()?;
         let workspace = workspace_scope(&root);
+        let preview = self
+            .browser
+            .as_ref()
+            .is_some_and(browser::Browser::preview_enabled);
+        let public = self
+            .browser
+            .as_ref()
+            .is_some_and(browser::Browser::public_enabled);
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={}&preview_click={}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
             self.checkpoints,
             self.project_instructions,
             self.search,
-            self.browser.is_some(),
-            self.browser.is_some(),
         );
         let mut delay = Duration::from_millis(250);
         loop {
@@ -119,6 +125,25 @@ impl Runtime {
                         }
                     };
                     cancellable(socket, &job.id, task, "browser preview cancelled").await?
+                }
+                Op::Navigate { url } => {
+                    let task = async {
+                        self.browser
+                            .as_ref()
+                            .context("public browser disabled")?
+                            .navigate(url)
+                            .await
+                    };
+                    cancellable(socket, &job.id, task, "public navigation cancelled").await?
+                }
+                Op::NavigateInspect { url } => {
+                    let result = self
+                        .browser
+                        .as_ref()
+                        .context("public browser disabled")
+                        .and_then(|browser| browser.inspect_navigation(url))
+                        .map_err(|error| error.to_string());
+                    Reply { id: job.id, result }
                 }
                 Op::Instructions => {
                     let result = if self.project_instructions {

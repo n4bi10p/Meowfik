@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm","unstable-rendered-line-info"] }
 crossterm = "0.29"

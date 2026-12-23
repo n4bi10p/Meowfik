@@ -21,6 +21,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/git", "Inspect Git status and file diffs"),
     ("/fetch", "Review a public HTTPS page read"),
     ("/websearch", "Review a public search query"),
+    ("/browse", "Review a public page in worker Chromium"),
     ("/preview", "Render the worker's registered HTML preview"),
     ("/check", "Review and run the worker check"),
     ("/skills", "List installed skills"),
@@ -65,6 +66,7 @@ impl Editor {
             "/undo" => "/undo <operation ID from the file receipt>",
             "/fetch" => "/fetch <HTTPS page on a configured origin>",
             "/websearch" => "/websearch <public search query>",
+            "/browse" => "/browse <HTTPS page on a configured worker origin>",
             "/preview" => {
                 "/preview | /preview click {\"snapshot\":\"ID\",\"button\":\"NAME\",\"heading\":\"RESULT\"}"
             }

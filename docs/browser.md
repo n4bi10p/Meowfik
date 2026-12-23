@@ -33,6 +33,14 @@ MEOWFIK_TEST_CHROMIUM=/opt/google/chrome/chrome \
 
 One cold x86-64 Linux run took about 1.36 seconds from CLI submission through worker startup, snapshot and reply. In the release TUI, the operator selected `/preview` from the slash menu, approved a click with Ctrl+Y, and saw the expected new heading and a verified receipt. The warm snapshot and click targets below still need measurements.
 
+## Public page navigation
+
+`/browse` and the model's `browser_open` tool require a selected worker with an enrolled HTTPS origin. The gateway asks the worker to validate the URL before it offers approval. After approval, the worker fetches the document and its allowed same-origin resources using pinned public addresses, TLS validation and a credential-free client. Chromium receives responses through [Playwright request fulfillment](https://playwright.dev/docs/api/class-route#route-fulfill) while Bubblewrap denies direct networking. The broker allows 48 requests, up to 1 MiB per resource and 4 MiB in aggregate. One approved document may load scripts, styles, images, fonts and GET data requests from its own origin. Other document loads are blocked.
+
+Public Chromium also runs in a [transient systemd user scope](https://freedesktop.org/software/systemd/man/latest/systemd-run.html) with enforced memory, swap, task and CPU limits. This is a fresh anonymous page. The worker returns a bounded accessibility snapshot then closes Chromium. Public clicks, retained tabs and takeover remain separate from this path. The [terminal guide](terminal.md#render-a-public-page-in-chromium) covers enrollment.
+
+The `chromium_navigation` test uses the same `MEOWFIK_TEST_NODE`, `MEOWFIK_TEST_PLAYWRIGHT_CORE` and `MEOWFIK_TEST_CHROMIUM` variables as the preview test. Run `cargo test --locked -p meowfik --bin meowfik chromium_navigation -- --ignored` to verify that Chromium executes a brokered script while the broker rejects an additional document, a form POST and a cross-origin image. The release TUI also verified a reviewed navigation to [IANA's reserved domains page](https://www.iana.org/domains/reserved) and its visible heading.
+
 ## The interaction loop
 
 1. **Open or attach.** Create a dedicated browser context per permitted owner, workspace, trust level and task. Use an ephemeral context by default. A named persistent site profile needs separate enrollment, isolation, expiry and a clear sign-out/delete action. Never import the personal browser's cookie jar. Use one input controller per session and cap tabs.

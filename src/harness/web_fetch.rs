@@ -45,7 +45,7 @@ impl Web {
         }})
     }
 
-    fn validate(&self, input: &str) -> Result<reqwest::Url> {
+    pub(super) fn validate(&self, input: &str) -> Result<reqwest::Url> {
         let url = parse(input)?;
         ensure!(
             self.origins.contains(&url.origin().ascii_serialization()),
@@ -63,27 +63,7 @@ impl Web {
         while db.claim(run, store::Claim::External)?.is_none() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let domain = url
-            .domain()
-            .context("web fetch requires a public DNS name")?;
-        let records = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::lookup_host((domain, 443)),
-        )
-        .await
-        .context("web DNS lookup timed out")??
-        .take(17)
-        .collect::<Vec<_>>();
-        validate_addresses(&records)?;
-        // Pin the checked IPs while still performing TLS verification for the
-        // approved DNS name. Redirects cannot introduce a second destination.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .connect_timeout(Duration::from_secs(6))
-            .resolve_to_addrs(domain, &records)
-            .build()?;
+        let client = pinned_client(&url, Duration::from_secs(15)).await?;
         let result = read_response(&client, &url).await?;
         db.applied(
             run,
@@ -93,7 +73,34 @@ impl Web {
     }
 }
 
-fn parse(input: &str) -> Result<reqwest::Url> {
+pub(super) async fn pinned_client(
+    url: &reqwest::Url,
+    timeout: Duration,
+) -> Result<reqwest::Client> {
+    let domain = url
+        .domain()
+        .context("web access requires a public DNS name")?;
+    let records = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::lookup_host((domain, 443)),
+    )
+    .await
+    .context("web DNS lookup timed out")??
+    .take(17)
+    .collect::<Vec<_>>();
+    validate_addresses(&records)?;
+    // TLS still verifies the DNS name while the connector uses only checked destinations.
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(6)))
+        .resolve_to_addrs(domain, &records)
+        .build()?)
+}
+
+pub(super) fn parse(input: &str) -> Result<reqwest::Url> {
     ensure!(
         input.len() <= 2048 && !input.chars().any(|c| c.is_whitespace() || c.is_control()),
         "invalid web URL"

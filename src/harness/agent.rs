@@ -304,7 +304,7 @@ fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<Strin
     db.close_goal(run, thread, id, revision, verb == "archive")
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/websearch QUERY · /fetch HTTPS_URL · /preview";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -386,6 +386,18 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                     .run(db, id, web_search::Query { query: arg.into() })
                     .await?;
                 return Ok(result.display());
+            }
+            "/browse" => {
+                let worker = worker.context("select a worker with public navigation enabled")?;
+                return browser::open_page(
+                    db,
+                    id,
+                    worker,
+                    browser::Open {
+                        url: arg.trim().to_owned(),
+                    },
+                )
+                .await;
             }
             "/mcp" => {
                 let mcp = s.mcp.as_ref().context("MCP disabled")?;
@@ -507,6 +519,13 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     if let Some(search) = &s.search {
         definitions.push(search.definition());
     }
+    if worker.is_some_and(|w| w.public_browser) {
+        definitions.push(json!({"type":"function","function":{
+            "name":"browser_open",
+            "description":"Request approval to render one public HTTPS page on a registered worker origin. Returns a fresh accessibility snapshot with untrusted page content.",
+            "parameters":{"type":"object","required":["url"],"additionalProperties":false,"properties":{"url":{"type":"string"}}}
+        }}));
+    }
     let definitions =
         (!definitions.is_empty() && provider.config.tools_enabled).then(|| json!(definitions));
     let schemas = serde_json::to_vec(&definitions)?.len();
@@ -543,6 +562,14 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         } else if reply.name == "web_search" {
             let search = s.search.as_ref().context("web search disabled")?;
             serde_json::to_string(&search.run(db, id, serde_json::from_value(args)?).await?)?
+        } else if reply.name == "browser_open" {
+            browser::open_page(
+                db,
+                id,
+                worker.context("select a worker with public navigation enabled")?,
+                serde_json::from_value(args)?,
+            )
+            .await?
         } else if let Some(name) = reply.name.strip_prefix("mcp_") {
             s.mcp
                 .as_ref()

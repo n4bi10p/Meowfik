@@ -71,6 +71,9 @@ impl Picker {
                     if row["preview"] == true {
                         grants.push("browser preview");
                     }
+                    if row["public_browser"] == true {
+                        grants.push("public browser");
+                    }
                     (Some(id.to_owned()), grants.join(" · "))
                 };
                 choices.push(Choice {

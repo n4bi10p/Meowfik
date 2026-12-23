@@ -27,6 +27,12 @@ pub enum Op {
     PreviewClick {
         action: browser::Click,
     },
+    Navigate {
+        url: String,
+    },
+    NavigateInspect {
+        url: String,
+    },
     GitStatus,
     GitDiff {
         path: String,

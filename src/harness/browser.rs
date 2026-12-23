@@ -1,9 +1,27 @@
 use super::*;
+mod navigation;
+pub use navigation::{Open, open_page};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, process::Stdio, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HELPER: &str = include_str!("../../browser/preview.cjs");
 const FRAME_LIMIT: u64 = 65536;
+const SCOPE_CHECK: &str = r#"
+set -eu
+IFS=: read -r hierarchy controllers group < /proc/self/cgroup
+test "$hierarchy" = 0
+limits=/sys/fs/cgroup$group
+read -r memory < "$limits/memory.max"
+read -r swap < "$limits/memory.swap.max"
+read -r tasks < "$limits/pids.max"
+read -r quota period < "$limits/cpu.max"
+test "$memory" = 805306368
+test "$swap" = 0
+test "$tasks" = 256
+test "$quota" != max
+test "$((quota * 2))" -le "$((period * 3))"
+exec "$@"
+"#;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -113,10 +131,20 @@ pub async fn click(db: &Db, run: &str, worker: &gateway::Worker, action: Click) 
     }
 }
 
+pub struct Browser {
+    html: Option<String>,
+    origins: web_fetch::Web,
+    node: PathBuf,
+    playwright_core: PathBuf,
+    chromium: PathBuf,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Browser {
-    html: String,
+struct Settings {
+    html: Option<String>,
+    #[serde(default)]
+    public_origins: Vec<String>,
     node: PathBuf,
     playwright_core: PathBuf,
     chromium: PathBuf,
@@ -136,37 +164,48 @@ impl Browser {
         let mut text = String::new();
         file.take(8193).read_to_string(&mut text)?;
         ensure!(text.len() <= 8192, "browser configuration exceeds 8 KiB");
-        let config: Self =
+        let settings: Settings =
             toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid browser configuration"))?;
+        let origins = web_fetch::Web::from_origins(settings.public_origins)?;
         ensure!(
-            config.html.ends_with(".html"),
-            "register a workspace .html file"
+            settings.html.is_some() || origins.enabled(),
+            "register workspace HTML or public browser origins"
         );
-        root.inspect_path(&config.html)?;
+        if let Some(html) = &settings.html {
+            ensure!(html.ends_with(".html"), "register a workspace .html file");
+            root.inspect_path(html)?;
+        }
+        if origins.enabled() {
+            ensure!(
+                Path::new("/usr/bin/systemd-run").is_file(),
+                "public navigation requires systemd-run"
+            );
+        }
         ensure!(
             Path::new("/usr/bin/bwrap").is_file(),
             "browser preview requires Bubblewrap"
         );
         ensure!(
-            config.node.is_absolute() && config.node.is_file(),
+            settings.node.is_absolute() && settings.node.is_file(),
             "browser preview requires an absolute Node.js binary path"
         );
         ensure!(
-            config.playwright_core.is_absolute()
-                && config.playwright_core.join("package.json").is_file(),
+            settings.playwright_core.is_absolute()
+                && settings.playwright_core.join("package.json").is_file(),
             "install the pinned playwright-core package and use its absolute directory"
         );
         ensure!(
-            config.chromium.is_absolute()
-                && config.chromium.is_file()
-                && config.chromium.components().count() >= 4,
+            settings.chromium.is_absolute()
+                && settings.chromium.is_file()
+                && settings.chromium.components().count() >= 4,
             "browser preview requires the actual Chromium ELF executable"
         );
         let config = Self {
-            node: config.node.canonicalize()?,
-            playwright_core: config.playwright_core.canonicalize()?,
-            chromium: config.chromium.canonicalize()?,
-            ..config
+            node: settings.node.canonicalize()?,
+            playwright_core: settings.playwright_core.canonicalize()?,
+            chromium: settings.chromium.canonicalize()?,
+            html: settings.html,
+            origins,
         };
         let chromium_dir = config
             .chromium
@@ -211,17 +250,15 @@ impl Browser {
         Ok(config)
     }
 
-    pub async fn render(
-        &self,
-        root: Arc<workspace::Root>,
-        action: Option<&Click>,
-    ) -> Result<Observation> {
-        if let Some(action) = action {
-            action.validate()?;
-        }
-        let path = self.html.clone();
-        let html = tokio::task::spawn_blocking(move || root.handle(Op::Read { path })).await??;
-        let input = serde_json::to_vec(&json!({"html":html,"source":self.html,"action":action}))?;
+    pub fn preview_enabled(&self) -> bool {
+        self.html.is_some()
+    }
+
+    pub fn public_enabled(&self) -> bool {
+        self.origins.enabled()
+    }
+
+    fn spawn(&self, helper: &str, public: bool) -> Result<tokio::process::Child> {
         let chromium_dir = self
             .chromium
             .parent()
@@ -231,8 +268,36 @@ impl Browser {
                 .file_name()
                 .context("Chromium executable name")?,
         );
-        let mut command = tokio::process::Command::new("/usr/bin/bwrap");
-        command.env_clear().args([
+        let mut command = if public {
+            let mut command = tokio::process::Command::new("/usr/bin/systemd-run");
+            command.env_clear().args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--expand-environment=no",
+                "--property=MemoryMax=768M",
+                "--property=MemorySwapMax=0",
+                "--property=TasksMax=256",
+                "--property=CPUQuota=150%",
+                "--",
+                "/bin/sh",
+                "-c",
+                SCOPE_CHECK,
+                "scope-check",
+                "/usr/bin/bwrap",
+            ]);
+            for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            command
+        } else {
+            let mut command = tokio::process::Command::new("/usr/bin/bwrap");
+            command.env_clear();
+            command
+        };
+        command.args([
             "--unshare-all",
             "--new-session",
             "--die-with-parent",
@@ -288,15 +353,37 @@ impl Browser {
             ])
             .arg("/node")
             .arg("--eval")
-            .arg(HELPER)
+            .arg(helper)
             .arg(executable);
-        let mut child = command
+        command
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if cfg!(test) && public {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .spawn()
-            .context("launch isolated Chromium preview")?;
+            .context("launch isolated Chromium")
+    }
+
+    pub async fn render(
+        &self,
+        root: Arc<workspace::Root>,
+        action: Option<&Click>,
+    ) -> Result<Observation> {
+        if let Some(action) = action {
+            action.validate()?;
+        }
+        let source = self
+            .html
+            .as_ref()
+            .context("workspace HTML preview is disabled")?;
+        let path = source.clone();
+        let html = tokio::task::spawn_blocking(move || root.handle(Op::Read { path })).await??;
+        let input = serde_json::to_vec(&json!({"html":html,"source":source,"action":action}))?;
+        let mut child = self.spawn(HELPER, false)?;
         let mut stdin = child.stdin.take().context("preview input pipe")?;
         let mut stdout = child
             .stdout
@@ -323,7 +410,7 @@ impl Browser {
         let result: Observation =
             serde_json::from_str(&output).context("invalid Chromium preview reply")?;
         ensure!(
-            result.text.len() <= 8192 && result.source == self.html,
+            result.text.len() <= 8192 && result.source == *source,
             "invalid preview snapshot"
         );
         Ok(result)

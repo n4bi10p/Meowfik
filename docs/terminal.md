@@ -278,6 +278,18 @@ To exercise a button, copy the snapshot ID from `/preview` and supply the exact 
 
 Each approved click starts a fresh browser and checks that its source and rendered state match the reviewed snapshot. It clicks a unique, actionable button once. It records a verified result only when the expected heading was absent before input and appears afterward. Collect a fresh `/preview` after a stale result or an interrupted action. The page state ends with the browser process.
 
+## Render a public page in Chromium
+
+Use the Chromium worker setup above and add `public_origins` to its trusted configuration. `html` is optional when the worker has at least one public origin.
+
+```toml
+public_origins = ["https://example.org"]
+```
+
+Select that worker and enter `/browse https://example.org/`. Approval covers the exact URL and bounded same-origin GET resources used by the page. The worker renders JavaScript in a fresh sandbox and reports what appears in its accessibility tree. Each browse opens a fresh page. Public browser input and persistent sessions are future work.
+
+The worker requires an active systemd user manager and cgroup v2. Chromium runs with its own sandbox inside a network-isolated Bubblewrap process. A separate Rust broker resolves and pins public IPs, validates TLS and supplies same-origin resources through pipes. It sends no browser cookies or credentials and blocks redirects, additional documents and non-GET methods. Sites that need sign-in, cross-origin assets or blocked requests may render incompletely.
+
 ## Optional MCP
 
 `serve --mcp /absolute/path/to/server.json` starts a **trusted executable on the gateway** for discovery, then starts it again for each approved call. Example configuration for an already installed server follows.
@@ -310,6 +322,6 @@ The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://m
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline coding smoke test started with 11,944 KiB RSS and peaked at 12,976 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a Chromium click, a due checkpoint with zero model requests, an approved remote MCP result and a reviewed public search with unvisited candidates from loopback fixtures. The ARM64 release binary was 11,136,560 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline coding smoke test started with 12,064 KiB RSS and peaked at 13,284 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search and a live public page rendered on the worker. The ARM64 release binary was 11,251,120 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

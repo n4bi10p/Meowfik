@@ -29,6 +29,7 @@ pub struct Worker {
     pub search: bool,
     pub preview: bool,
     pub preview_click: bool,
+    pub public_browser: bool,
     workspace: Option<String>,
 }
 impl Worker {
@@ -249,7 +250,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -472,6 +473,8 @@ struct Grant {
     preview: bool,
     #[serde(default)]
     preview_click: bool,
+    #[serde(default)]
+    public_browser: bool,
     workspace: Option<String>,
 }
 async fn worker(
@@ -508,6 +511,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 search: grant.search,
                 preview: grant.preview,
                 preview_click: grant.preview && grant.preview_click,
+                public_browser: grant.public_browser,
                 workspace: grant.workspace,
             },
         );
@@ -549,7 +553,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 pending = Some(Pending {
                     id:job.id,
                     reply,
-                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}),
+                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}|Op::Navigate{..}),
                 });
             },
             msg = socket.recv() => {
