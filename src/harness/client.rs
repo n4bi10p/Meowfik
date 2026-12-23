@@ -18,9 +18,9 @@ pub enum Action {
         /// Trusted directory containing NAME/SKILL.md instructions.
         #[arg(long)]
         skills: Option<PathBuf>,
-        /// Trusted stdio tool server configuration (runs on this host).
+        /// Trusted stdio server configuration. Repeat for multiple namespaces.
         #[arg(long)]
-        mcp: Option<PathBuf>,
+        mcp: Vec<PathBuf>,
         #[command(flatten)]
         inference: providers::Options,
     },

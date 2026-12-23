@@ -246,7 +246,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                     return Ok(serde_json::to_string(&mcp.definitions())?);
                 }
                 let (name, args) = arg.split_once(' ').context("expected /mcp tool JSON")?;
-                return mcp.call(db, id, name, serde_json::from_str(args)?).await;
+                return mcp
+                    .call_manual(db, id, name, serde_json::from_str(args)?)
+                    .await;
             }
             "/skills" => return Ok(serde_json::to_string(&s.skills.keys().collect::<Vec<_>>())?),
             "/memory" if arg.is_empty() => {
@@ -367,7 +369,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             s.mcp
                 .as_ref()
                 .context("MCP disabled")?
-                .call(db, id, name, args)
+                .call_model(db, id, name, args)
                 .await?
         } else {
             let call: Tool = serde_json::from_value(json!({"name":reply.name,"arguments":args}))?;

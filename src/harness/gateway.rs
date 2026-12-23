@@ -52,7 +52,7 @@ pub struct Server {
     pub provider: Option<Arc<agent::Provider>>,
     pub profile: Arc<String>,
     pub skills: Arc<agent::Skills>,
-    pub mcp: Option<Arc<mcp::Mcp>>,
+    pub mcp: Option<Arc<mcp::Registry>>,
 }
 type Api<T> = std::result::Result<T, (StatusCode, String)>;
 fn bad(e: anyhow::Error) -> (StatusCode, String) {
@@ -87,7 +87,7 @@ pub async fn serve(
     port: u16,
     profile: Option<PathBuf>,
     skills: Option<PathBuf>,
-    mcp: Option<PathBuf>,
+    mcp: Vec<PathBuf>,
     inference: providers::Options,
 ) -> Result<()> {
     let db = Db::open(&home)?;
@@ -102,9 +102,10 @@ pub async fn serve(
         .map(Arc::new);
     let profile = Arc::new(agent::profile(profile)?);
     let skills = Arc::new(agent::load_skills(skills)?);
-    let mcp = match mcp {
-        Some(file) => Some(Arc::new(mcp::Mcp::load(file).await?)),
-        None => None,
+    let mcp = if mcp.is_empty() {
+        None
+    } else {
+        Some(Arc::new(mcp::Registry::load(mcp).await?))
     };
     let credentials = home.join("operator.token");
     if db.devices()?.as_array().is_some_and(Vec::is_empty) {

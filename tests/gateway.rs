@@ -271,7 +271,7 @@ case "$line" in
  *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}';;
  *'"method":"notifications/initialized"'*) ;;
  *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}},{"name":"private","inputSchema":{"type":"object"}}]}}';;
- *'"method":"tools/call"'*) echo "$line" >> "$1"; echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok"}]}}';;
+ *'"method":"tools/call"'*) echo "$line" >> "$1"; echo '{"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"ok"}]}}';;
  *) exit 2;;
 esac
 done"#).unwrap();
@@ -1211,5 +1211,78 @@ fn patch_checks_every_file_before_writing_and_records_separate_receipts() {
     assert_ne!(
         receipts[0]["data"]["operation"],
         receipts[1]["data"]["operation"]
+    );
+}
+
+#[test]
+fn mcp_namespaces_route_approved_calls_to_distinct_servers() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("paged.sh");
+    fs::write(&script,r#"set -eu
+while read -r line; do
+case "$line" in
+ *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}';;
+ *'"method":"notifications/initialized"'*) ;;
+ *'"method":"tools/list"'*'"cursor":"second"'*) echo '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}';;
+ *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[],"nextCursor":"second"}}';;
+ *'"method":"tools/call"'*) echo "$line" >> "$1"; echo '{"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"ok"}]}}';;
+ *) exit 2;;
+esac
+done"#).unwrap();
+    let config = |name: &str| {
+        let path = tmp.path().join(format!("{name}.json"));
+        let marker = tmp.path().join(name);
+        fs::write(
+            &path,
+            json!({"namespace":name,"command":"/bin/sh","args":[script,marker],"allow":["echo"]})
+                .to_string(),
+        )
+        .unwrap();
+        (path, marker)
+    };
+    let (alpha, alpha_marker) = config("alpha");
+    let (beta, beta_marker) = config("beta");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&tmp.path().join("state"), &url);
+    let _server = launch(
+        cli()
+            .args(["serve", "--port", &port.to_string(), "--mcp"])
+            .arg(alpha)
+            .arg("--mcp")
+            .arg(beta),
+    );
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let catalog = chat(cli().args(["chat", "/mcp"]));
+    assert!(catalog.contains("mcp_alpha__echo") && catalog.contains("mcp_beta__echo"));
+    let check = |tool: &str, marker: &Path| {
+        output(cli().args(["chat", "--detach", &format!("/mcp {tool}.echo {{}}")]));
+        let status = || output(cli().arg("threads"))[0].clone();
+        wait(|| status()["state"] == "approval");
+        assert!(!marker.exists());
+        output(cli().args(["approve", status()["approval"].as_str().unwrap()]));
+        wait(|| status()["state"] == "completed");
+        let command = fs::read_to_string(marker).unwrap();
+        assert_eq!(command.lines().count(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&command).unwrap()["params"]["name"],
+            "echo"
+        );
+    };
+    check("alpha", &alpha_marker);
+    assert!(!beta_marker.exists());
+    check("beta", &beta_marker);
+    assert!(
+        !cli()
+            .args(["chat", "/mcp echo {}"])
+            .output()
+            .unwrap()
+            .status
+            .success()
     );
 }

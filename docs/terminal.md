@@ -196,7 +196,9 @@ The binary includes the starter IDENTITY, SOUL and AGENTS Markdown files. `serve
 {"command":"/opt/meowfik/bin/notes-server","args":[],"allow":["lookup"]}
 ```
 
-Use `/mcp` to inspect definitions and `/mcp lookup {"query":"board"}` to request a call. Models see allowed functions with an `mcp_` prefix. Meowfik checks the returned definitions again before dispatch. Supported scope is one [stdio server](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports), the [2025-06-18 initialization protocol](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle), a single page of [tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) and text results. The server validates its own argument schema. Only the allowlist, object shape, size, definition stability and explicit approval are checked here.
+Use `/mcp` to inspect definitions and `/mcp lookup {"query":"board"}` to request a call. Repeat `--mcp FILE` for up to eight servers and give each configuration a distinct `"namespace"`. For example, use `/mcp notes.lookup {"query":"board"}` for namespace `notes`. Models see `mcp_notes__lookup`. Meowfik checks the selected server's live definitions again before dispatch.
+
+The [stdio adapter](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) supports [2025-06-18 initialization](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle), up to four pages of [tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) per server, up to 32 combined allowed tools, and text results. The server validates its own argument schema. Only the allowlist, object shape, size, definition stability and explicit approval are checked here.
 
 The server receives a minimal PATH and no inherited model key. **It runs with the gateway OS user's privileges, without a sandbox.** Discovery executes code before any call approval. Never use untrusted commands, project-supplied configurations or writable server binaries. Leave MCP disabled when testing untrusted projects.
 
