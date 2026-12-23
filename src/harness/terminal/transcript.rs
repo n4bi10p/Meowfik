@@ -54,6 +54,7 @@ pub enum Response {
 struct Fact {
     id: u64,
     revision: Option<u64>,
+    scope: Option<String>,
     fact: String,
 }
 
@@ -64,9 +65,15 @@ fn facts(body: &str) -> Option<Vec<Line<'static>>> {
         lines.push(Line::from("   No matching facts").fg(MUTED));
     }
     for fact in facts {
+        let scope = match fact.scope.as_deref() {
+            Some("workspace") => " · this workspace",
+            Some("thread") => " · shared in thread",
+            Some("legacy") => " · legacy, review only",
+            _ => "",
+        };
         lines.push(
             Line::from(format!(
-                "   #{} · revision {}",
+                "   #{} · revision {}{scope}",
                 fact.id,
                 fact.revision.unwrap_or(1)
             ))

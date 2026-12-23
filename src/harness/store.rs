@@ -1,6 +1,7 @@
 use super::*;
 mod goals;
 mod queue;
+mod scoped;
 pub use goals::Goal;
 pub use queue::retire_restored;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -205,6 +206,9 @@ impl Db {
                 "INSERT INTO memory_versions(id) SELECT rowid FROM memory",
                 [],
             )?;
+        }
+        if version < 10 {
+            scoped::migrate(&migration)?;
         }
         migration.commit()?;
         Ok(Self(Arc::new(Mutex::new(db))))
@@ -440,6 +444,7 @@ impl Db {
                     params![id, workspace],
                 )?;
             }
+            scoped::register(db, &id, cmd.worker.as_deref(), workspace)?;
             if cmd.enqueue {
                 queue::admit(db, &id, route, cmd)?;
             } else {
@@ -466,38 +471,6 @@ impl Db {
         })
     }
 
-    // Only completed model conversations are context. Local reads and memory
-    // management commands remain in the journal and never enter this query.
-    pub fn history(&self, id: &str, thread: &str) -> Result<Vec<Value>> {
-        self.with(|db| {
-            let mut stmt = db.prepare(
-                "SELECT kind,data FROM events WHERE thread=?1 AND run!=?2
-                 AND kind IN ('user','completed') AND run IN (
-                   SELECT id FROM runs WHERE phase='completed' AND thread=?1 AND
-                   EXISTS (SELECT 1 FROM events u WHERE u.run=runs.id AND u.kind='model')
-                 ) ORDER BY seq DESC LIMIT 12",
-            )?;
-            let mut rows = stmt.query(params![thread, id])?;
-            let mut out = vec![];
-            let mut bytes = 0;
-            while let Some(row) = rows.next()? {
-                let role = if row.get::<_, String>(0)? == "user" {
-                    "user"
-                } else {
-                    "assistant"
-                };
-                let value = row.get::<_, String>(1)?;
-                bytes += value.len();
-                if bytes > 49152 {
-                    break;
-                }
-                out.push(json!({"role":role,"content":serde_json::from_str::<Value>(&value)?}));
-            }
-            out.truncate(out.len() / 2 * 2);
-            out.reverse();
-            Ok(out)
-        })
-    }
     pub fn state(&self, id: &str) -> Result<String> {
         self.with(|db| phase(db, id))
     }
@@ -846,109 +819,4 @@ impl Db {
             }))
         })
     }
-
-    pub fn facts(&self, thread: &str, q: &str) -> Result<Vec<Value>> {
-        let terms = q
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| s.len() > 2)
-            .take(12)
-            .map(|s| format!("\"{s}\""))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        if terms.is_empty() {
-            return Ok(vec![]);
-        }
-        self.with(|db| {
-            let mut stmt = db.prepare(
-                "SELECT memory.rowid,fact,revision FROM memory JOIN memory_versions v ON v.id=memory.rowid
-                 WHERE memory.thread=?1 AND memory MATCH ?2 ORDER BY rank LIMIT 5"
-            )?;
-            let rows = stmt.query_map(params![thread,terms],memory_json)?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    pub fn memory(&self, thread: &str) -> Result<Vec<Value>> {
-        self.with(|db|{
-            let mut stmt=db.prepare(
-                "SELECT memory.rowid,fact,revision FROM memory JOIN memory_versions v ON v.id=memory.rowid
-                 WHERE memory.thread=?1 ORDER BY memory.rowid DESC LIMIT 25"
-            )?;
-            let rows=stmt.query_map([thread],memory_json)?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    pub fn remember(&self, run: &str, thread: &str, fact: &str) -> Result<String> {
-        let fact = bounded_fact(fact)?;
-        self.write(|db| {
-            ensure!(phase(db, run)? == "running", "run stopped");
-            db.execute("INSERT INTO memory_versions DEFAULT VALUES", [])?;
-            let id = db.last_insert_rowid();
-            db.execute(
-                "INSERT INTO memory(rowid,thread,fact) VALUES(?1,?2,?3)",
-                params![id, thread, fact],
-            )?;
-            Ok(format!("Saved fact #{id} (revision 1)"))
-        })
-    }
-
-    pub fn forget(&self, run: &str, thread: &str, id: i64) -> Result<String> {
-        self.write(|db| {
-            ensure!(phase(db, run)? == "running", "run stopped");
-            let removed = db.execute(
-                "DELETE FROM memory WHERE thread=?1 AND rowid=?2",
-                params![thread, id],
-            )?;
-            ensure!(removed == 1, "no such memory");
-            db.execute("DELETE FROM memory_versions WHERE id=?1", [id])?;
-            Ok("Forgot fact.".into())
-        })
-    }
-
-    pub fn correct(
-        &self,
-        run: &str,
-        thread: &str,
-        id: i64,
-        revision: u32,
-        fact: &str,
-    ) -> Result<String> {
-        let fact = bounded_fact(fact)?;
-        self.write(|db| {
-            ensure!(phase(db, run)? == "running", "run stopped");
-            let matched = db.execute(
-                "UPDATE memory_versions SET revision=revision+1 WHERE id=?1 AND revision=?2
-                 AND EXISTS (SELECT 1 FROM memory WHERE rowid=?1 AND thread=?3)",
-                params![id, revision, thread],
-            )?;
-            ensure!(
-                matched == 1,
-                "fact is missing from this thread or the revision has changed; use /memory"
-            );
-            db.execute(
-                "UPDATE memory SET fact=?2 WHERE rowid=?1",
-                params![id, fact],
-            )?;
-            Ok(format!(
-                "Updated fact #{id} (revision {})",
-                u64::from(revision) + 1
-            ))
-        })
-    }
-}
-
-fn bounded_fact(text: &str) -> Result<&str> {
-    let fact = text.trim();
-    ensure!(
-        !fact.is_empty() && fact.len() <= 1024,
-        "expected a fact up to 1024 bytes"
-    );
-    Ok(fact)
-}
-
-fn memory_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    Ok(
-        json!({"id":row.get::<_,i64>(0)?,"fact":row.get::<_,String>(1)?,"revision":row.get::<_,u64>(2)?}),
-    )
 }

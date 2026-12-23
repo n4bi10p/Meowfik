@@ -19,7 +19,9 @@ In terminal B, from the same directory, start the TUI.
 ./target/release/meowfik tui
 ```
 
-Try `/help`, `/remember target board is ARM64`, and `/recall board`. Use `/memory` to list the latest 25 facts in the thread with their IDs and revisions. `/correct 1 1 target board is the UNO Q` updates fact 1 only if it is still at revision 1. Use `/forget 1` to delete that fact from recall. Recall matches up to five facts from the current thread. Forget removes a fact from search. Old messages, including answers that mention a fact, remain in the journal. Only completed model conversations enter the recent conversation history. Explicit local commands stay out of that history.
+Try `/help`, `/remember target board is ARM64`, and `/recall board`. Use `/memory` to list up to 25 available facts with their IDs, revisions and scopes. `/correct 1 1 target board is the UNO Q` updates fact 1 only if it is still at revision 1. Use `/forget 1` to delete it from recall. Search returns at most five facts. Old messages that mention a fact remain in the journal.
+
+Save project-specific facts with the worker selected. Those facts and completed model exchanges stay with the worker's registered workspace within that thread. Facts saved with **No worker** are shared across the thread. When you switch workers, `/memory` labels facts as workspace-specific or shared. Older facts with uncertain provenance remain available for explicit review with **No worker**. Use `/correct` on a reviewed legacy fact to confirm it as shared, or save a separate copy with the intended worker selected. Earlier conversations with uncertain scope stay in the transcript for manual reference.
 
 ### Terminal controls
 
@@ -350,6 +352,6 @@ The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://m
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline coding smoke test started with 12,332 KiB RSS and peaked at 13,616 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified steering, a queued read after an approved edit, a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search and control handoff on a retained public page. The ARM64 release binary was 11,668,016 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline coding smoke test started with 12,360 KiB RSS and peaked at 13,604 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search and control handoff on a retained public page. The ARM64 release binary was 11,699,120 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

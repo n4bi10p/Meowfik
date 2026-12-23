@@ -46,6 +46,144 @@ fn output(c: &mut Command) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_context_and_fact_edits_follow_the_registered_workspace() {
+    use axum::{Json, Router, extract::Path as RoutePath, routing::post};
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", provider.local_addr().unwrap());
+    let (capture, mut requests) = tokio::sync::mpsc::channel::<(String, Value)>(8);
+    let mock = Router::new().route("/{route}", post(move |RoutePath(route): RoutePath<String>, Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            capture.send((route, body)).await.unwrap();
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Fixture reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        }
+    }));
+    let fixture = tokio::spawn(async move { axum::serve(provider, mock).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let alpha = tempfile::Builder::new().prefix("alpha").tempdir().unwrap();
+    let beta = tempfile::Builder::new().prefix("beta").tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("home"), &url);
+    let serve = |model: &str, context: &str| {
+        launch(cli().args([
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--endpoint",
+            &format!("{endpoint}/{model}"),
+            "--model",
+            model,
+            "--no-api-key",
+            "--context-bytes",
+            context,
+        ]))
+    };
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    let gateway = serve("first-model", "131072");
+    wait(ready);
+    let token = state.path().join("worker.token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let id = grant["device"].as_str().unwrap();
+    let worker = |root: &Path| {
+        launch(
+            cli()
+                .env("MEOWFIK_TOKEN_FILE", &token)
+                .args(["worker", "--root"])
+                .arg(root),
+        )
+    };
+    let connected = || output(cli().arg("workers")).to_string().contains(id);
+    let alpha_worker = worker(alpha.path());
+    wait(connected);
+
+    chat(cli().args(["chat", "/remember inventory public-language-rust"]));
+    chat(cli().args([
+        "chat",
+        "--thread",
+        "other",
+        "/remember inventory other-thread-decoy",
+    ]));
+    chat(cli().args([
+        "chat",
+        "--worker",
+        id,
+        "/remember inventory alpha-secret-marker",
+    ]));
+    let older = format!("oldest alpha transcript {}", "history ".repeat(1200));
+    chat(cli().args(["chat", "--worker", id, &older]));
+    assert_eq!(requests.try_recv().unwrap().0, "first-model");
+    chat(cli().args(["chat", "--worker", id, "inventory first alpha transcript"]));
+    let (_, first) = requests.try_recv().unwrap();
+    let first = first.to_string();
+    assert!(first.contains("alpha-secret-marker") && first.contains("public-language-rust"));
+    assert!(!first.contains("other-thread-decoy"));
+    drop(alpha_worker);
+    drop(gateway);
+
+    let _gateway = serve("resume-model", "8192");
+    wait(ready);
+    let beta_worker = worker(beta.path());
+    wait(connected);
+    chat(cli().args([
+        "chat",
+        "--worker",
+        id,
+        "/remember inventory beta-secret-marker",
+    ]));
+    chat(cli().args(["chat", "--worker", id, "inventory first beta transcript"]));
+    let (route, second) = requests.try_recv().unwrap();
+    assert_eq!(route, "resume-model");
+    assert_eq!(second["model"], "resume-model");
+    let second = second.to_string();
+    assert!(!second.contains("alpha-secret-marker") && !second.contains("first alpha transcript"));
+    assert!(second.contains("beta-secret-marker") && second.contains("public-language-rust"));
+    let facts = chat(cli().args(["chat", "--worker", id, "/memory"]));
+    assert!(facts.contains("beta-secret-marker") && !facts.contains("alpha-secret-marker"));
+    for edit in ["/correct 3 1 corrupt another project", "/forget 3"] {
+        assert!(
+            !cli()
+                .args(["chat", "--worker", id, edit])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    drop(beta_worker);
+    wait(|| !connected());
+    let _alpha_worker = worker(alpha.path());
+    wait(connected);
+    chat(cli().args(["chat", "--worker", id, "inventory resume alpha"]));
+    let (_, resumed) = requests.try_recv().unwrap();
+    let resumed = resumed.to_string();
+    assert!(resumed.contains("first alpha transcript") && resumed.contains("alpha-secret-marker"));
+    assert!(!resumed.contains("first beta transcript") && !resumed.contains("beta-secret-marker"));
+    assert!(!resumed.contains("oldest alpha transcript"));
+    assert!(
+        output(cli().args(["log", "main"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "context_trimmed" && e["data"]["past_turns"] == 1)
+    );
+    let without_worker = chat(cli().args(["chat", "/recall inventory"]));
+    assert!(
+        without_worker.contains("public-language-rust")
+            && !without_worker.contains("secret-marker")
+    );
+    fixture.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_followups_resume_in_order_only_on_the_original_worker_workspace() {
     let state = tempfile::tempdir().unwrap();
     let project = tempfile::Builder::new()

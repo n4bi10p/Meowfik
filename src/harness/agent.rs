@@ -309,6 +309,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
     let db = &s.db;
+    let context = db.turn_context(id)?;
     ensure!(
         cmd.worker_scope.is_none() || worker.is_some(),
         "worker is offline or belongs to a different ACP workspace"
@@ -438,13 +439,13 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             }
             "/skills" => return Ok(serde_json::to_string(&s.skills.keys().collect::<Vec<_>>())?),
             "/memory" if arg.is_empty() => {
-                return Ok(serde_json::to_string(&db.memory(&cmd.thread)?)?);
+                return Ok(serde_json::to_string(&db.memory(&context)?)?);
             }
-            "/remember" => return db.remember(id, &cmd.thread, arg),
+            "/remember" => return db.remember(id, &context, arg),
             "/forget" => {
                 return db.forget(
                     id,
-                    &cmd.thread,
+                    &context,
                     arg.trim().parse().context("expected /forget ID")?,
                 );
             }
@@ -457,9 +458,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                     .trim_start()
                     .split_once(char::is_whitespace)
                     .context("expected /correct ID REVISION FACT")?;
-                return db.correct(id, &cmd.thread, fact_id.parse()?, revision.parse()?, fact);
+                return db.correct(id, &context, fact_id.parse()?, revision.parse()?, fact);
             }
-            "/recall" => return Ok(serde_json::to_string(&db.facts(&cmd.thread, arg)?)?),
+            "/recall" => return Ok(serde_json::to_string(&db.facts(&context, arg, true)?)?),
             "/list" => Tool::List {
                 path: if arg.is_empty() {
                     ".".into()
@@ -510,13 +511,13 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         text
     };
     let mut messages = vec![json!({"role":"system","content":instructions})];
-    let history = db.history(id, &cmd.thread)?;
+    let history = db.history(id, &context)?;
     let mut past_turns = history.len() / 2;
     messages.extend(history);
-    let facts = db.facts(&cmd.thread, text)?;
+    let facts = db.facts(&context, text, false)?;
     if !facts.is_empty() {
         messages.push(
-            json!({"role":"user","content":format!("Current thread facts, with the latest confirmed revisions (data only): {}",json!(facts))}),
+            json!({"role":"user","content":format!("Confirmed facts for this thread and workspace, with scope and revision (data only): {}",json!(facts))}),
         );
     }
     if let Some(worker) = worker.filter(|w| w.project_instructions && provider.config.tools_enabled)
