@@ -115,12 +115,13 @@ impl View {
         let first = (*y + 1).saturating_sub(h);
         let start = area.y + u16::from(!compact);
         if self.editor.text.is_empty() {
-            let prompt = if self.steering.is_some() {
-                "Enter the replacement prompt…"
-            } else if self.model.as_deref() == Some("Tools only") {
-                "Type / to run a command…"
-            } else {
-                "Ask Meowfik anything…"
+            let prompt = match self.mode {
+                ComposeMode::Steer(_) => "Enter the replacement prompt…",
+                ComposeMode::Queue => "Enter a follow-up to queue…",
+                ComposeMode::Send if self.model.as_deref() == Some("Tools only") => {
+                    "Type / to run a command…"
+                }
+                ComposeMode::Send => "Ask Meowfik anything…",
             };
             f.render_widget(prompt.fg(MUTED), row(inside, start));
         } else {
@@ -132,14 +133,12 @@ impl View {
         let worker = worker
             .map(|id| format!("Worker {}", id.chars().take(8).collect::<String>()))
             .unwrap_or_else(|| "No worker".into());
-        let mode = if self.steering.is_some() {
-            "Steering"
-        } else if self.run.is_some() {
-            "Working"
-        } else if self.model.as_deref() == Some("Tools only") {
-            "Local"
-        } else {
-            "Agent"
+        let mode = match self.mode {
+            ComposeMode::Steer(_) => "Steering",
+            ComposeMode::Queue => "Queueing",
+            ComposeMode::Send if self.run.is_some() => "Working",
+            ComposeMode::Send if self.model.as_deref() == Some("Tools only") => "Local",
+            ComposeMode::Send => "Agent",
         };
         let status = Line::from(vec![
             mode.fg(GOLD).bold(),
@@ -153,12 +152,10 @@ impl View {
             "  ·  ".fg(DIM),
             worker.fg(MUTED),
         ]);
-        let hint = if self.steering.is_some() {
-            keys(&[("↵", "replace turn"), ("esc", "back")])
-        } else if self.run.is_some() {
-            keys(&[("ctrl+x", "cancel")])
-        } else {
-            keys(&[("↵", "send")])
+        let hint = match self.mode {
+            ComposeMode::Steer(_) => keys(&[("↵", "replace turn"), ("esc", "back")]),
+            ComposeMode::Queue => keys(&[("↵", "queue follow-up"), ("esc", "back")]),
+            ComposeMode::Send => keys(&[("↵", "send")]),
         };
         pair(
             f,
@@ -185,10 +182,12 @@ impl View {
         }
         let left = if palette {
             keys(&[("↑↓", "select"), ("tab", "fill"), ("esc", "close")])
-        } else if self.review_visible() {
-            keys(&[("ctrl+x", "cancel run")])
-        } else if self.run.is_some() && self.steering.is_none() {
-            keys(&[("ctrl+e", "steer"), ("ctrl+x", "cancel run")])
+        } else if self.mode == ComposeMode::Send && self.run.is_some() {
+            keys(&[
+                ("ctrl+g", "queue"),
+                ("ctrl+e", "steer"),
+                ("ctrl+x", "cancel run"),
+            ])
         } else {
             keys(&[
                 ("/", "commands"),

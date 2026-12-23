@@ -56,6 +56,7 @@ pub struct Server {
     pub db: Db,
     workers: Arc<Mutex<HashMap<String, Worker>>>,
     pub provider: Option<Arc<agent::Provider>>,
+    queue_route: Arc<str>,
     pub profile: Arc<String>,
     pub skills: Arc<agent::Skills>,
     pub mcp: Option<Arc<mcp::Registry>>,
@@ -63,6 +64,20 @@ pub struct Server {
     pub search: Option<Arc<web_search::Search>>,
 }
 impl Server {
+    fn worker_for(&self, turn: &Turn) -> Option<Worker> {
+        let name = turn.worker.as_ref()?;
+        self.workers
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .filter(|worker| {
+                turn.worker_scope
+                    .as_ref()
+                    .is_none_or(|scope| worker.workspace.as_ref() == Some(scope))
+            })
+    }
+
     pub fn usage(&self) -> Result<Value> {
         let config = self.provider.as_ref().map(|p| &p.config);
         self.db.usage(
@@ -181,6 +196,25 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         },
         home.display()
     );
+    let queue_route = provider.as_ref().map_or_else(
+        || "offline".into(),
+        |p| {
+            let c = &p.config;
+            hash(&json!([c.kind, c.profile, c.model, c.url.as_str(), c.key]).to_string())
+        },
+    );
+    let server = Server {
+        db,
+        provider,
+        queue_route: queue_route.into(),
+        profile,
+        skills,
+        mcp,
+        web,
+        search,
+        workers: Default::default(),
+    };
+    tokio::spawn(dispatch_queue(server.clone()));
     let app = Router::new()
         .route("/v1/health", get(|| async { Json(json!({"version":1})) }))
         .route("/v1/session", get(session))
@@ -199,16 +233,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/control", get(control))
         .route("/v1/worker", get(worker))
         .layer(DefaultBodyLimit::max(65536))
-        .with_state(Server {
-            db,
-            provider,
-            profile,
-            skills,
-            mcp,
-            web,
-            search,
-            workers: Default::default(),
-        });
+        .with_state(server);
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -272,53 +297,76 @@ async fn events(
 }
 async fn start(State(s): State<Server>, h: HeaderMap, Json(cmd): Json<Turn>) -> Api<Json<Value>> {
     let user = auth(&s.db, &h, &["operator"])?;
-    let worker = cmd
-        .worker
-        .as_ref()
-        .and_then(|name| s.workers.lock().unwrap().get(name).cloned())
-        .filter(|worker| {
-            cmd.worker_scope
-                .as_ref()
-                .is_none_or(|scope| worker.workspace.as_ref() == Some(scope))
-        });
+    let worker = s.worker_for(&cmd);
     let workspace = worker
         .as_ref()
         .and_then(|w| w.workspace.as_deref())
         .filter(|scope| scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit()));
-    let (receipt, fresh) = s.db.begin(&user.id, &cmd, workspace).map_err(bad)?;
-    if fresh {
+    let (receipt, start_now) =
+        s.db.begin(&user.id, &cmd, workspace, &s.queue_route)
+            .map_err(bad)?;
+    if start_now {
         let id = receipt["run"].as_str().unwrap().to_owned();
-        tokio::spawn(async move {
-            let stop = async {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    if s.db.auth(&user.digest).is_err() {
-                        break "device revoked";
-                    }
-                    if !matches!(
-                        s.db.state(&id).as_deref(),
-                        Ok("running" | "approved" | "approval" | "executing")
-                    ) {
-                        break "stopped";
-                    }
-                }
-            };
-            let result = tokio::select! {
-                r = agent::run(&s, &id, &cmd, worker.as_ref()) => r,
-                reason = stop => Err(anyhow::anyhow!("{reason}")),
-                _ = tokio::time::sleep(Duration::from_secs(360)) => Err(anyhow::anyhow!("run deadline exceeded"))
-            };
-            let ok = result.is_ok();
-            let mut text = result.unwrap_or_else(|e| e.to_string());
-            if !ok && matches!(s.db.state(&id).as_deref(), Ok("executing")) {
-                text.push_str(" · inspect target before retrying, operation outcome uncertain")
-            }
-            if let Err(e) = s.db.finish(&id, ok, json!(text)) {
-                eprintln!("failed to record result for {id}: {e}")
-            }
-        });
+        spawn_turn(s, id, user.id, cmd, worker);
     }
     Ok(Json(receipt))
+}
+
+async fn dispatch_queue(s: Server) {
+    let mut tick = tokio::time::interval(Duration::from_millis(300));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if let Err(e) = schedule_ready_turns(&s) {
+            eprintln!("Could not dispatch queued follow-ups: {e}");
+        }
+    }
+}
+
+fn schedule_ready_turns(s: &Server) -> Result<()> {
+    for pending in s.db.ready_queue(&s.queue_route)? {
+        let worker = s.worker_for(&pending.turn);
+        if pending.turn.worker.is_some() && worker.is_none() {
+            continue;
+        }
+        if s.db.claim_queued(&pending)? {
+            spawn_turn(s.clone(), pending.run, pending.device, pending.turn, worker);
+        }
+    }
+    Ok(())
+}
+
+fn spawn_turn(s: Server, id: String, device: String, cmd: Turn, worker: Option<Worker>) {
+    tokio::spawn(async move {
+        let stop = async {
+            loop {
+                if !s.db.operator_active(&device).unwrap_or_default() {
+                    break "device revoked";
+                }
+                if !matches!(
+                    s.db.state(&id).as_deref(),
+                    Ok("running" | "approved" | "approval" | "executing")
+                ) {
+                    break "stopped";
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            reason = stop => Err(anyhow::anyhow!("{reason}")),
+            r = agent::run(&s, &id, &cmd, worker.as_ref()) => r,
+            _ = tokio::time::sleep(Duration::from_secs(360)) => Err(anyhow::anyhow!("run deadline exceeded"))
+        };
+        let ok = result.is_ok();
+        let mut text = result.unwrap_or_else(|e| e.to_string());
+        if !ok && matches!(s.db.state(&id).as_deref(), Ok("executing")) {
+            text.push_str(" · inspect target before retrying, operation outcome uncertain")
+        }
+        if let Err(e) = s.db.finish(&id, ok, json!(text)) {
+            eprintln!("failed to record result for {id}: {e}")
+        }
+    });
 }
 async fn decision(
     State(s): State<Server>,

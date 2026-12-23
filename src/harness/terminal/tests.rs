@@ -88,7 +88,7 @@ fn steering_draft_keeps_the_review_inactive_until_back_or_replacement() {
         KeyCode::Char('e'),
         KeyModifiers::CONTROL,
     ));
-    assert_eq!(view.steering.as_deref(), Some("run"));
+    assert!(matches!(&view.mode, ComposeMode::Steer(run) if run == "run"));
     assert!(render(&mut view, 100, 30).contains("Enter the replacement prompt"));
     assert!(!render(&mut view, 100, 30).contains("Approval required"));
     assert!(matches!(
@@ -104,8 +104,45 @@ fn steering_draft_keeps_the_review_inactive_until_back_or_replacement() {
     );
     assert_eq!(view.approval_id(), Some("previous"));
     key(&mut view, KeyCode::Esc);
-    assert!(view.steering.is_none());
+    assert!(view.mode == ComposeMode::Send);
     assert!(render(&mut view, 100, 30).contains("Approval required"));
+}
+
+#[test]
+fn queue_draft_and_another_runs_cancellation_preserve_the_current_review() {
+    let mut view = View::default();
+    view.accept(item("user", json!("original prompt")));
+    view.accept(item(
+        "approval",
+        json!({"id":"review","path":"doc","diff":"change"}),
+    ));
+    view.key(event::KeyEvent::new(
+        KeyCode::Char('g'),
+        KeyModifiers::CONTROL,
+    ));
+    assert!(view.mode == ComposeMode::Queue);
+    assert!(render(&mut view, 100, 30).contains("Enter a follow-up to queue"));
+    assert!(matches!(
+        view.key(event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL
+        )),
+        Action::Continue
+    ));
+    view.editor.insert("do this afterwards");
+    assert!(
+        matches!(key(&mut view, KeyCode::Enter), Action::Submit(text) if text == "do this afterwards")
+    );
+    for kind in ["queued", "cancelled"] {
+        view.accept(Event {
+            run: "follow-up".into(),
+            ..item(kind, json!({}))
+        });
+    }
+    key(&mut view, KeyCode::Esc);
+    assert_eq!(view.approval_id(), Some("review"));
+    assert_eq!(view.run.as_deref(), Some("run"));
+    assert!(view.review_visible());
 }
 
 #[test]

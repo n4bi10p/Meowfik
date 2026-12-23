@@ -5,9 +5,11 @@ CREATE TABLE IF NOT EXISTS runs (
  worker TEXT, cursor INTEGER NOT NULL, phase TEXT NOT NULL, approval TEXT UNIQUE, expiry INTEGER,
  UNIQUE(device,request));
 CREATE UNIQUE INDEX IF NOT EXISTS active_thread ON runs(thread)
- WHERE phase NOT IN ('failed','completed','cancelled','denied');
+ WHERE phase NOT IN ('failed','completed','cancelled','denied','queued');
 CREATE TABLE IF NOT EXISTS run_workspaces (
  run TEXT PRIMARY KEY, workspace TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS queued_turns (
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL UNIQUE, route TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
  thread TEXT NOT NULL, seq INTEGER NOT NULL, run TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL,
  at INTEGER NOT NULL, PRIMARY KEY(thread,seq));
@@ -38,4 +40,4 @@ CREATE INDEX IF NOT EXISTS due_goals ON goals(due_at) WHERE state='open' AND due
 CREATE TABLE IF NOT EXISTS goal_checkpoints (
  goal INTEGER NOT NULL, revision INTEGER NOT NULL, noticed_at INTEGER NOT NULL,
  PRIMARY KEY(goal,revision));
-PRAGMA user_version=8;
+PRAGMA user_version=9;

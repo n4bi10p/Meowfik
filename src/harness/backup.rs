@@ -7,7 +7,7 @@ use std::{
 };
 
 pub const APPLICATION_ID: u32 = 0x4d454f57;
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 pub fn create(home: &Path, out: &Path) -> Result<Value> {
     let source = home.join("gateway.sqlite3");
@@ -67,8 +67,18 @@ pub fn restore(home: &Path, source: &Path) -> Result<Value> {
     ensure!(input.metadata()?.is_file(), "backup must be a regular file");
     let mut temp = tempfile::NamedTempFile::new_in(home)?;
     std::io::copy(&mut input, temp.as_file_mut())?;
+    let version = verify_snapshot(temp.path())?;
+    if version >= 9 {
+        // Work in a snapshot may already have run on the source gateway.
+        let mut db = Connection::open_with_flags(
+            temp.path(),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let tx = db.transaction()?;
+        store::retire_restored(&tx)?;
+        tx.commit()?;
+    }
     temp.as_file().sync_all()?;
-    verify_snapshot(temp.path())?;
     let destination = home.join("gateway.sqlite3");
     temp.persist_noclobber(&destination)?;
     File::open(home)?.sync_all()?;
@@ -77,7 +87,7 @@ pub fn restore(home: &Path, source: &Path) -> Result<Value> {
     )
 }
 
-fn verify_snapshot(path: &Path) -> Result<()> {
+fn verify_snapshot(path: &Path) -> Result<u32> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -98,5 +108,5 @@ fn verify_snapshot(path: &Path) -> Result<()> {
         state == "ok",
         "gateway backup failed SQLite integrity check"
     );
-    Ok(())
+    Ok(version)
 }

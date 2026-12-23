@@ -68,4 +68,4 @@ Use a fixed fixture repo with one deliberately failing test, an unrelated dirty 
 | Physical board | Record RSS and cgroup peak for board and worker separately, CPU and heat during a long stream, SQLite growth, disk writes, power-loss restore, reconnect latency and low-disk refusal behavior. |
 | Release gates | Run format, Clippy, unit and integration tests, dependency audit, arm64 build, Swift tests on a Mac and the full recovery matrix. Track coverage of critical transitions and aim for 80%+ overall. |
 
-**Next recovery ticket** — persist worker operation IDs and receipts locally. Inject failure between rename and acknowledgement, reconnect and reconcile without replaying the write. Include an explicit unknown outcome when a receipt cannot be recovered.
+**Recovery status.** Loopback tests cover a lost write acknowledgment, restart and reconciliation from the worker receipt. They also cover steering, ordered follow-ups after a restart, and retirement of queued work on snapshot restore. The physical board and tailnet failure scenarios remain open.

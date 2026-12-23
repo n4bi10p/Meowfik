@@ -114,6 +114,9 @@ pub enum Action {
         /// Replace this active run with the new prompt at a safe boundary.
         #[arg(long)]
         steer: Option<String>,
+        /// Start after earlier turns in this thread have finished.
+        #[arg(long, conflicts_with = "steer")]
+        enqueue: bool,
         text: String,
     },
     Approve {
@@ -436,6 +439,7 @@ pub async fn run(action: Action) -> Result<()> {
             detach,
             json,
             steer,
+            enqueue,
             text,
         } => {
             let client = client()?;
@@ -445,6 +449,7 @@ pub async fn run(action: Action) -> Result<()> {
                     worker,
                     worker_scope: None,
                     steer,
+                    enqueue,
                     id: id.unwrap_or_else(uuid),
                     text,
                 })

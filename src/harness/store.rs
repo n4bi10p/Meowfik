@@ -1,6 +1,8 @@
 use super::*;
 mod goals;
+mod queue;
 pub use goals::Goal;
+pub use queue::retire_restored;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, OpenOptions},
@@ -11,6 +13,22 @@ use std::{
 
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
+
+fn operator_active(db: &Connection, device: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND role='operator' AND revoked=0)",
+        [device],
+        |row| row.get(0),
+    )
+}
+
+fn slot_available(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT count(*) < 4 FROM runs WHERE phase NOT IN ('failed','completed','cancelled','denied','queued')",
+        [],
+        |row| row.get(0),
+    )
+}
 
 pub struct InferenceReservation {
     id: String,
@@ -124,6 +142,7 @@ impl Event {
                 self.data["id"].as_str().unwrap_or_default()
             ),
             "user" => format!("You · {body}"),
+            "queued" => format!("Follow-up queued · {}", self.run),
             "completed" => format!("Meowfik · {body}"),
             "delta" => body,
             _ => format!("{} · {}", self.kind, body),
@@ -176,6 +195,9 @@ impl Db {
             application == 0 || application == backup::APPLICATION_ID,
             "not a Meowfik gateway database"
         );
+        if version < 9 {
+            migration.execute("DROP INDEX IF EXISTS active_thread", [])?;
+        }
         migration.execute_batch(include_str!("schema.sql"))?;
         migration.pragma_update(None, "application_id", backup::APPLICATION_ID)?;
         if version < 5 {
@@ -236,8 +258,12 @@ impl Db {
                 db.execute("UPDATE devices SET revoked=1 WHERE id=?1", [id])? == 1,
                 "unknown device"
             );
+            queue::retire_device(db, id)?;
             Ok(json!({"revoked":id}))
         })
+    }
+    pub fn operator_active(&self, device: &str) -> Result<bool> {
+        self.with(|db| Ok(operator_active(db, device)?))
     }
     pub fn auth(&self, digest: &str) -> Result<(String, String)> {
         self.with(|db| {
@@ -262,12 +288,26 @@ impl Db {
         self.rows("SELECT json_object('device',id,'role',role,'revoked',revoked) FROM devices")
     }
     pub fn threads(&self) -> Result<Value> {
-        self.rows("SELECT json_object('thread',thread,'run',id,'state',phase,'worker',worker,'approval',CASE WHEN phase='approval' THEN approval END) FROM runs WHERE rowid IN (SELECT max(rowid) FROM runs GROUP BY thread) ORDER BY rowid DESC LIMIT 200")
+        self.rows(
+            "WITH recent AS (SELECT thread,max(rowid) AS latest FROM runs GROUP BY thread
+                             ORDER BY latest DESC LIMIT 200),
+             waiting AS (SELECT r.thread,count(*) AS count,min(q.seq) AS first FROM queued_turns q
+                         JOIN runs r ON q.run=r.id GROUP BY r.thread)
+             SELECT json_object('thread',recent.thread,'run',r.id,'state',r.phase,'worker',r.worker,
+                    'approval',CASE WHEN r.phase='approval' THEN r.approval END,'queued',coalesce(waiting.count,0))
+             FROM recent LEFT JOIN waiting USING (thread) JOIN runs r ON r.id=coalesce(
+                (SELECT id FROM runs a WHERE a.thread=recent.thread
+                 AND a.phase NOT IN ('failed','completed','cancelled','denied','queued')),
+                (SELECT run FROM queued_turns WHERE seq=waiting.first),
+                (SELECT run FROM events e WHERE e.thread=recent.thread
+                 AND kind IN ('failed','completed','cancelled','denied') ORDER BY seq DESC LIMIT 1),
+                (SELECT id FROM runs WHERE rowid=recent.latest)) ORDER BY recent.latest DESC",
+        )
     }
     pub fn recover(&self) -> Result<()> {
         self.write(|db| {
             let mut stmt = db.prepare(
-                "SELECT id FROM runs WHERE phase NOT IN ('failed','completed','cancelled','denied')"
+                "SELECT id FROM runs WHERE phase NOT IN ('failed','completed','cancelled','denied','queued')"
             )?;
             let ids = stmt
                 .query_map([], |r| r.get::<_, String>(0))?
@@ -289,12 +329,14 @@ impl Db {
         device: &str,
         cmd: &Turn,
         workspace: Option<&str>,
+        route: &str,
     ) -> Result<(Value, bool)> {
         ensure!(
             !cmd.text.trim().is_empty()
                 && cmd.text.len() <= 16384
                 && valid(&cmd.thread)
                 && valid(&cmd.id)
+                && !(cmd.enqueue && cmd.steer.is_some())
                 && cmd
                     .steer
                     .as_deref()
@@ -310,50 +352,100 @@ impl Db {
         );
         let digest = hash(&serde_json::to_string(cmd)?);
         self.write(|db| {
-            ensure!(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND role='operator' AND revoked=0)",
-                [device], |row| row.get::<_, bool>(0),
-            )?, "operator grant is unavailable");
-            let old = db.query_row(
-                "SELECT id,cursor,digest FROM runs WHERE device=?1 AND request=?2",
-                params![device,cmd.id],
-                |r| Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,String>(2)?))
-            ).optional()?;
-            if let Some((id,cursor,saved)) = old {
-                ensure!(saved==digest, "id reused with different input");
-                return Ok((json!({"run":id,"after":cursor}),false))
+            ensure!(
+                operator_active(db, device)?,
+                "operator grant is unavailable"
+            );
+            let old = db
+                .query_row(
+                    "SELECT id,cursor,digest FROM runs WHERE device=?1 AND request=?2",
+                    params![device, cmd.id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, u64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((id, cursor, saved)) = old {
+                ensure!(saved == digest, "id reused with different input");
+                return Ok((json!({"run":id,"after":cursor}), false));
             }
             let id = uuid();
             if let Some(previous) = &cmd.steer {
-                let state = db.query_row(
-                    "SELECT r.phase FROM runs r LEFT JOIN run_workspaces w ON w.run=r.id
+                let state = db
+                    .query_row(
+                        "SELECT r.phase FROM runs r LEFT JOIN run_workspaces w ON w.run=r.id
                      WHERE r.id=?1 AND r.thread=?2 AND r.worker IS ?3 AND w.workspace IS ?4",
-                    params![previous,cmd.thread,cmd.worker,workspace], |row| row.get::<_,String>(0),
-                ).optional()?.context("steering target does not match this thread and worker workspace")?;
-                ensure!(cmd.worker.is_none() || workspace.is_some(), "the original worker workspace must be online to steer this run");
-                ensure!(state != "executing", "wait for the approved operation to finish before steering");
-                ensure!(matches!(state.as_str(), "running" | "approval" | "approved"), "steering target is no longer active");
-                transition(db,previous,"cancelled",json!({"reason":"steered","replacement":id,"device":device}))?;
+                        params![previous, cmd.thread, cmd.worker, workspace],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .context("steering target does not match this thread and worker workspace")?;
+                ensure!(
+                    cmd.worker.is_none() || workspace.is_some(),
+                    "the original worker workspace must be online to steer this run"
+                );
+                ensure!(
+                    state != "executing",
+                    "wait for the approved operation to finish before steering"
+                );
+                ensure!(
+                    matches!(state.as_str(), "running" | "approval" | "approved"),
+                    "steering target is no longer active"
+                );
+                transition(
+                    db,
+                    previous,
+                    "cancelled",
+                    json!({"reason":"steered","replacement":id,"device":device}),
+                )?;
+            }
+            if cmd.enqueue {
+                queue::check_admission(db, cmd, workspace)?;
+            } else {
+                if cmd.steer.is_none() {
+                    ensure!(
+                        !queue::has_waiting(db, &cmd.thread)?,
+                        "thread has queued turns; enqueue the follow-up"
+                    );
+                }
+                ensure!(slot_available(db)?, "gateway busy");
             }
             let cursor = db.query_row(
                 "SELECT coalesce(max(seq),0) FROM events WHERE thread=?1",
-                [&cmd.thread], |r| r.get::<_,u64>(0)
+                [&cmd.thread],
+                |r| r.get::<_, u64>(0),
             )?;
-            let count:u64 = db.query_row(
-                "SELECT count(*) FROM runs WHERE phase NOT IN ('failed','completed','cancelled','denied')",
-                [], |r| r.get(0)
-            )?;
-            ensure!(count<4, "gateway busy");
             db.execute(
                 "INSERT INTO runs(id,thread,device,request,digest,worker,cursor,phase)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,'running')",
-                params![id,cmd.thread,device,cmd.id,digest,cmd.worker,cursor]
-            ).context("thread already busy or storage unavailable")?;
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    id,
+                    cmd.thread,
+                    device,
+                    cmd.id,
+                    digest,
+                    cmd.worker,
+                    cursor,
+                    if cmd.enqueue { "queued" } else { "running" }
+                ],
+            )
+            .context("thread already busy or storage unavailable")?;
             if let Some(workspace) = workspace {
-                db.execute("INSERT INTO run_workspaces (run,workspace) VALUES (?1,?2)",params![id,workspace])?;
+                db.execute(
+                    "INSERT INTO run_workspaces (run,workspace) VALUES (?1,?2)",
+                    params![id, workspace],
+                )?;
             }
-            emit(db,&id,"user",&json!(cmd.text))?;
-            Ok((json!({"run":id,"after":cursor}),true))
+            if cmd.enqueue {
+                queue::admit(db, &id, route, cmd)?;
+            } else {
+                emit(db, &id, "user", &json!(cmd.text))?;
+            }
+            Ok((json!({"run":id,"after":cursor}), !cmd.enqueue))
         })
     }
 
@@ -447,6 +539,10 @@ impl Db {
             let (run, next) = if action == "cancel" {
                 let state = phase(db, target)?;
                 let cancellable = match state.as_str() {
+                    "queued" => {
+                        queue::delete(db, target)?;
+                        true
+                    }
                     "running" | "approval" | "approved" => true,
                     "executing" => db.query_row(
                         "SELECT coalesce(json_extract(data,'$.cancellable'),0) FROM events

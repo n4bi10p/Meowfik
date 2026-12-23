@@ -43,12 +43,16 @@ impl Picker {
                     continue;
                 };
                 let (worker, detail) = if kind == Kind::Threads {
+                    let mut detail = clean(row["state"].as_str().unwrap_or_default());
+                    if let Some(count) = row["queued"].as_u64().filter(|count| *count != 0) {
+                        detail.push_str(&format!(" · {count} waiting"));
+                    }
                     (
                         row["worker"]
                             .as_str()
                             .filter(|s| valid(s))
                             .map(str::to_owned),
-                        clean(row["state"].as_str().unwrap_or_default()),
+                        detail,
                     )
                 } else {
                     let mut grants = vec![if row["edits"] == true {

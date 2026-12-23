@@ -38,7 +38,7 @@ struct View {
     notice: String,
     approval: Option<Value>,
     run: Option<String>,
-    steering: Option<String>,
+    mode: ComposeMode,
     partial: String,
     legacy_gateway: bool,
     reconnecting: bool,
@@ -54,9 +54,16 @@ enum Action {
     Pick(Kind),
     Continue,
 }
+#[derive(Clone, Default, PartialEq, Eq)]
+enum ComposeMode {
+    #[default]
+    Send,
+    Steer(String),
+    Queue,
+}
 struct PendingTurn {
     text: String,
-    steer: Option<String>,
+    mode: ComposeMode,
     id: String,
 }
 
@@ -66,7 +73,7 @@ impl View {
     }
 
     fn review_visible(&self) -> bool {
-        self.approval.is_some() && self.steering.is_none()
+        self.approval.is_some() && self.mode == ComposeMode::Send
     }
 
     fn key(&mut self, key: event::KeyEvent) -> Action {
@@ -80,14 +87,24 @@ impl View {
         let review = self.review_visible();
         let edit = &mut self.editor;
         match (key.code, ctrl) {
-            (Esc, _) if self.steering.is_some() => {
-                self.steering = None;
+            (Esc, _) if self.mode != ComposeMode::Send => {
+                self.mode = ComposeMode::Send;
                 self.scroll = 0;
             }
             (Char('e'), true) if key.kind == KeyEventKind::Press => {
-                if self.steering.take().is_none() {
-                    self.steering = self.run.clone();
+                if matches!(self.mode, ComposeMode::Steer(_)) {
+                    self.mode = ComposeMode::Send;
+                } else if let Some(run) = &self.run {
+                    self.mode = ComposeMode::Steer(run.clone());
                 }
+                self.scroll = 0;
+            }
+            (Char('g'), true) if key.kind == KeyEventKind::Press => {
+                self.mode = if self.mode == ComposeMode::Queue {
+                    ComposeMode::Send
+                } else {
+                    ComposeMode::Queue
+                };
                 self.scroll = 0;
             }
             (Esc, _) if !review && !edit.choices().is_empty() => edit.dismissed = true,
@@ -271,19 +288,23 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                                         std::mem::take(&mut view.editor.text),
                                         pending.take(),
                                         worker.take(),
-                                        view.steering.take(),
+                                        std::mem::take(&mut view.mode),
                                     ),
                                 );
                                 thread = choice.id;
-                                let (draft, request, saved_worker, steering) = drafts
-                                    .remove(&thread)
-                                    .unwrap_or((String::new(), None, choice.worker, None));
+                                let (draft, request, saved_worker, mode) =
+                                    drafts.remove(&thread).unwrap_or((
+                                        String::new(),
+                                        None,
+                                        choice.worker,
+                                        ComposeMode::Send,
+                                    ));
                                 pending = request;
                                 worker = saved_worker;
                                 view = View {
                                     legacy_gateway: session.is_null(),
                                     model: model.clone(),
-                                    steering,
+                                    mode,
                                     ..View::default()
                                 };
                                 view.editor.set(draft);
@@ -326,10 +347,12 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 view.notice = "Wait for the gateway to reconnect".into();
                 continue;
             }
-            let steer = (key.code == KeyCode::Enter)
-                .then(|| view.steering.clone())
-                .flatten();
-            if steer.is_none()
+            let mode = if key.code == KeyCode::Enter {
+                view.mode.clone()
+            } else {
+                ComposeMode::Send
+            };
+            if mode == ComposeMode::Send
                 && let Some((action, session)) = text
                     .strip_prefix("/browser ")
                     .and_then(|tail| tail.split_once(' '))
@@ -375,9 +398,9 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 }
                 continue;
             }
-            let decision = text
-                .split_once(' ')
-                .filter(|(v, _)| steer.is_none() && matches!(*v, "/approve" | "/deny" | "/cancel"));
+            let decision = text.split_once(' ').filter(|(v, _)| {
+                mode == ComposeMode::Send && matches!(*v, "/approve" | "/deny" | "/cancel")
+            });
             if let Some(("/approve", target)) = decision {
                 let size = term.size()?;
                 if view.approval_id() != Some(target) || size.width < 48 || size.height < 12 {
@@ -390,10 +413,10 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             } else {
                 let request = pending
                     .take()
-                    .filter(|draft| draft.text == text && draft.steer == steer)
+                    .filter(|draft| draft.text == text && draft.mode == mode)
                     .unwrap_or_else(|| PendingTurn {
                         text: text.clone(),
-                        steer: steer.clone(),
+                        mode: mode.clone(),
                         id: uuid(),
                     });
                 let id = request.id.clone();
@@ -403,7 +426,11 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                         thread: thread.clone(),
                         worker: worker.clone(),
                         worker_scope: None,
-                        steer,
+                        enqueue: mode == ComposeMode::Queue,
+                        steer: match mode {
+                            ComposeMode::Steer(run) => Some(run),
+                            _ => None,
+                        },
                         text,
                         id,
                     })
@@ -413,7 +440,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 Ok(_) => {
                     if key.code == KeyCode::Enter {
                         view.editor.set(String::new());
-                        view.steering = None;
+                        view.mode = ComposeMode::Send;
                         pending = None;
                     }
                     view.scroll = 0;

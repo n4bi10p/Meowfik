@@ -46,6 +46,236 @@ fn output(c: &mut Command) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_followups_resume_in_order_only_on_the_original_worker_workspace() {
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::Builder::new()
+        .prefix("workspace")
+        .tempdir()
+        .unwrap();
+    let different = tempfile::Builder::new()
+        .prefix("different")
+        .tempdir()
+        .unwrap();
+    std::fs::write(project.path().join("doc"), "original workspace").unwrap();
+    std::fs::write(different.path().join("doc"), "different workspace").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let home = state.path().join("home");
+    let cli = || command(&home, &url);
+    let threads = || output(cli().arg("threads"));
+    let serve = || {
+        launch(cli().args([
+            "serve",
+            "--provider",
+            "offline",
+            "--port",
+            &port.to_string(),
+        ]))
+    };
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    let server = serve();
+    wait(ready);
+
+    let token = state.path().join("worker.token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let id = grant["device"].as_str().unwrap();
+    let worker = |root: &Path| {
+        launch(
+            cli()
+                .env("MEOWFIK_TOKEN_FILE", &token)
+                .args(["worker", "--root"])
+                .arg(root)
+                .arg("--allow-edits"),
+        )
+    };
+    let worker_proc = worker(project.path());
+    let worker_ready = || output(cli().arg("workers")).to_string().contains(id);
+    wait(worker_ready);
+    let current = output(cli().args([
+        "chat",
+        "--detach",
+        "--worker",
+        id,
+        r#"/replace {"path":"doc","old":"original workspace","new":"changed"}"#,
+    ]));
+    wait(|| threads()[0]["state"] == "approval");
+    let approval = threads()[0]["approval"].as_str().unwrap().to_owned();
+    let enqueue = |request: &str, text: &str| {
+        output(cli().args([
+            "chat",
+            "--detach",
+            "--enqueue",
+            "--worker",
+            id,
+            "--id",
+            request,
+            text,
+        ]))
+    };
+    let first = enqueue("queued-first", "/read doc");
+    let second = enqueue("queued-second", "/remember follow-up completed");
+    let cancelled = enqueue("queued-cancel", "/remember cancelled item executed");
+    output(cli().args(["cancel", cancelled["run"].as_str().unwrap()]));
+    let peer = state.path().join("peer.token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&peer),
+    );
+    let revoked = output(cli().env("MEOWFIK_TOKEN_FILE", &peer).args([
+        "chat",
+        "--detach",
+        "--enqueue",
+        "--worker",
+        id,
+        "/remember revoked item executed",
+    ]));
+    output(cli().args(["revoke", grant["device"].as_str().unwrap()]));
+    assert_eq!(threads()[0]["run"], current["run"]);
+    assert_eq!(threads()[0]["approval"], approval);
+    assert_eq!(threads()[0]["queued"], 2);
+    assert_eq!(enqueue("queued-first", "/read doc"), first);
+    let snapshot = state.path().join("snapshot.sqlite3");
+    output(cli().args(["backup", "--out"]).arg(&snapshot));
+
+    drop(worker_proc);
+    drop(server);
+    let restarted = serve();
+    wait(ready);
+    assert_eq!(threads()[0]["state"], "queued");
+    assert_eq!(threads()[0]["run"], first["run"]);
+    assert!(
+        !cli()
+            .args(["approve", &approval])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let wrong_worker = worker(different.path());
+    wait(worker_ready);
+    sleep(Duration::from_millis(800));
+    assert_eq!(threads()[0]["queued"], 2);
+    assert!(
+        !cli()
+            .args(["chat", "--detach", "/help"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    drop(wrong_worker);
+    drop(restarted);
+    let fixture = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture_url = format!(
+        "http://{}/v1/chat/completions",
+        fixture.local_addr().unwrap()
+    );
+    let changed_route = launch(
+        cli()
+            .env("MEOWFIK_MODEL", "other-route")
+            .env("MEOWFIK_API_KEY", "fixture")
+            .env("MEOWFIK_ENDPOINT", fixture_url)
+            .args(["serve", "--port", &port.to_string()]),
+    );
+    wait(ready);
+    let matching_worker = worker(project.path());
+    wait(worker_ready);
+    sleep(Duration::from_millis(650));
+    assert_eq!(threads()[0]["queued"], 2);
+    drop(matching_worker);
+    drop(changed_route);
+    let restarted = serve();
+    wait(ready);
+    let matching_worker = worker(project.path());
+    wait(|| threads()[0]["run"] == second["run"] && threads()[0]["state"] == "completed");
+
+    let auth = std::fs::read_to_string(home.join("operator.token")).unwrap();
+    let journal: Vec<Value> = reqwest::Client::new()
+        .get(format!("{url}/v1/threads/main/events"))
+        .bearer_auth(auth.trim())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seq = |run: &Value, kind: &str| {
+        journal
+            .iter()
+            .find(|e| e["run"] == run["run"] && e["kind"] == kind)
+            .unwrap()["seq"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(seq(&current, "failed") < seq(&first, "user"));
+    assert!(seq(&first, "completed") < seq(&second, "user"));
+    assert!(journal.iter().any(|e| e["run"] == first["run"]
+        && e["kind"] == "completed"
+        && e["data"] == "original workspace"));
+    for item in [&cancelled, &revoked] {
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|e| e["run"] == item["run"])
+                .map(|e| e["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["queued", "cancelled"]
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("doc")).unwrap(),
+        "original workspace"
+    );
+    drop(matching_worker);
+    drop(restarted);
+    let restored_home = state.path().join("restored");
+    let restored = || command(&restored_home, &url);
+    output(restored().args(["restore", "--from"]).arg(&snapshot));
+    let _restored_server = launch(restored().args([
+        "serve",
+        "--provider",
+        "offline",
+        "--port",
+        &port.to_string(),
+    ]));
+    let restored_cli = || {
+        let mut cmd = restored();
+        cmd.env("MEOWFIK_TOKEN_FILE", home.join("operator.token"));
+        cmd
+    };
+    wait(|| {
+        restored_cli()
+            .arg("threads")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    });
+    assert_eq!(output(restored_cli().arg("threads"))[0]["queued"], 0);
+    let restored_journal = output(restored_cli().args(["log", "main"]));
+    for item in [&first, &second] {
+        assert!(
+            restored_journal
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["run"] == item["run"]
+                    && e["kind"] == "cancelled"
+                    && e["data"]["reason"] == "restored from backup; submit again to run")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steering_retires_only_the_matching_approval_and_leaves_dispatched_work_alone() {
     use futures_util::{SinkExt, StreamExt};
     use sha2::{Digest, Sha256};

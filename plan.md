@@ -16,6 +16,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Turn steering.** The CLI and TUI can replace an active run with a new prompt in one transaction. Undispatched approvals are retired, the worker workspace is matched, and an approved operation already executing keeps its original run and receipt path.
 
+**Queued follow-ups.** The CLI and TUI can submit a follow-up while a turn is running or waiting for approval. Waiting items survive restart and start in order on the original workspace and inference configuration. Pending items can be cancelled by run ID or by revoking their operator or worker credential.
+
 **Terminal integration.** The ACP v1 bridge starts scoped sessions, streams updates, and accepts cancellation. It lists, loads and resumes saved sessions within their registered workspace. It keeps approvals in the gateway so an operator can review them from the CLI or TUI.
 
 **Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Trusted personal files and opt-in workspace AGENTS.md are wired into prompts. Migration preserves facts from earlier gateways.
@@ -30,7 +32,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Web search and browser.** `/websearch` returns unvisited public candidates after query review. `/fetch` reads text on opt-in HTTPS origins. `/browse` renders a reviewed public HTML page in isolated worker Chromium with pinned, same-origin resource access. `/browser open` keeps that page available for verified button clicks and exclusive operator takeover in the terminal. `/preview` covers registered workspace HTML. Live viewport sharing, navigation within the retained page and other input remain open.
 
-**Next backend work** covers interactive browser control, long-session steering, and live provider and board measurements.
+**Next backend work** covers interactive browser control, long-session context and fork behavior, background work, and live provider and board measurements.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
 

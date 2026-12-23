@@ -160,6 +160,10 @@ fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
             out.extend(message(&body, false));
         }
         "approved" => out.push(label("✓", "Approved once", MINT)),
+        "queued" => {
+            out.push(label("·", "Follow-up queued", MUTED));
+            out.extend(message(&clean(&e.run), false));
+        }
         "cancelled" if data["reason"] == "steered" => {
             out.push(label("■", "Replaced by a new prompt", MUTED))
         }
@@ -194,6 +198,12 @@ impl View {
     }
 
     pub(super) fn accept(&mut self, e: Event) {
+        if e.kind == "queued"
+            || (e.terminal() && self.run.as_ref().is_some_and(|run| run != &e.run))
+        {
+            self.push(entry(&e, self.response));
+            return;
+        }
         if e.terminal() {
             self.approval = None;
             self.run = None;
