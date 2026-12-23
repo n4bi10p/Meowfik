@@ -25,6 +25,7 @@ pub struct Worker {
     pub git: bool,
     pub check: bool,
     pub checkpoints: bool,
+    pub project_instructions: bool,
     workspace: Option<String>,
 }
 impl Worker {
@@ -182,7 +183,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -397,6 +398,8 @@ struct Grant {
     check: bool,
     #[serde(default)]
     checkpoints: bool,
+    #[serde(default)]
+    project_instructions: bool,
     workspace: Option<String>,
 }
 async fn worker(
@@ -429,6 +432,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 git: grant.git,
                 check: grant.check,
                 checkpoints: grant.checkpoints,
+                project_instructions: grant.project_instructions,
                 workspace: grant.workspace,
             },
         );

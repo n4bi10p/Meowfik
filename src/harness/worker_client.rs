@@ -10,6 +10,7 @@ pub struct Runtime {
     sandbox: sandbox::Sandbox,
     edits: bool,
     checkpoints: bool,
+    project_instructions: bool,
 }
 
 impl Runtime {
@@ -19,6 +20,7 @@ impl Runtime {
         sandbox: sandbox::Sandbox,
         edits: bool,
         checkpoints: bool,
+        project_instructions: bool,
     ) -> Self {
         Self {
             root: Arc::new(root),
@@ -26,6 +28,7 @@ impl Runtime {
             sandbox,
             edits,
             checkpoints,
+            project_instructions,
         }
     }
 
@@ -33,11 +36,12 @@ impl Runtime {
         let root = self.root.descriptor_path().canonicalize()?;
         let workspace = workspace_scope(&root);
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
             self.checkpoints,
+            self.project_instructions,
         );
         let mut delay = Duration::from_millis(250);
         loop {
@@ -84,6 +88,17 @@ impl Runtime {
             };
             let reply = match &job.op {
                 Op::CheckRun { .. } => self.check(socket, &job).await?,
+                Op::Instructions => {
+                    let result = if self.project_instructions {
+                        let root = self.root.clone();
+                        tokio::task::spawn_blocking(move || root.instructions())
+                            .await?
+                            .map_err(|error| error.to_string())
+                    } else {
+                        Err("project instructions are disabled".into())
+                    };
+                    Reply { id: job.id, result }
+                }
                 Op::GitStatus | Op::GitDiff { .. } | Op::CheckInfo => {
                     let result = self
                         .sandbox

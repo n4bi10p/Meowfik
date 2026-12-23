@@ -14,7 +14,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Terminal integration.** The ACP v1 bridge starts scoped sessions, streams updates, and accepts cancellation. It lists, loads and resumes saved sessions within their registered workspace. It keeps approvals in the gateway so an operator can review them from the CLI or TUI.
 
-**Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Migration preserves facts from earlier gateways.
+**Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Trusted personal files and opt-in workspace AGENTS.md are wired into prompts. Migration preserves facts from earlier gateways.
 
 **Patch sets.** An operator can review up to four file replacements at once. The gateway preflights every base version and records one receipt per applied file.
 

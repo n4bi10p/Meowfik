@@ -168,6 +168,9 @@ async fn model_stream_tool_roundtrip_and_truncated_dispatch() {
  let messages=body["messages"].as_array().unwrap();
  assert_eq!(body["tools"].as_array().unwrap().len(),2);
  assert!(messages[0]["content"].as_str().unwrap().contains("Meowfik"));
+ assert!(messages[0]["content"].as_str().unwrap().contains("Use the right damn tool"));
+ assert!(!messages[0]["content"].as_str().unwrap().contains("prefer pure path functions"));
+ assert!(messages.iter().any(|m|m["role"]=="user"&&m["content"].as_str().is_some_and(|text|text.contains("prefer pure path functions"))));
  assert!(!body.to_string().contains("never-send"));
  let last=messages.last().unwrap();
  let frame=|delta:Value,finish:Value|format!("data: {}\r\n\r\n",json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}));
@@ -196,6 +199,7 @@ async fn model_stream_tool_roundtrip_and_truncated_dispatch() {
         .tempdir()
         .unwrap();
     std::fs::write(root.path().join("notes.txt"), "fixture text").unwrap();
+    std::fs::write(root.path().join("AGENTS.md"), "prefer pure path functions").unwrap();
     let skills = home.path().join("skills");
     std::fs::create_dir_all(skills.join("review")).unwrap();
     std::fs::write(skills.join("review/SKILL.md"), "Focus on portability").unwrap();
@@ -228,7 +232,7 @@ async fn model_stream_tool_roundtrip_and_truncated_dispatch() {
     let _worker = launch(
         cli()
             .env("MEOWFIK_TOKEN_FILE", &token)
-            .args(["worker", "--root"])
+            .args(["worker", "--project-instructions", "--root"])
             .arg(root.path()),
     );
     wait(|| output(cli().arg("workers")).to_string().contains(id));

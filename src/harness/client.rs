@@ -65,6 +65,9 @@ pub enum Action {
         /// Reconnect after transient gateway departures.
         #[arg(long)]
         reconnect: bool,
+        /// Send the root AGENTS.md as project context for model turns.
+        #[arg(long)]
+        project_instructions: bool,
         /// Enable read-only Git status and diff in Bubblewrap.
         #[arg(long)]
         git_inspect: bool,
@@ -335,6 +338,7 @@ pub async fn run(action: Action) -> Result<()> {
             allow_edits,
             checkpoints,
             reconnect,
+            project_instructions,
             git_inspect,
             check_config,
         } => {
@@ -347,9 +351,16 @@ pub async fn run(action: Action) -> Result<()> {
             let root = workspace::Root::open(&root, allow_edits, &home)?;
             let journal = receipts::Journal::open(&home, hash(&client.token), checkpoints)?;
             let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config).await?;
-            return worker_client::Runtime::new(root, journal, sandbox, allow_edits, checkpoints)
-                .run(&client, reconnect)
-                .await;
+            return worker_client::Runtime::new(
+                root,
+                journal,
+                sandbox,
+                allow_edits,
+                checkpoints,
+                project_instructions,
+            )
+            .run(&client, reconnect)
+            .await;
         }
         Action::Workers => client()?.workers().await?,
         Action::Threads => client()?.threads().await?,

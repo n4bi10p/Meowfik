@@ -16,6 +16,7 @@ pub enum Op {
     Read {
         path: String,
     },
+    Instructions,
     GitStatus,
     GitDiff {
         path: String,
@@ -150,6 +151,21 @@ impl Root {
         )
         .context("Git inspection requires a workspace with its own .git directory")?;
         Ok(())
+    }
+
+    pub fn instructions(&self) -> Result<String> {
+        match read(&self.dir, "AGENTS.md") {
+            Ok((text, _)) => {
+                ensure!(text.len() <= 8192, "workspace AGENTS.md exceeds 8 KiB");
+                Ok(text)
+            }
+            Err(error)
+                if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) =>
+            {
+                Ok(String::new())
+            }
+            Err(error) => Err(error.context("read workspace AGENTS.md")),
+        }
     }
 
     pub fn inspect_path(&self, path: &str) -> Result<()> {

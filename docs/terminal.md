@@ -198,7 +198,9 @@ The adapter reads SSE data lines and requires a finish reason and `[DONE]`. It r
 
 **Data leaving the gateway** includes the selected profile, skill, relevant facts, recent conversation, enabled tool definitions and requested tool results. A selected worker permits the model to read accessible files without an extra prompt. A model can request a replacement, which requires your review. Use only workspaces whose contents you are comfortable sending to that provider.
 
-The binary includes the starter IDENTITY, SOUL and AGENTS Markdown files. `serve --profile DIR` loads those three files from a trusted directory. `serve --skills DIR` loads up to 128 trusted `DIR/name/SKILL.md` files at startup, each up to 16 KiB. Use `/skills` to list and `/skill name task` to apply instructions to one turn. Skill files do not launch scripts or grant tools.
+The binary includes the starter IDENTITY, SOUL and AGENTS Markdown files. `serve --profile DIR` loads those three required files plus optional USER, TOOLS and MEMORY Markdown from a trusted directory. The built-in profile includes the starter USER and TOOLS guidance. The scheduler and browser templates are reserved for their respective features.
+
+Start the workspace worker with `--project-instructions` to include its root `AGENTS.md` in model turns. The gateway reads it once per turn, only from the selected workspace, and caps it at 8 KiB. It is supplied as untrusted project context. Actual worker grants and approvals remain independent. `serve --skills DIR` loads up to 128 trusted `DIR/name/SKILL.md` files at startup, each up to 16 KiB. Use `/skills` to list and `/skill name task` to apply instructions to one turn. Skill files do not launch scripts or grant tools.
 
 ## Optional MCP
 
