@@ -676,3 +676,90 @@ fn cancelling_a_running_check_releases_the_worker() {
         "check did not release worker promptly"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_budget_holds_missing_usage_through_restart() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let route_count = calls.clone();
+    let router=Router::new().route("/chat",post(move |headers:axum::http::HeaderMap,Json(body):Json<Value>|{
+        let route_count=route_count.clone();
+        async move {
+            assert!(!headers.contains_key("authorization"));
+            match route_count.fetch_add(1,Ordering::SeqCst) {
+                0=>{
+                    assert_eq!(body["max_tokens"],4);
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"okay\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                }
+                1=>{
+                    assert_eq!(body["max_tokens"],2);
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"interrupted\"},\"finish_reason\":null}]}\n\n"
+                }
+                _=>panic!("exhausted budget reached provider")
+            }
+        }
+    }));
+    let mock = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home.path().join("state"), &url);
+    let start = || {
+        launch(cli().args([
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--provider",
+            "custom",
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fixture",
+            "--no-api-key",
+            "--max-output-tokens",
+            "4",
+            "--daily-output-tokens",
+            "5",
+        ]))
+    };
+    let gateway = start();
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    wait(ready);
+    assert!(chat(cli().args(["chat", "first"])).contains("okay"));
+    assert_eq!(output(cli().arg("usage"))["output_remaining"], 2);
+    assert!(
+        !cli()
+            .args(["chat", "second"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    drop(gateway);
+    let _restarted = start();
+    wait(ready);
+    let usage = output(cli().arg("usage"));
+    assert_eq!(usage["output_reported"], 3);
+    assert_eq!(usage["output_reserved"], 2);
+    assert_eq!(usage["output_remaining"], 0);
+    assert_eq!(usage["requests"], 2);
+    let blocked = cli().args(["chat", "third"]).output().unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stdout).contains("token budget exhausted"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    mock.abort();
+}

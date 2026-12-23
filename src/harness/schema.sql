@@ -15,4 +15,8 @@ CREATE TABLE IF NOT EXISTS file_effects (
  operation TEXT PRIMARY KEY, run TEXT NOT NULL, worker TEXT NOT NULL, path TEXT NOT NULL,
  sha256 TEXT NOT NULL, received INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS file_effects_by_run ON file_effects(run);
-PRAGMA user_version=2;
+CREATE TABLE IF NOT EXISTS inference_requests (
+ id TEXT PRIMARY KEY, run TEXT NOT NULL, day INTEGER NOT NULL,
+ reserved INTEGER NOT NULL, input INTEGER, output INTEGER);
+CREATE INDEX IF NOT EXISTS inference_by_day ON inference_requests(day);
+PRAGMA user_version=3;

@@ -178,8 +178,8 @@ impl View {
             .fg(MUTED)
         } else if self.scroll > 0 && self.approval.is_none() {
             Line::from(format!("↑ {} lines   pgdn ↓", self.scroll)).fg(GOLD)
-        } else if let Some(usage) = &self.usage {
-            Line::from(usage.clone()).fg(MUTED)
+        } else if let Some((input, output)) = self.usage {
+            Line::from(format!("{input} in  {output} out")).fg(MUTED)
         } else if home || self.approval.is_some() {
             keys(&[("esc", "exit")])
         } else {

@@ -70,6 +70,9 @@ pub struct Options {
     /// Limit generated tokens per model request.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16384), default_value_t = 2048)]
     max_output_tokens: u32,
+    /// Cap generated tokens across all gateway runs per UTC day.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000_000))]
+    daily_output_tokens: Option<u32>,
     /// Allow up to this many inference requests per turn.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=12), default_value_t = 6)]
     max_steps: u8,
@@ -88,7 +91,8 @@ pub struct Config {
     pub key: Option<String>,
     pub max_steps: u8,
     pub tools_enabled: bool,
-    max_output_tokens: u32,
+    pub max_output_tokens: u32,
+    pub daily_output_tokens: Option<u32>,
     stream_usage: bool,
 }
 
@@ -188,6 +192,7 @@ impl Options {
             key,
             max_steps: self.max_steps,
             max_output_tokens: self.max_output_tokens,
+            daily_output_tokens: self.daily_output_tokens,
             tools_enabled: !self.no_model_tools,
             stream_usage: !self.no_stream_usage,
         }))
@@ -212,14 +217,14 @@ fn private_key(path: &Path) -> Result<String> {
 }
 
 impl Config {
-    pub fn request(&self, messages: &[Value], tools: Option<Value>) -> Value {
+    pub fn request(&self, messages: &[Value], tools: Option<Value>, output_limit: u32) -> Value {
         let mut request = json!({"model":self.model,"messages":messages,"stream":true});
         let token_field = if self.kind == Kind::Openai {
             "max_completion_tokens"
         } else {
             "max_tokens"
         };
-        request[token_field] = json!(self.max_output_tokens);
+        request[token_field] = json!(output_limit);
         if self.stream_usage {
             request["stream_options"] = json!({"include_usage":true});
         }
@@ -277,7 +282,11 @@ mod tests {
                     .find(|preset| preset["provider"] == name)
                     .unwrap()["default_model"]
             );
-            let body = config.request(&[], Some(json!([{"type":"function"}])));
+            let body = config.request(
+                &[],
+                Some(json!([{"type":"function"}])),
+                config.max_output_tokens,
+            );
             assert_eq!(body[field], 2048);
             assert_eq!(body["stream_options"]["include_usage"], true);
             if name == "deepseek" {
@@ -314,7 +323,11 @@ mod tests {
         .unwrap();
         assert_eq!(custom.model, "picked");
         assert!(custom.key.is_none());
-        let body = custom.request(&[], Some(json!([{"type":"function"}])));
+        let body = custom.request(
+            &[],
+            Some(json!([{"type":"function"}])),
+            custom.max_output_tokens,
+        );
         assert!(body.get("stream_options").is_none());
         assert!(body.get("tools").is_none());
         assert!(

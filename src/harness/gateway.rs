@@ -122,6 +122,7 @@ pub async fn serve(
     let app = Router::new()
         .route("/v1/health", get(|| async { Json(json!({"version":1})) }))
         .route("/v1/session", get(session))
+        .route("/v1/usage", get(usage))
         .route("/v1/threads", get(threads))
         .route("/v1/workers", get(workers))
         .route("/v1/threads/{thread}/events", get(events))
@@ -148,8 +149,20 @@ async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
         "model": s.provider.as_ref().map(|p| &p.config.model),
         "provider": s.provider.as_ref().map(|p| p.config.kind),
         "max_steps": s.provider.as_ref().map(|p| p.config.max_steps),
+        "daily_output_tokens": s.provider.as_ref().and_then(|p| p.config.daily_output_tokens),
         "model_tools": s.provider.as_ref().is_some_and(|p| p.config.tools_enabled),
     })))
+}
+async fn usage(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
+    auth(&s.db, &h, READ)?;
+    Ok(Json(
+        s.db.usage(
+            s.provider
+                .as_ref()
+                .and_then(|p| p.config.daily_output_tokens),
+        )
+        .map_err(bad)?,
+    ))
 }
 async fn threads(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;

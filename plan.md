@@ -10,7 +10,9 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Workspace checks.** Git status and per-file diffs run in a read-only Bubblewrap namespace. A worker can register a fixed test command for explicit approval with the same isolation.
 
-**Next backend work** covers cancellation during execution, patch sets, cost enforcement and board measurements.
+**Worker checks and model usage.** Running sandbox checks can be cancelled without disconnecting the worker. The gateway can enforce a daily output-token budget with reservations that survive restart.
+
+**Next backend work** covers patch sets, ACP sessions, provider-side currency limits and board measurements.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
 

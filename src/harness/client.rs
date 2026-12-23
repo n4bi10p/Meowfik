@@ -28,6 +28,8 @@ pub enum Action {
     Providers,
     /// Show the model and limits of the connected gateway.
     ModelStatus,
+    /// Show reported usage and held output tokens for the current UTC day.
+    Usage,
     /// Mint a device credential locally on the gateway host.
     Pair {
         #[arg(long,value_parser=["worker","viewer","operator"])]
@@ -358,6 +360,7 @@ pub async fn run(action: Action) -> Result<()> {
         } => return gateway::serve(home, port, profile, skills, mcp, inference).await,
         Action::Providers => providers::Kind::catalog(),
         Action::ModelStatus => client()?.session().await?,
+        Action::Usage => client()?.request("usage", None).await?,
         Action::Pair { role, out } => Db::open(&home)?.pair(&role, &out)?,
         Action::Devices => Db::open(&home)?.devices()?,
         Action::Revoke { device } => Db::open(&home)?.revoke(&device)?,

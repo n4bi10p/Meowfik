@@ -101,7 +101,7 @@ impl Db {
         db.busy_timeout(Duration::from_secs(3))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         ensure!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? <= 2,
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? <= 3,
             "unsupported gateway schema"
         );
         db.execute_batch(include_str!("schema.sql"))?;
@@ -417,6 +417,70 @@ impl Db {
             Ok(())
         })
     }
+    pub fn reserve_inference(
+        &self,
+        run: &str,
+        per_request: u32,
+        daily_limit: Option<u32>,
+    ) -> Result<(String, u32)> {
+        let day = crate::now() / 86400;
+        self.write(|db| {
+            ensure!(phase(db,run)?=="running","run stopped");
+            let granted=if let Some(limit)=daily_limit {
+                let used=db.query_row(
+                    "SELECT coalesce(sum(coalesce(output,reserved)),0) FROM inference_requests WHERE day=?1",
+                    [day],|row|row.get::<_,u64>(0),
+                )?;
+                (u64::from(limit).saturating_sub(used).min(per_request.into())) as u32
+            }else{per_request};
+            ensure!(granted>0,"gateway daily output token budget exhausted");
+            let id=uuid();
+            db.execute("INSERT INTO inference_requests (id,run,day,reserved) VALUES (?1,?2,?3,?4)",
+                params![id,run,day,granted])?;
+            Ok((id,granted))
+        })
+    }
+
+    pub fn settle_inference(
+        &self,
+        run: &str,
+        request: &str,
+        input: Option<u64>,
+        output: Option<u64>,
+    ) -> Result<()> {
+        self.write(|db| {
+            let output = output.filter(|value| *value <= 1_000_000_000);
+            let input = input.filter(|value| *value <= 1_000_000_000);
+            db.execute(
+                "UPDATE inference_requests SET input=?3,output=?4 WHERE id=?1 AND run=?2",
+                params![request, run, input, output],
+            )?;
+            if (input.is_some() || output.is_some()) && phase(db, run)? == "running" {
+                emit(db, run, "usage", &json!({"input":input,"output":output}))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn usage(&self, limit: Option<u32>) -> Result<Value> {
+        let day = crate::now() / 86400;
+        self.with(|db| {
+            let (count, input, output, reserved): (u64, u64, u64, u64) = db.query_row(
+                "SELECT count(*),coalesce(sum(input),0),coalesce(sum(output),0),
+                        coalesce(sum(CASE WHEN output IS NULL THEN reserved ELSE 0 END),0)
+                 FROM inference_requests WHERE day=?1",
+                [day],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            let remaining =
+                limit.map(|limit| u64::from(limit).saturating_sub(output.saturating_add(reserved)));
+            Ok(json!({
+                "utc_day":day,"requests":count,"input_reported":input,"output_reported":output,
+                "output_reserved":reserved,"output_limit":limit,"output_remaining":remaining
+            }))
+        })
+    }
+
     pub fn facts(&self, thread: &str, q: &str) -> Result<Vec<Value>> {
         let terms = q
             .split(|c: char| !c.is_alphanumeric())

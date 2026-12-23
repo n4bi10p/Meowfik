@@ -123,6 +123,7 @@ impl View {
         match e.kind.as_str() {
             "user" => {
                 self.run = Some(e.run.clone());
+                self.usage = None;
                 self.notice.clear();
                 let text = clean(e.data.as_str().unwrap_or_default());
                 self.help_requested = text.trim() == "/help";
@@ -154,7 +155,11 @@ impl View {
             "usage" => {
                 let input = e.data["input"].as_u64().unwrap_or_default();
                 let output = e.data["output"].as_u64().unwrap_or_default();
-                self.usage = Some(format!("{input} in  {output} out"));
+                let (prev_input, prev_output) = self.usage.unwrap_or_default();
+                self.usage = Some((
+                    prev_input.saturating_add(input),
+                    prev_output.saturating_add(output),
+                ));
                 return;
             }
             "model" if self.legacy_gateway => {

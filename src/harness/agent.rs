@@ -418,7 +418,12 @@ impl Provider {
         db: &Db,
         id: &str,
     ) -> Result<Completion> {
-        let request = self.config.request(messages, tools);
+        let (reservation, output_limit) = db.reserve_inference(
+            id,
+            self.config.max_output_tokens,
+            self.config.daily_output_tokens,
+        )?;
+        let request = self.config.request(messages, tools, output_limit);
         db.event(id, "model", json!(self.config.model))?;
         let mut request_builder = self.client.post(self.config.url.clone()).json(&request);
         if let Some(key) = &self.config.key {
@@ -434,6 +439,7 @@ impl Provider {
             response.status()
         );
         let mut out = Completion::default();
+        let mut usage = (None, None);
         let mut buffer = Vec::new();
         let mut total = 0;
         let mut sent = 0;
@@ -451,6 +457,7 @@ impl Provider {
                     continue;
                 };
                 if data == "[DONE]" {
+                    db.settle_inference(id, &reservation, usage.0, usage.1)?;
                     ensure!(
                         match out.finish.as_str() {
                             "tool_calls" =>
@@ -472,7 +479,10 @@ impl Provider {
                 let v: Value = serde_json::from_str(data)?;
                 ensure!(v.get("error").is_none(), "provider stream error");
                 if v["usage"].is_object() {
-                    db.event(id,"usage",json!({"input":v["usage"]["prompt_tokens"],"output":v["usage"]["completion_tokens"]}))?;
+                    usage = (
+                        v["usage"]["prompt_tokens"].as_u64(),
+                        v["usage"]["completion_tokens"].as_u64(),
+                    );
                 }
                 let Some(choice) = v["choices"].get(0) else {
                     continue;
