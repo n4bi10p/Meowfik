@@ -52,6 +52,9 @@ pub enum Action {
         /// Keep the last 20 pre-edit file snapshots privately on this worker.
         #[arg(long, requires = "allow_edits")]
         checkpoints: bool,
+        /// Reconnect after transient gateway departures.
+        #[arg(long)]
+        reconnect: bool,
         /// Enable read-only Git status and diff in Bubblewrap.
         #[arg(long)]
         git_inspect: bool,
@@ -200,7 +203,7 @@ impl Client {
         self.request(&format!("decisions/{verb}/{id}"), Some(json!({})))
             .await
     }
-    async fn socket(&self, path: &str) -> Result<Socket> {
+    pub(super) async fn socket(&self, path: &str) -> Result<Socket> {
         let mut url = self.url.join(&format!("/v1/{path}"))?;
         url.set_scheme(if self.url.scheme() == "https" {
             "wss"
@@ -275,75 +278,6 @@ impl Client {
             }
         }
     }
-    async fn work(
-        &self,
-        root: workspace::Root,
-        journal: receipts::Journal,
-        sandbox: sandbox::Sandbox,
-        edits: bool,
-        checkpoints: bool,
-    ) -> Result<()> {
-        let workspace = workspace_scope(&root.descriptor_path().canonicalize()?);
-        let mut socket = self
-            .socket(&format!(
-                "worker?edits={edits}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={checkpoints}",
-                sandbox.git(),
-                sandbox.check()
-            ))
-            .await?;
-        eprintln!(
-            "Worker connected · {}",
-            if edits {
-                "reviewed edits enabled"
-            } else {
-                "read only"
-            }
-        );
-        let mut worker = (root, journal);
-        loop {
-            let WorkerFrame::Job(job) = receive(&mut socket).await? else {
-                continue;
-            };
-            let reply = if matches!(
-                &job.op,
-                Op::GitStatus | Op::GitDiff { .. } | Op::CheckInfo | Op::CheckRun { .. }
-            ) {
-                let result = if matches!(job.op,Op::CheckRun{..}) {
-                    let task=sandbox.handle(&worker.0,&job.op);
-                    tokio::pin!(task);
-                    loop {
-                        tokio::select! {
-                            result=&mut task=>break result,
-                            frame=receive(&mut socket)=>{
-                                match frame? {
-                                    WorkerFrame::Cancel{cancel} if cancel==job.id=>{
-                                        break Err(anyhow::anyhow!("workspace check cancelled"));
-                                    }
-                                    WorkerFrame::Cancel{..}=>continue,
-                                    WorkerFrame::Job(_)=>bail!("unexpected job during running check"),
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    sandbox.handle(&worker.0,&job.op).await
-                }.map_err(|error|error.to_string());
-                Reply { id: job.id, result }
-            } else {
-                let (returned, reply) = tokio::task::spawn_blocking(move || {
-                    let id = job.id.clone();
-                    let result = worker.1.handle(&worker.0, job).map_err(|e| e.to_string());
-                    (worker, Reply { id, result })
-                })
-                .await?;
-                worker = returned;
-                reply
-            };
-            socket
-                .send(Message::Text(serde_json::to_string(&reply)?.into()))
-                .await?;
-        }
-    }
 }
 pub async fn receive<T: serde::de::DeserializeOwned>(socket: &mut Socket) -> Result<T> {
     loop {
@@ -388,6 +322,7 @@ pub async fn run(action: Action) -> Result<()> {
             root,
             allow_edits,
             checkpoints,
+            reconnect,
             git_inspect,
             check_config,
         } => {
@@ -400,8 +335,8 @@ pub async fn run(action: Action) -> Result<()> {
             let root = workspace::Root::open(&root, allow_edits, &home)?;
             let journal = receipts::Journal::open(&home, hash(&client.token), checkpoints)?;
             let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config).await?;
-            return client
-                .work(root, journal, sandbox, allow_edits, checkpoints)
+            return worker_client::Runtime::new(root, journal, sandbox, allow_edits, checkpoints)
+                .run(&client, reconnect)
                 .await;
         }
         Action::Workers => client()?.workers().await?,

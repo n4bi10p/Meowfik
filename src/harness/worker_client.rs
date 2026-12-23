@@ -1,0 +1,138 @@
+use super::*;
+use client::{Client, Socket, receive};
+use futures_util::SinkExt;
+use std::sync::{Arc, Mutex};
+use tokio_tungstenite::tungstenite::Message;
+
+pub struct Runtime {
+    root: Arc<workspace::Root>,
+    journal: Arc<Mutex<receipts::Journal>>,
+    sandbox: sandbox::Sandbox,
+    edits: bool,
+    checkpoints: bool,
+}
+
+impl Runtime {
+    pub fn new(
+        root: workspace::Root,
+        journal: receipts::Journal,
+        sandbox: sandbox::Sandbox,
+        edits: bool,
+        checkpoints: bool,
+    ) -> Self {
+        Self {
+            root: Arc::new(root),
+            journal: Arc::new(Mutex::new(journal)),
+            sandbox,
+            edits,
+            checkpoints,
+        }
+    }
+
+    pub async fn run(&self, client: &Client, reconnect: bool) -> Result<()> {
+        let root = self.root.descriptor_path().canonicalize()?;
+        let workspace = workspace_scope(&root);
+        let path = format!(
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}",
+            self.edits,
+            self.sandbox.git(),
+            self.sandbox.check(),
+            self.checkpoints,
+        );
+        let mut delay = Duration::from_millis(250);
+        loop {
+            ensure!(
+                self.root.descriptor_path().canonicalize()? == root,
+                "registered workspace moved; restart the worker with its new root"
+            );
+            let result = match client.socket(&path).await {
+                Ok(mut socket) => {
+                    eprintln!(
+                        "Worker connected · {}",
+                        if self.edits {
+                            "reviewed edits enabled"
+                        } else {
+                            "read only"
+                        }
+                    );
+                    let connected = tokio::time::Instant::now();
+                    let result = self.serve(&mut socket).await;
+                    if connected.elapsed() > Duration::from_secs(10) {
+                        delay = Duration::from_millis(250)
+                    }
+                    result
+                }
+                Err(error) => Err(error),
+            };
+            let Err(error) = result else { return Ok(()) };
+            if !reconnect || feed::permanent_handshake_error(&error) {
+                return Err(error);
+            }
+            eprintln!(
+                "Worker connection interrupted. Reconnecting in {:.2}s.",
+                delay.as_secs_f32()
+            );
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(8));
+        }
+    }
+
+    async fn serve(&self, socket: &mut Socket) -> Result<()> {
+        loop {
+            let WorkerFrame::Job(job) = receive(socket).await? else {
+                continue;
+            };
+            let reply = match &job.op {
+                Op::CheckRun { .. } => self.check(socket, &job).await?,
+                Op::GitStatus | Op::GitDiff { .. } | Op::CheckInfo => {
+                    let result = self
+                        .sandbox
+                        .handle(&self.root, &job.op)
+                        .await
+                        .map_err(|error| error.to_string());
+                    Reply { id: job.id, result }
+                }
+                _ => {
+                    let root = self.root.clone();
+                    let journal = self.journal.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let id = job.id.clone();
+                        let result = journal
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("worker journal unavailable"))
+                            .and_then(|journal| journal.handle(&root, job))
+                            .map_err(|error| error.to_string());
+                        Reply { id, result }
+                    })
+                    .await?
+                }
+            };
+            let frame = Message::Text(serde_json::to_string(&reply)?.into());
+            tokio::time::timeout(Duration::from_secs(5), socket.send(frame))
+                .await
+                .context("sending worker receipt timed out")??;
+        }
+    }
+
+    async fn check(&self, socket: &mut Socket, job: &Job) -> Result<Reply> {
+        let task = self.sandbox.handle(&self.root, &job.op);
+        tokio::pin!(task);
+        let result = loop {
+            tokio::select! {
+                result=&mut task=>break result.map_err(|error|error.to_string()),
+                frame=receive(socket)=>{
+                    match frame? {
+                        WorkerFrame::Cancel{cancel} if cancel==job.id=>
+                            break Err("workspace check cancelled".into()),
+                        WorkerFrame::Cancel{..}=>continue,
+                        WorkerFrame::Job(_)=>bail!("unexpected job during running check"),
+                    }
+                }
+            }
+        };
+        Ok(Reply {
+            id: job.id.clone(),
+            result,
+        })
+    }
+}

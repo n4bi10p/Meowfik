@@ -68,6 +68,6 @@ impl Feed {
     }
 }
 
-fn permanent_handshake_error(error: &anyhow::Error) -> bool {
+pub(super) fn permanent_handshake_error(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref::<Error>(),Some(Error::Http(response)) if response.status().is_client_error() && !matches!(response.status().as_u16(),408|429))
 }

@@ -1286,3 +1286,53 @@ done"#).unwrap();
             .success()
     );
 }
+
+#[test]
+fn worker_reconnects_with_no_job_replay_and_stops_on_revocation() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("worker-reconnect-")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("doc"), "fixture").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let start = || launch(cli().args(["serve", "--port", &port.to_string()]));
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    let gateway = start();
+    wait(ready);
+    let token = state.path().join("worker");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let id = grant["device"].as_str().unwrap();
+    let mut worker = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--reconnect", "--root"])
+            .arg(root.path()),
+    );
+    let connected = || {
+        cli().arg("workers").output().is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(id)
+        })
+    };
+    wait(connected);
+    assert!(chat(cli().args(["chat", "--worker", id, "/read doc"])).contains("fixture"));
+    let before = output(cli().args(["log", "main"]));
+    drop(gateway);
+    let _restarted = start();
+    wait(ready);
+    wait(connected);
+    assert_eq!(output(cli().args(["log", "main"])), before);
+    assert!(chat(cli().args(["chat", "--worker", id, "/read doc"])).contains("fixture"));
+    output(cli().args(["revoke", id]));
+    wait(|| worker.0.try_wait().unwrap().is_some());
+}

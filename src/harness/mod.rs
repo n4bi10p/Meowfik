@@ -11,6 +11,7 @@ mod receipts;
 mod sandbox;
 mod store;
 mod terminal;
+mod worker_client;
 mod workspace;
 use anyhow::{Context, Result, bail, ensure};
 pub use client::{Action, run};
