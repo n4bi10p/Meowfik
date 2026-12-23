@@ -46,6 +46,164 @@ fn output(c: &mut Command) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_search_reviews_exact_query_and_passes_unvisited_model_results() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode, header::LOCATION},
+        response::IntoResponse,
+        routing::{any, post},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let redirected = Arc::new(AtomicUsize::new(0));
+    let search_hits = hits.clone();
+    let redirect_hits = redirected.clone();
+    let routes = Router::new().route("/search", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let hits = search_hits.clone();
+        async move {
+            assert_eq!(headers["x-subscription-token"], "fixture-search-key");
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(body["count"], 5);
+            assert_eq!(body["spellcheck"], false);
+            assert_eq!(body["result_filter"], json!(["web"]));
+            hits.fetch_add(1, Ordering::SeqCst);
+            if body["q"] == "redirect fixture" {
+                return (StatusCode::FOUND, [(LOCATION,"/redirected")]).into_response();
+            }
+            assert_eq!(body["q"], "UNO Q ARM64 + Linux");
+            Json(json!({"web":{"results":[
+                {"title":"Setup\u{001b}","url":"https://example.org/setup?a=example#details","description":"Verified by neither browser nor agent"},
+                {"title":"duplicate","url":"https://example.org/setup?a=example"},
+                {"title":"bad URL","url":"file:///home/demo/private"},
+                {"title":"credential URL","url":"https://user:secret@example.org/"}
+            ]}})).into_response()
+        }
+    })).route("/redirected", any(move || {
+        redirect_hits.fetch_add(1, Ordering::SeqCst);
+        async { Json(json!({"type":"search"})) }
+    })).route("/infer",post(|headers:HeaderMap,Json(body):Json<Value>|async move {
+        assert_eq!(headers["authorization"], "Bearer fixture-inference-key");
+        assert!(!headers.contains_key("x-subscription-token"));
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let (delta, finish) = if last["role"] == "tool" {
+            let report:Value=serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+            assert_eq!(report["source_status"], "unvisited_candidates");
+            assert_eq!(report["results"].as_array().unwrap().len(), 1);
+            assert_eq!(report["results"][0]["url"], "https://example.org/setup?a=example");
+            (json!({"content":"Model received unvisited search candidates"}), "stop")
+        } else {
+            assert!(body["tools"].as_array().unwrap().iter().any(|d|d["function"]["name"]=="web_search"));
+            assert!(!body["tools"].as_array().unwrap().iter().any(|d|d["function"]["name"]=="web_fetch"));
+            (json!({"tool_calls":[{"id":"search-1","index":0,"function":{
+                "name":"web_search","arguments":"{\"query\":\"UNO Q ARM64 + Linux\"}"
+            }}]}), "tool_calls")
+        };
+        format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":delta,"finish_reason":finish}]}))
+    }));
+    let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = format!("http://{}", mock.local_addr().unwrap());
+    let mock = tokio::spawn(async move { axum::serve(mock, routes).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home.path().join("state"), &url);
+    let search_endpoint = format!("{service}/search");
+    let _gateway = launch(
+        cli()
+            .env("FIXTURE_SEARCH_KEY", "fixture-search-key")
+            .env("MEOWFIK_API_KEY", "fixture-inference-key")
+            .args([
+                "serve",
+                "--port",
+                &port.to_string(),
+                "--model",
+                "fixture",
+                "--endpoint",
+                &format!("{service}/infer"),
+                "--web-search",
+                "custom",
+                "--web-search-endpoint",
+                &search_endpoint,
+                "--web-search-key-env",
+                "FIXTURE_SEARCH_KEY",
+            ]),
+    );
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let review = |thread: &str, id: &str, message: &str, query: &str| {
+        let turn =
+            output(cli().args(["chat", "--thread", thread, "--id", id, "--detach", message]));
+        let run = turn["run"].as_str().unwrap();
+        let mut approval = None;
+        wait(|| {
+            approval = output(cli().args(["log", thread]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["run"] == run && entry["kind"] == "approval")
+                .map(|entry| entry["data"].clone());
+            approval.is_some()
+        });
+        let approval = approval.unwrap();
+        assert_eq!(approval["path"], search_endpoint);
+        let diff = approval["diff"].as_str().unwrap();
+        assert!(diff.contains(query));
+        assert!(!diff.contains("fixture-search-key"));
+        approval["id"].as_str().unwrap().to_owned()
+    };
+    let approvals = review(
+        "denied",
+        "first",
+        "/websearch UNO Q ARM64 + Linux",
+        "UNO Q ARM64 + Linux",
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    output(cli().args(["deny", &approvals]));
+    let approval = review(
+        "model",
+        "second",
+        "Find setup sources",
+        "UNO Q ARM64 + Linux",
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    output(cli().args(["approve", &approval]));
+    wait(|| {
+        output(cli().args(["log", "model"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["kind"] == "completed"
+                    && event["data"] == "Model received unvisited search candidates"
+            })
+    });
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let approval = review(
+        "redirect",
+        "third",
+        "/websearch redirect fixture",
+        "redirect fixture",
+    );
+    output(cli().args(["approve", &approval]));
+    wait(|| {
+        output(cli().args(["log", "redirect"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "failed")
+    });
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(redirected.load(Ordering::SeqCst), 0);
+    mock.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_mcp_rechecks_schema_and_never_resends_an_uncertain_call() {
     use axum::{
         Json, Router,

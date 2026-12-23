@@ -15,6 +15,7 @@ mod sandbox;
 mod store;
 mod terminal;
 mod web_fetch;
+mod web_search;
 mod worker_client;
 mod workspace;
 use anyhow::{Context, Result, bail, ensure};

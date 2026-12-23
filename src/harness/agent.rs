@@ -304,7 +304,7 @@ fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<Strin
     db.close_goal(run, thread, id, revision, verb == "archive")
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/fetch HTTPS_URL · /preview";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/websearch QUERY · /fetch HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -376,6 +376,16 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                         },
                     )
                     .await;
+            }
+            "/websearch" => {
+                let search = s
+                    .search
+                    .as_ref()
+                    .context("web search disabled; configure --web-search on the gateway")?;
+                let result = search
+                    .run(db, id, web_search::Query { query: arg.into() })
+                    .await?;
+                return Ok(result.display());
             }
             "/mcp" => {
                 let mcp = s.mcp.as_ref().context("MCP disabled")?;
@@ -494,6 +504,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     if s.web.enabled() {
         definitions.push(s.web.definition());
     }
+    if let Some(search) = &s.search {
+        definitions.push(search.definition());
+    }
     let definitions =
         (!definitions.is_empty() && provider.config.tools_enabled).then(|| json!(definitions));
     let schemas = serde_json::to_vec(&definitions)?.len();
@@ -527,6 +540,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         messages.push(json!({"role":"assistant","content":reply.text,"tool_calls":[{"id":reply.call,"type":"function","function":{"name":reply.name,"arguments":reply.args}}]}));
         let result = if reply.name == "web_fetch" {
             s.web.fetch(db, id, serde_json::from_value(args)?).await?
+        } else if reply.name == "web_search" {
+            let search = s.search.as_ref().context("web search disabled")?;
+            serde_json::to_string(&search.run(db, id, serde_json::from_value(args)?).await?)?
         } else if let Some(name) = reply.name.strip_prefix("mcp_") {
             s.mcp
                 .as_ref()

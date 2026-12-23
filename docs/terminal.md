@@ -247,6 +247,14 @@ Start the gateway with one or more permitted origins, for example `meowfik serve
 
 The fetcher accepts HTTPS DNS names on port 443. It checks and pins the resolved public addresses, disables redirects and proxies, and requests the page without cookies or credentials. Responses are capped at 256 KiB. It returns source-linked text from HTML, plain text, Markdown or JSON. Treat the page content as untrusted. Dynamic browser sessions, forms and sign-in have separate milestones.
 
+## Search the public web
+
+Set `BRAVE_API_KEY` on the gateway and add `--web-search brave` to `meowfik serve`. Use `/websearch UNO Q ARM64 Debian` in the TUI or `meowfik chat '/websearch UNO Q ARM64 Debian'` from the CLI. The approval shows the exact query and destination before dispatch. Every approved request may use a search credit.
+
+The gateway returns up to five candidate links and snippets. They stay unvisited until you open one separately. Public page reads still use `/fetch` with a registered origin and their own approval. Models with tools enabled can request the same search through `web_search`. This follows the managed-provider setup pattern in [OpenClaw](https://docs.openclaw.ai/tools/web) and uses the [Brave Web Search POST API](https://api-dashboard.search.brave.com/api-reference/web/search/post).
+
+For a Brave-compatible service, set `--web-search custom --web-search-endpoint URL`. If the service requires a subscription token, set `--web-search-key-env NAME` to its environment variable. The custom route uses only its selected credential. The endpoint requires HTTPS outside explicit loopback addresses. Search redirects and automatic retries are disabled.
+
 ## Preview a local page in Chromium
 
 On the worker host, install the pinned helper with `npm ci --prefix browser`. Use Node.js 20 or newer, current Chromium, and Bubblewrap with working unprivileged user namespaces. Register one self-contained HTML file under the workspace. This example uses the Google Chrome package path on Linux. Adjust the executable and installation paths for your machine.
@@ -302,6 +310,6 @@ The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://m
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline smoke test started with 11,944 KiB RSS and peaked at 12,976 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a Chromium click, a due checkpoint with zero model requests, and an approved remote MCP result streamed from a loopback server. The ARM64 release binary was 11,085,232 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline coding smoke test started with 11,944 KiB RSS and peaked at 12,976 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a Chromium click, a due checkpoint with zero model requests, an approved remote MCP result and a reviewed public search with unvisited candidates from loopback fixtures. The ARM64 release binary was 11,136,560 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

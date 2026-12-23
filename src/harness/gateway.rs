@@ -58,6 +58,7 @@ pub struct Server {
     pub skills: Arc<agent::Skills>,
     pub mcp: Option<Arc<mcp::Registry>>,
     pub web: Arc<web_fetch::Web>,
+    pub search: Option<Arc<web_search::Search>>,
 }
 impl Server {
     pub fn usage(&self) -> Result<Value> {
@@ -116,6 +117,8 @@ pub struct ServeOptions {
     heartbeat_goals: bool,
     #[command(flatten)]
     inference: providers::Options,
+    #[command(flatten)]
+    search: web_search::SearchOptions,
 }
 
 pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
@@ -127,6 +130,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         web_origins,
         heartbeat_goals,
         inference,
+        search,
     } = config;
     let db = Db::open(&home)?;
     let lock = std::fs::File::create(home.join("serve.lock"))?;
@@ -146,6 +150,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         Some(Arc::new(mcp::Registry::load(mcp).await?))
     };
     let web = Arc::new(web_fetch::Web::from_origins(web_origins)?);
+    let search = search.open()?.map(Arc::new);
     let credentials = home.join("operator.token");
     if db.devices()?.as_array().is_some_and(Vec::is_empty) {
         db.pair("operator", &credentials)?;
@@ -198,6 +203,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
             skills,
             mcp,
             web,
+            search,
             workers: Default::default(),
         });
     axum::serve(listener, app).await?;

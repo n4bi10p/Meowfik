@@ -26,7 +26,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Backups.** Online SQLite snapshots can be restored into a clean gateway directory. The restore smoke test checks a state snapshot taken while the original daemon is serving.
 
-**Web reading and preview.** Public page reads are available on opt-in HTTPS origins, with URL review, pinned DNS and bounded extraction. `/preview` renders registered workspace HTML on the worker in isolated Chromium and returns a bounded accessibility snapshot. A reviewed button click checks freshness and verifies a new heading. Live navigation, retained sessions and takeover remain open.
+**Web search, reading and preview.** `/websearch` returns unvisited public candidates after query review. Public page reads use opt-in HTTPS origins, URL review, pinned DNS and bounded extraction. `/preview` renders registered workspace HTML on the worker in isolated Chromium and returns a bounded accessibility snapshot. A reviewed button click checks freshness and verifies a new heading. Live navigation, retained sessions and takeover remain open.
 
 **Next backend work** covers interactive browser control, long-session steering, and live provider and board measurements.
 

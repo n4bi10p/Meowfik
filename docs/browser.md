@@ -6,7 +6,7 @@ The iPhone shows the same tab that Meowfik controls on the laptop. The user can 
 
 | Request | Route | What the assistant may report |
 |---|---|---|
-| Find public sources | Configured search API with bounded query and result count | Candidate URLs and snippets, marked unvisited until opened |
+| Find public sources | [Configured search provider](terminal.md#search-the-public-web) with an approved query and up to five results | Candidate URLs and snippets, marked unvisited until opened |
 | Read static public text | UNO Q Rust HTTPS broker with size, MIME, redirect, deadline and destination checks plus an inert HTML text extractor | Final URL, retrieval time and relevant passages. No claim that scripts ran or a user was signed in. |
 | Browse, click, search a site, use a web app or inspect a visual result | Laptop worker starts a pinned Playwright and Chromium helper on demand | Live tab state, action receipts and verified observations |
 | Read a rendered article | Run Mozilla Readability on a cloned document in the isolated helper, return plain text | Title and bounded source excerpts with URL and time. Keep a fallback for tables and non-article pages. |

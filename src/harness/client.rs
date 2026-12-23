@@ -10,7 +10,7 @@ use tokio_tungstenite::{
 #[derive(clap::Subcommand)]
 pub enum Action {
     /// Start a private gateway on 127.0.0.1.
-    Serve(gateway::ServeOptions),
+    Serve(Box<gateway::ServeOptions>),
     /// List built-in inference providers and their defaults.
     Providers,
     /// Show the model and limits of the connected gateway.
@@ -318,7 +318,7 @@ pub async fn run(action: Action) -> Result<()> {
         .unwrap_or_else(|| home.join("operator.token"));
     let client = || Client::new(&path);
     let result = match action {
-        Action::Serve(config) => return gateway::serve(home, config).await,
+        Action::Serve(config) => return gateway::serve(home, *config).await,
         Action::Providers => providers::Kind::catalog(),
         Action::ModelStatus => client()?.session().await?,
         Action::Usage => client()?.request("usage", None).await?,
