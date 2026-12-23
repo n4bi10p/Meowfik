@@ -24,7 +24,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Workspace facts and completed conversation history are scoped to the registered worker root. Facts saved without a worker are shared within the thread. Trusted personal files and opt-in workspace AGENTS.md are wired into prompts. Legacy records with ambiguous scope remain available for manual review.
 
-**Goals and heartbeat.** Operators can save, revise and complete thread goals. An opt-in local review marks due checkpoints once per revision through restarts and performs no inference. Recurring jobs and notifications remain open.
+**Goals and schedules.** Operators can save, revise and complete thread goals. Opt-in recurring UTC reviews coalesce missed intervals, save one checkpoint notice per revision in the schedule owner's private inbox, and make zero inference requests. The CLI and TUI support schedule and inbox controls. External notification delivery and additional job types remain open.
 
 **Patch sets.** An operator can review up to four file replacements at once. The gateway preflights every base version and records one receipt per applied file.
 

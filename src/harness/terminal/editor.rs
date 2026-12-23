@@ -7,6 +7,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/cost", "Show today's model usage and cost estimates"),
     ("/fork", "Start a branch from a completed exchange"),
     ("/goals", "List goals and checkpoint status in this thread"),
+    ("/schedule", "Manage scheduled goal reviews"),
+    ("/inbox", "Read your private review notifications"),
     ("/goal", "Add, revise, complete or archive a goal"),
     ("/remember", "Save a fact in this thread"),
     ("/recall", "Search thread memory"),
@@ -64,6 +66,10 @@ impl Editor {
     pub fn usage(&self) -> Option<&'static str> {
         let (command, _) = self.text.split_once(' ')?;
         Some(match command {
+            "/schedule" => {
+                "/schedule add NAME MINUTES [START_AT] | list | pause NAME | resume NAME | cancel NAME | reviews NAME"
+            }
+            "/inbox" => "/inbox [unread | before ID | read ID]",
             "/fork" => "/fork <new thread> [completed source run ID]",
             "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
             "/undo" => "/undo <operation ID from the file receipt>",

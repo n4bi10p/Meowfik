@@ -45,6 +45,171 @@ fn output(c: &mut Command) -> Value {
     serde_json::from_slice(&o.stdout).unwrap()
 }
 
+#[test]
+fn scheduled_goal_review_delivers_once_to_its_owner_and_pauses_on_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state, &url);
+    let serve = |enabled: bool| {
+        let mut c = cli();
+        c.args([
+            "serve",
+            "--provider",
+            "offline",
+            "--port",
+            &port.to_string(),
+        ]);
+        if enabled {
+            c.arg("--run-schedules");
+        }
+        launch(&mut c)
+    };
+    let ready = || cli().arg("model-status").output().unwrap().status.success();
+    let gateway = serve(false);
+    wait(ready);
+    let token = temp.path().join("peer.token");
+    let peer = || {
+        let mut c = cli();
+        c.env("MEOWFIK_TOKEN_FILE", &token);
+        c
+    };
+    let _ = output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&token),
+    );
+    let viewer = temp.path().join("viewer.token");
+    let _ = output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer),
+    );
+    assert!(
+        !cli()
+            .env("MEOWFIK_TOKEN_FILE", &viewer)
+            .arg("inbox")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    chat(cli().args(["chat","--thread","shipping",r#"/goal add {"objective":"Publish package","acceptance":"Build verified","checkpoint":{"summary":"Inspect latest check","due_in_minutes":0}}"#]));
+    chat(peer().args(["chat","--thread","shipping",r#"/goal add {"objective":"Other operator's goal","acceptance":"Owner reviewed","checkpoint":{"summary":"Peer-only checkpoint","due_in_minutes":0}}"#]));
+    let add = || {
+        output(cli().args([
+            "schedule",
+            "add",
+            "daily-check",
+            "--thread",
+            "shipping",
+            "--every-minutes",
+            "1440",
+            "--starts-at",
+            "0",
+        ]))
+    };
+    assert_eq!(add(), add());
+    assert_eq!(
+        output(cli().arg("model-status"))["schedules_enabled"],
+        false
+    );
+    assert_eq!(output(cli().arg("inbox")), json!([]));
+    assert_eq!(output(peer().args(["schedule", "list"])), json!([]));
+    assert!(
+        !peer()
+            .args(["schedule", "pause", "daily-check"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    drop(gateway);
+
+    let gateway = serve(true);
+    wait(ready);
+    wait(|| output(cli().arg("inbox")).as_array().unwrap().len() == 1);
+    let inbox = output(cli().arg("inbox"));
+    assert_eq!(inbox[0]["goal"], 1);
+    assert_eq!(inbox[0]["thread"], "shipping");
+    assert_eq!(inbox[0]["checkpoint"], "Inspect latest check");
+    assert_eq!(output(peer().arg("inbox")), json!([]));
+    let review = output(cli().args(["schedule", "reviews", "daily-check"]));
+    assert_eq!(review.as_array().unwrap().len(), 1);
+    assert!(review[0]["coalesced"].as_u64().unwrap() > 1);
+    assert_eq!(review[0]["notifications"], 1);
+    assert_eq!(output(cli().arg("usage"))["requests"], 0);
+    assert!(
+        !peer()
+            .args(["inbox", "read", "1"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let read = output(cli().args(["inbox", "read", "1"]));
+    assert_eq!(output(cli().args(["inbox", "read", "1"])), read);
+    assert_eq!(output(cli().args(["inbox", "list", "--unread"])), json!([]));
+    assert_eq!(
+        output(cli().args(["inbox", "list", "--after", "1"])),
+        json!([])
+    );
+
+    let snapshot = temp.path().join("scheduled.sqlite3");
+    output(cli().args(["backup", "--out"]).arg(&snapshot));
+    drop(gateway);
+    let _restarted = serve(true);
+    wait(ready);
+    assert_eq!(
+        output(cli().args(["schedule", "reviews", "daily-check"])),
+        review
+    );
+    assert_eq!(output(cli().arg("inbox"))[0]["read_at"], read["read_at"]);
+    drop(_restarted);
+
+    let restored = temp.path().join("restored");
+    let restore = || command(&restored, &url);
+    output(restore().args(["restore", "--from"]).arg(&snapshot));
+    let _restored = launch(restore().args([
+        "serve",
+        "--provider",
+        "offline",
+        "--run-schedules",
+        "--port",
+        &port.to_string(),
+    ]));
+    let restored_cli = || {
+        let mut c = restore();
+        c.env("MEOWFIK_TOKEN_FILE", state.join("operator.token"));
+        c
+    };
+    wait(|| {
+        restored_cli()
+            .arg("model-status")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    });
+    assert_eq!(
+        output(restored_cli().args(["schedule", "list"]))[0]["state"],
+        "paused"
+    );
+    assert_eq!(
+        output(restored_cli().args(["schedule", "reviews", "daily-check"])),
+        review
+    );
+    assert_eq!(
+        output(restored_cli().arg("inbox"))[0]["read_at"],
+        read["read_at"]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forks_pin_completed_context_without_moving_source_approvals() {
     use axum::{Json, Router, routing::post};

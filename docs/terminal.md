@@ -178,6 +178,24 @@ Use the ID and current revision shown by `/goals`. A revision replaces the goal 
 
 Start the gateway with `serve --heartbeat-goals` to review due checkpoints every 15 seconds. On restart the first review picks up any missed due checkpoint once for its current revision. `/goals` shows a due marker after review and the JSON includes `noticed_at` in UTC epoch seconds. The review writes to SQLite without using a model, waking a worker or sending notifications.
 
+### Schedule reviews and read the inbox
+
+Start the gateway with `serve --run-schedules` to enable recurring local reviews. Create a schedule for a named thread using the operator credential that owns the goals. The default first review is due immediately. Use `--starts-at` with a UTC Unix timestamp to anchor it elsewhere. Daily reviews use a 1,440-minute interval.
+
+```sh
+meowfik schedule add progress --thread main --every-minutes 1440
+meowfik schedule reviews progress
+meowfik inbox list --unread
+meowfik inbox read 1
+meowfik schedule pause progress
+```
+
+In the TUI, use `/schedule add progress 1440` from the goal's thread, `/schedule reviews progress`, and `/inbox unread`. After reading a notice, enter `/inbox read ID` using the displayed ID. `/schedule list`, `/schedule pause NAME`, `/schedule resume NAME` and `/schedule cancel NAME` manage jobs owned by the active device.
+
+An overdue schedule combines missed intervals into one review. Each review checks up to 64 due goal revisions in its thread. The gateway saves one private inbox item per goal revision and keeps the last 128 review records per schedule. Reopening the gateway preserves schedules and read receipts. Restoring a backup pauses copied schedules until their owner resumes them. Revoking the owner cancels its schedules. Reviews run in SQLite with zero provider requests.
+
+Operators can poll `GET /v1/inbox?after=ID` in ascending ID order, or use `before=ID` for older items. Use `unread=true` to filter and `POST /v1/inbox/{id}/read` to acknowledge an item. `GET` and `POST /v1/schedules` list or create schedules. `GET /v1/schedules/{name}/reviews` lists occurrences. `POST /v1/schedules/{name}/state` accepts a JSON string of `pause`, `resume` or `cancel`. Inbox delivery is scoped to the authenticated device.
+
 ## Back up gateway state
 
 Run the backup command on the gateway host while the gateway is running or stopped. It publishes a private, consistent [SQLite snapshot](https://www.sqlite.org/lang_vacuum.html) and refuses an existing destination.
@@ -366,6 +384,6 @@ The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://m
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline coding smoke test started with 11,744 KiB RSS and peaked at 13,324 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified forking during a pending review, workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search, and control handoff and same-origin navigation on a retained public page. The ARM64 release binary was 11,802,416 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline coding smoke test started with 12,764 KiB RSS and peaked at 14,080 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a scheduled checkpoint and inbox acknowledgment with zero model requests, forking during a pending review, workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, an approved remote MCP result, a reviewed search, and control handoff and same-origin navigation on a retained public page. The ARM64 release binary was 12,022,576 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

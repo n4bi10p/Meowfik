@@ -2,6 +2,7 @@ use super::*;
 mod forks;
 mod goals;
 mod queue;
+pub mod schedules;
 mod scoped;
 pub use goals::Goal;
 pub use queue::retire_restored;
@@ -272,6 +273,7 @@ impl Db {
                 "unknown device"
             );
             queue::retire_device(db, id)?;
+            schedules::retire_device(db, id)?;
             Ok(json!({"revoked":id}))
         })
     }

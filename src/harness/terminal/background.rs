@@ -1,0 +1,161 @@
+use super::*;
+use client::{InboxAction, ScheduleAction};
+use store::schedules::{Notice, Review, Schedule};
+
+pub(super) enum Command {
+    Schedule(ScheduleAction),
+    Inbox(InboxAction),
+}
+
+pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
+    let mut words = text.split_whitespace();
+    match words.next()? {
+        "/schedule" => {
+            Some(schedule(words.collect::<Vec<_>>().as_slice(), thread).map(Command::Schedule))
+        }
+        "/inbox" => Some(inbox(words.collect::<Vec<_>>().as_slice()).map(Command::Inbox)),
+        _ => None,
+    }
+}
+
+fn schedule(words: &[&str], thread: &str) -> Result<ScheduleAction> {
+    Ok(match words {
+        [] | ["list"] => ScheduleAction::List,
+        ["add", name, minutes] | ["add", name, minutes, _] => ScheduleAction::Add {
+            name: (*name).into(),
+            thread: thread.into(),
+            every_minutes: minutes.parse().context("use an interval in minutes")?,
+            starts_at: words
+                .get(3)
+                .map(|at| at.parse())
+                .transpose()
+                .context("use UTC Unix seconds for the first review")?,
+        },
+        ["pause", name] => ScheduleAction::Pause {
+            name: (*name).into(),
+        },
+        ["resume", name] => ScheduleAction::Resume {
+            name: (*name).into(),
+        },
+        ["cancel", name] => ScheduleAction::Cancel {
+            name: (*name).into(),
+        },
+        ["reviews", name] | ["reviews", name, _] => ScheduleAction::Reviews {
+            name: (*name).into(),
+            before: words
+                .get(2)
+                .map(|at| at.parse())
+                .transpose()
+                .context("use an occurrence timestamp")?,
+        },
+        _ => bail!(
+            "Use /schedule add NAME MINUTES [START_AT], list, pause NAME, resume NAME, cancel NAME, or reviews NAME"
+        ),
+    })
+}
+
+fn inbox(words: &[&str]) -> Result<InboxAction> {
+    Ok(match words {
+        [] | ["list"] => InboxAction::recent(),
+        ["unread"] => InboxAction::List {
+            after: None,
+            before: None,
+            unread: true,
+        },
+        ["before", id] => InboxAction::List {
+            after: None,
+            before: Some(id.parse().context("use an inbox item ID")?),
+            unread: false,
+        },
+        ["read", id] => InboxAction::Read {
+            id: id.parse().context("use an inbox item ID")?,
+        },
+        _ => bail!("Use /inbox, /inbox unread, /inbox before ID, or /inbox read ID"),
+    })
+}
+
+impl Command {
+    pub(super) async fn execute(self, client: &Client) -> Result<String> {
+        match self {
+            Self::Schedule(action) => {
+                let list = matches!(action, ScheduleAction::List);
+                let reviews = matches!(action, ScheduleAction::Reviews { .. });
+                let result = client.schedule(action).await?;
+                if list {
+                    let schedules: Vec<Schedule> = serde_json::from_value(result)?;
+                    Ok(render(
+                        "Goal schedules",
+                        schedules.iter().map(schedule_line),
+                    ))
+                } else if reviews {
+                    let reviews: Vec<Review> = serde_json::from_value(result)?;
+                    Ok(render(
+                        "Schedule reviews",
+                        reviews.iter().map(|r| {
+                            format!(
+                                "{} UTC seconds · {} notifications · {} missed ticks coalesced",
+                                r.occurrence, r.notifications, r.coalesced
+                            )
+                        }),
+                    ))
+                } else {
+                    let saved: Schedule = serde_json::from_value(result)?;
+                    Ok(schedule_line(&saved))
+                }
+            }
+            Self::Inbox(action) => {
+                let read = matches!(action, InboxAction::Read { .. });
+                let result = client.inbox(action).await?;
+                if read {
+                    Ok(format!("Marked inbox item #{} read", result["id"]))
+                } else {
+                    let notices: Vec<Notice> = serde_json::from_value(result)?;
+                    Ok(render(
+                        "Private inbox",
+                        notices.iter().map(|n| {
+                            format!(
+                                "#{} · {} · {} goal #{} revision {}\n{}",
+                                n.id,
+                                if n.read_at.is_none() {
+                                    "Unread"
+                                } else {
+                                    "Read"
+                                },
+                                n.thread,
+                                n.goal,
+                                n.revision,
+                                n.checkpoint.as_deref().unwrap_or("Earlier goal revision"),
+                            )
+                        }),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+fn schedule_line(s: &Schedule) -> String {
+    let base = format!(
+        "{} · {} · {} · every {} min",
+        s.name, s.thread, s.state, s.every_minutes
+    );
+    if s.state == "active" {
+        format!(
+            "{base} · next review in {} min",
+            s.next_at.saturating_sub(crate::now()).div_ceil(60)
+        )
+    } else {
+        base
+    }
+}
+
+fn render(title: &str, lines: impl Iterator<Item = String>) -> String {
+    let mut lines = lines.peekable();
+    if lines.peek().is_none() {
+        return format!("{title}\nNo items");
+    }
+    std::iter::once(title.to_owned())
+        .chain(lines)
+        .collect::<Vec<_>>()
+        .join("\n")
+}

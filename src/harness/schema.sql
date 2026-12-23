@@ -48,4 +48,17 @@ CREATE INDEX IF NOT EXISTS due_goals ON goals(due_at) WHERE state='open' AND due
 CREATE TABLE IF NOT EXISTS goal_checkpoints (
  goal INTEGER NOT NULL, revision INTEGER NOT NULL, noticed_at INTEGER NOT NULL,
  PRIMARY KEY(goal,revision));
-PRAGMA user_version=11;
+CREATE TABLE IF NOT EXISTS goal_schedules (
+ owner TEXT NOT NULL, name TEXT NOT NULL, thread TEXT NOT NULL, every_minutes INTEGER NOT NULL,
+ requested_start INTEGER, next_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'active',
+ PRIMARY KEY(owner,name));
+CREATE INDEX IF NOT EXISTS next_goal_schedule ON goal_schedules(next_at) WHERE state='active';
+CREATE TABLE IF NOT EXISTS schedule_reviews (
+ owner TEXT NOT NULL, name TEXT NOT NULL, occurrence INTEGER NOT NULL, reviewed_at INTEGER NOT NULL,
+ coalesced INTEGER NOT NULL, notifications INTEGER NOT NULL, PRIMARY KEY(owner,name,occurrence));
+CREATE TABLE IF NOT EXISTS inbox_notices (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, thread TEXT NOT NULL,
+ schedule TEXT NOT NULL, goal INTEGER NOT NULL, revision INTEGER NOT NULL,
+ created_at INTEGER NOT NULL, read_at INTEGER, UNIQUE(owner,goal,revision));
+CREATE INDEX IF NOT EXISTS inbox_by_owner ON inbox_notices(owner,id);
+PRAGMA user_version=12;

@@ -14,7 +14,8 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{mpsc, oneshot};
+use store::schedules;
+use tokio::sync::{Notify, mpsc, oneshot};
 
 #[derive(Clone)]
 pub struct Worker {
@@ -64,6 +65,7 @@ pub struct Server {
     workers: Arc<Mutex<HashMap<String, Worker>>>,
     pub provider: Option<Arc<agent::Provider>>,
     queue_route: Arc<str>,
+    schedules_wake: Option<Arc<Notify>>,
     pub profile: Arc<String>,
     pub skills: Arc<agent::Skills>,
     pub mcp: Option<Arc<mcp::Registry>>,
@@ -137,6 +139,9 @@ pub struct ServeOptions {
     /// Review due goal checkpoints locally, without making model calls.
     #[arg(long)]
     heartbeat_goals: bool,
+    /// Run explicitly enrolled schedules for local goal reviews.
+    #[arg(long)]
+    run_schedules: bool,
     #[command(flatten)]
     inference: providers::Options,
     #[command(flatten)]
@@ -151,6 +156,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         mcp,
         web_origins,
         heartbeat_goals,
+        run_schedules,
         inference,
         search,
     } = config;
@@ -208,10 +214,16 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
             hash(&json!([c.kind, c.profile, c.model, c.url.as_str(), c.key]).to_string())
         },
     );
+    let schedules_wake = run_schedules.then(|| {
+        let wake = Arc::new(Notify::new());
+        tokio::spawn(run_goal_schedules(db.clone(), wake.clone()));
+        wake
+    });
     let server = Server {
         db,
         provider,
         queue_route: queue_route.into(),
+        schedules_wake,
         profile,
         skills,
         mcp,
@@ -229,6 +241,11 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/workers", get(workers))
         .route("/v1/threads/{thread}/events", get(events))
         .route("/v1/threads/{thread}/goals", get(goals))
+        .route("/v1/schedules", get(list_schedules).post(add_schedule))
+        .route("/v1/schedules/{name}/state", post(change_schedule))
+        .route("/v1/schedules/{name}/reviews", get(schedule_reviews))
+        .route("/v1/inbox", get(inbox))
+        .route("/v1/inbox/{id}/read", post(read_notice))
         .route("/v1/turns", post(start))
         .route("/v1/browser/{worker}/control", post(browser_control))
         .route("/v1/decisions/{action}/{id}", post(decision))
@@ -243,10 +260,108 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
     axum::serve(listener, app).await?;
     Ok(())
 }
+
+async fn run_goal_schedules(db: Db, wake: Arc<Notify>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(15));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = timer.tick() => {},
+            _ = wake.notified() => {},
+        }
+        if let Err(error) = db.review_due_schedules(crate::now()) {
+            eprintln!("Scheduled goal review failed: {error}");
+        }
+    }
+}
+
+async fn list_schedules(
+    State(s): State<Server>,
+    h: HeaderMap,
+) -> Api<Json<Vec<schedules::Schedule>>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(s.db.schedules(&user.id).map_err(bad)?))
+}
+
+async fn add_schedule(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Json(draft): Json<schedules::Draft>,
+) -> Api<Json<schedules::Schedule>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let schedule =
+        s.db.add_schedule(&user.id, draft, crate::now())
+            .map_err(bad)?;
+    if let Some(wake) = &s.schedules_wake {
+        wake.notify_one();
+    }
+    Ok(Json(schedule))
+}
+
+async fn change_schedule(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(name): Param<String>,
+    Json(change): Json<schedules::Change>,
+) -> Api<Json<schedules::Schedule>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let schedule =
+        s.db.change_schedule(&user.id, &name, change, crate::now())
+            .map_err(bad)?;
+    if let Some(wake) = &s.schedules_wake {
+        wake.notify_one();
+    }
+    Ok(Json(schedule))
+}
+
+async fn schedule_reviews(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(name): Param<String>,
+    Query(cursor): Query<GoalCursor>,
+) -> Api<Json<Vec<schedules::Review>>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.review_schedule_runs(&user.id, &name, cursor.before)
+            .map_err(bad)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct InboxCursor {
+    after: Option<u64>,
+    before: Option<u64>,
+    #[serde(default)]
+    unread: bool,
+}
+
+async fn inbox(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Query(cursor): Query<InboxCursor>,
+) -> Api<Json<Vec<schedules::Notice>>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.inbox(&user.id, cursor.after, cursor.before, cursor.unread)
+            .map_err(bad)?,
+    ))
+}
+
+async fn read_notice(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(id): Param<u64>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.read_notice(&user.id, id, crate::now()).map_err(bad)?,
+    ))
+}
 async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;
     Ok(Json(json!({
         "model": s.provider.as_ref().map(|p| &p.config.model),
+        "schedules_enabled": s.schedules_wake.is_some(),
         "provider": s.provider.as_ref().map(|p| p.config.kind),
         "inference_profile":s.provider.as_ref().and_then(|p|p.config.profile.as_deref()),
         "max_steps": s.provider.as_ref().map(|p| p.config.max_steps),

@@ -1,3 +1,4 @@
+mod background;
 mod brand;
 mod editor;
 mod layout;
@@ -397,6 +398,23 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             } else {
                 ComposeMode::Send
             };
+            if mode == ComposeMode::Send
+                && let Some(command) = background::parse(&text, &thread)
+            {
+                let result = match command {
+                    Ok(command) => command.execute(&client).await,
+                    Err(err) => Err(err),
+                };
+                match result {
+                    Ok(result) => {
+                        view.local_status(&clean(&result));
+                        view.editor.set(String::new());
+                        pending = None;
+                    }
+                    Err(error) => view.notice = clean(&error.to_string()),
+                }
+                continue;
+            }
             let fork_args = match &mode {
                 ComposeMode::Fork(_) => Some(text.as_str()),
                 ComposeMode::Send if text == "/fork" => Some(""),
@@ -455,10 +473,10 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 {
                     Ok(result) => {
                         if result["closed"] == true {
-                            view.browser_status("Browser page closed.");
+                            view.local_status("Browser page closed.");
                         } else {
                             match serde_json::from_value::<browser::State>(result) {
-                                Ok(state) => view.browser_status(&state.display()),
+                                Ok(state) => view.local_status(&state.display()),
                                 Err(_) => view.notice = "Invalid browser control reply".into(),
                             }
                         }

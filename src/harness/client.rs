@@ -2,6 +2,7 @@ use super::*;
 use feed::{Feed, Update};
 use futures_util::{SinkExt, StreamExt};
 use std::{io::Write, os::unix::fs::MetadataExt};
+use store::schedules;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
@@ -76,6 +77,16 @@ pub enum Action {
         thread: String,
         #[arg(long)]
         before: Option<u64>,
+    },
+    /// Manage this device's local goal review schedules.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    /// Read this device's notification inbox.
+    Inbox {
+        #[command(subcommand)]
+        action: Option<InboxAction>,
     },
     /// Check the worker journal for edits from an interrupted run.
     Reconcile {
@@ -165,6 +176,60 @@ pub enum Action {
         worker: Option<String>,
     },
 }
+
+#[derive(clap::Subcommand)]
+pub enum ScheduleAction {
+    Add {
+        name: String,
+        #[arg(long, default_value = "main")]
+        thread: String,
+        #[arg(long)]
+        every_minutes: u32,
+        /// First review as UTC Unix seconds. Defaults to now.
+        #[arg(long)]
+        starts_at: Option<u64>,
+    },
+    List,
+    Pause {
+        name: String,
+    },
+    Resume {
+        name: String,
+    },
+    Cancel {
+        name: String,
+    },
+    Reviews {
+        name: String,
+        #[arg(long)]
+        before: Option<u64>,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum InboxAction {
+    List {
+        #[arg(long, conflicts_with = "before")]
+        after: Option<u64>,
+        #[arg(long)]
+        before: Option<u64>,
+        #[arg(long)]
+        unread: bool,
+    },
+    Read {
+        id: u64,
+    },
+}
+
+impl InboxAction {
+    pub fn recent() -> Self {
+        Self::List {
+            after: None,
+            before: None,
+            unread: false,
+        }
+    }
+}
 impl Default for Action {
     fn default() -> Self {
         Self::Tui {
@@ -181,6 +246,77 @@ pub struct Client {
     token: String,
 }
 impl Client {
+    pub async fn schedule(&self, action: ScheduleAction) -> Result<Value> {
+        match action {
+            ScheduleAction::Add {
+                name,
+                thread,
+                every_minutes,
+                starts_at,
+            } => {
+                self.request(
+                    "schedules",
+                    Some(serde_json::to_value(schedules::Draft {
+                        name,
+                        thread,
+                        every_minutes,
+                        starts_at,
+                    })?),
+                )
+                .await
+            }
+            ScheduleAction::List => self.request("schedules", None).await,
+            ScheduleAction::Pause { name } => {
+                self.change_schedule(&name, schedules::Change::Pause).await
+            }
+            ScheduleAction::Resume { name } => {
+                self.change_schedule(&name, schedules::Change::Resume).await
+            }
+            ScheduleAction::Cancel { name } => {
+                self.change_schedule(&name, schedules::Change::Cancel).await
+            }
+            ScheduleAction::Reviews { name, before } => {
+                ensure!(valid(&name), "invalid schedule name");
+                let path = format!(
+                    "schedules/{name}/reviews{}",
+                    before.map_or_else(String::new, |id| format!("?before={id}"))
+                );
+                self.request(&path, None).await
+            }
+        }
+    }
+
+    async fn change_schedule(&self, name: &str, change: schedules::Change) -> Result<Value> {
+        ensure!(valid(name), "invalid schedule name");
+        self.request(
+            &format!("schedules/{name}/state"),
+            Some(serde_json::to_value(change)?),
+        )
+        .await
+    }
+
+    pub async fn inbox(&self, action: InboxAction) -> Result<Value> {
+        match action {
+            InboxAction::Read { id } => {
+                self.request(&format!("inbox/{id}/read"), Some(json!({})))
+                    .await
+            }
+            InboxAction::List {
+                after,
+                before,
+                unread,
+            } => {
+                let mut path = format!("inbox?unread={unread}");
+                if let Some(id) = after {
+                    path.push_str(&format!("&after={id}"));
+                }
+                if let Some(id) = before {
+                    path.push_str(&format!("&before={id}"));
+                }
+                self.request(&path, None).await
+            }
+        }
+    }
     fn new(path: &Path) -> Result<Self> {
         let meta = path
             .symlink_metadata()
@@ -421,6 +557,12 @@ pub async fn run(action: Action) -> Result<()> {
                 .await?
         }
         Action::Threads => client()?.threads().await?,
+        Action::Schedule { action } => client()?.schedule(action).await?,
+        Action::Inbox { action } => {
+            client()?
+                .inbox(action.unwrap_or_else(InboxAction::recent))
+                .await?
+        }
         Action::Fork {
             source,
             thread,

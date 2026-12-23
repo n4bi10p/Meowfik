@@ -31,10 +31,20 @@ fn message(text: &str, user: bool) -> Vec<Line<'static>> {
 
 fn help() -> Vec<Line<'static>> {
     let mut lines = vec![label("✦", "Commands", GOLD)];
-    for (cmd, desc) in editor::COMMANDS.iter().skip(1) {
+    for (group, commands) in [
+        ("Conversation", "/fork /cost"),
+        ("Memory", "/remember /recall /memory /correct /forget"),
+        ("Background", "/goals /goal /schedule /inbox"),
+        (
+            "Workspace",
+            "/list /read /search /replace /patch /undo /git /check",
+        ),
+        ("Browser", "/websearch /fetch /browse /browser /preview"),
+        ("Extensions", "/skills /skill /mcp"),
+    ] {
         lines.push(Line::from(vec![
-            format!("   {cmd:<12}").fg(INK),
-            (*desc).fg(MUTED),
+            format!("   {group:<14}").fg(MUTED),
+            commands.fg(INK),
         ]))
     }
     lines.push(Line::from("   Type / to choose a command. Tab fills it in.").fg(MUTED));
@@ -194,7 +204,7 @@ fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
 }
 
 impl View {
-    pub(super) fn browser_status(&mut self, text: &str) {
+    pub(super) fn local_status(&mut self, text: &str) {
         self.push(message(text, false));
         self.scroll = 0;
     }

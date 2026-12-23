@@ -42,7 +42,9 @@ fn replay_and_offline_help_are_readable() {
     let live = render(&mut view, 94, 48);
     for word in [
         "Commands",
-        "Search thread memory",
+        "/recall",
+        "/schedule",
+        "/inbox",
         "Chat model offline",
         "No model",
         "hello",
