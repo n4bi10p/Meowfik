@@ -403,9 +403,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             "/browser" => {
                 let worker =
                     worker.context("select a worker with retained browser sessions enabled")?;
-                let (action, tail) = arg
-                    .split_once(' ')
-                    .context("use /browser open URL or /browser click JSON")?;
+                let (action, tail) = arg.split_once(' ').context(
+                    "use /browser open URL, /browser click JSON or /browser follow JSON",
+                )?;
                 return match action {
                     "open" => {
                         browser::open_session(
@@ -422,8 +422,12 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                         browser::click_page(db, id, worker, serde_json::from_str(tail)?, false)
                             .await
                     }
+                    "follow" => {
+                        browser::follow_link(db, id, worker, serde_json::from_str(tail)?, false)
+                            .await
+                    }
                     _ => bail!(
-                        "use /browser open URL, /browser click JSON, or browser controls in the terminal"
+                        "use /browser open URL, /browser click JSON, /browser follow JSON, or browser controls in the terminal"
                     ),
                 };
             }
@@ -570,6 +574,14 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                         "snapshot":{"type":"string"},"button":{"type":"string"},"heading":{"type":"string"}}}}}}}),
         ]);
     }
+    if worker.is_some_and(|w| w.browser_links) {
+        definitions.push(json!({"type":"function","function":{"name":"browser_follow_link",
+            "description":"Request approval to open an exact visible link as a public GET in the retained page. Supply its same-origin absolute destination from the current snapshot.",
+            "parameters":{"type":"object","required":["session","epoch","action"],"additionalProperties":false,"properties":{
+                "session":{"type":"string"},"epoch":{"type":"integer"},"action":{"type":"object",
+                    "required":["snapshot","link","url"],"additionalProperties":false,"properties":{
+                        "snapshot":{"type":"string"},"link":{"type":"string"},"url":{"type":"string"}}}}}}}));
+    }
     let definitions =
         (!definitions.is_empty() && provider.config.tools_enabled).then(|| json!(definitions));
     let schemas = serde_json::to_vec(&definitions)?.len();
@@ -638,6 +650,15 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             .await?
         } else if reply.name == "browser_click" {
             browser::click_page(
+                db,
+                id,
+                worker.context("select the retained browser worker")?,
+                serde_json::from_value(args)?,
+                true,
+            )
+            .await?
+        } else if reply.name == "browser_follow_link" {
+            browser::follow_link(
                 db,
                 id,
                 worker.context("select the retained browser worker")?,

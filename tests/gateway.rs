@@ -945,7 +945,7 @@ async fn steering_stops_the_old_inference_stream_before_publishing_any_more_text
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn browser_takeover_cancels_a_pending_agent_click_across_operator_devices() {
+async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click() {
     use axum::{Json, Router, routing::post};
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{
@@ -988,6 +988,7 @@ async fn browser_takeover_cancels_a_pending_agent_click_across_operator_devices(
         let model_input = model_input.clone();
         async move {
             assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "browser_click"));
+            assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "browser_follow_link"));
             format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fixture-click","function":{"name":"browser_click","arguments":model_input}}]},"finish_reason":"tool_calls"}]}))
         }
     }));
@@ -1029,7 +1030,7 @@ async fn browser_takeover_cancels_a_pending_agent_click_across_operator_devices(
     let bearer = std::fs::read_to_string(token).unwrap();
     let connect = || async {
         let mut request = format!(
-            "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true"
+            "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true"
         )
         .into_client_request()
         .unwrap();
@@ -1194,19 +1195,79 @@ async fn browser_takeover_cancels_a_pending_agent_click_across_operator_devices(
             .any(|e| e["run"] == agent["run"] && e["kind"] == "cancelled")
     );
 
-    let mut different = request(2);
+    let destination = "https://example.org/arm64";
+    let link = json!({"session":session,"epoch":2,"action":{
+        "snapshot":snapshot,"link":"ARM64 downloads","url":destination
+    }});
+    let link_command = format!("/browser follow {link}");
+    let follow = submit("follow-arm64", &link_command);
+    let run = follow["run"].as_str().unwrap();
+    let check = receive(&mut wire).await;
+    assert_eq!(check["op"]["command"]["method"], "check_link");
+    assert_eq!(check["op"]["command"]["action"]["url"], destination);
+    reply(
+        &mut wire,
+        &check,
+        report("operator", 2, "verified", "ARM64 downloads").to_string(),
+    )
+    .await;
+    let reviewed = approval(run);
+    let journal = output(cli().args(["log", "work"]));
+    let event = journal
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["data"]["id"] == reviewed)
+        .unwrap();
+    assert_eq!(event["data"]["path"], destination);
+    assert!(event["data"]["diff"].as_str().unwrap().contains(source));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), receive(&mut wire))
+            .await
+            .is_err()
+    );
+    output(cli().args(["approve", &reviewed]));
+    let navigation = receive(&mut wire).await;
+    assert_eq!(navigation["id"], reviewed);
+    assert_eq!(navigation["op"]["command"]["method"], "follow_link");
+    assert_eq!(navigation["op"]["command"]["action"]["url"], destination);
+    assert!(
+        !cli()
+            .args(["cancel", run])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let snapshot_2 = "b".repeat(64);
+    let updated_report = |outcome| {
+        let mut state = report("operator", 3, outcome, "ARM64 documentation");
+        state["source"] = json!(destination);
+        state["observation"]["snapshot"] = json!(snapshot_2);
+        state.to_string()
+    };
+    reply(&mut wire, &navigation, updated_report("verified")).await;
+    finished(run, "completed");
+    assert_eq!(submit("follow-arm64", &link_command)["run"], run);
+    assert!(
+        output(cli().args(["log", "work"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "receipt"
+                && e["data"]["operation"] == reviewed
+                && e["data"]["verified"] == true)
+    );
+
+    let mut different = request(3);
+    different["action"]["snapshot"] = json!(snapshot_2);
     different["action"]["heading"] = json!("ARM64 details");
     let different = format!("/browser click {different}");
     let uncertain = submit("lost-click", &different);
     let run = uncertain["run"].as_str().unwrap();
     let check = receive(&mut wire).await;
     assert_eq!(check["op"]["command"]["method"], "check_click");
-    reply(
-        &mut wire,
-        &check,
-        report("operator", 2, "snapshot", "Show ARM64").to_string(),
-    )
-    .await;
+    reply(&mut wire, &check, updated_report("snapshot")).await;
     let approved = approval(run);
     output(cli().args(["approve", &approved]));
     let in_flight = receive(&mut wire).await;

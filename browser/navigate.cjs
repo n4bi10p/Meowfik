@@ -11,7 +11,10 @@ async function main() {
   const { url, retain } = JSON.parse(initial.value)
   const origin = new URL(url).origin
   const outstanding = new Map()
-  let count = 0
+  let nextRequest = 0
+  let documentRequests = 0
+  let expectedDocument = url
+  let documentRequested = false
   let command
   let wake
   let ended = false
@@ -54,14 +57,25 @@ async function main() {
   })
   try {
     const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false })
+    const page = await context.newPage()
     await context.route('**/*', async route => {
       const request = route.request()
       const target = request.url()
-      if (count >= 48 || request.method() !== 'GET' || new URL(target).origin !== origin) {
+      if (documentRequests >= 48 || request.method() !== 'GET' || new URL(target).origin !== origin) {
         await route.abort()
         return
       }
-      const id = ++count
+      if (request.isNavigationRequest()) {
+        let mainFrame = false
+        try { mainFrame = request.frame() === page.mainFrame() } catch {}
+        if (!mainFrame || target !== expectedDocument || documentRequested) {
+          await route.abort()
+          return
+        }
+        documentRequested = true
+      }
+      documentRequests += 1
+      const id = ++nextRequest
       const response = await new Promise(resolve => {
         outstanding.set(id, resolve)
         write({ request: { id, url: target, kind: request.resourceType(), method: request.method() } })
@@ -73,22 +87,44 @@ async function main() {
       await route.fulfill({ status: 200, headers: response.headers, body: Buffer.from(response.bytes, 'base64') })
         .catch(() => {})
     })
-    const page = await context.newPage()
     context.on('page', popup => { void popup.close().catch(() => {}) })
     await page.goto(url, { waitUntil: 'load', timeout: 6500 })
     if (page.url() !== url) throw new Error('Unexpected browser document')
-    const document = randomUUID()
+    let document = randomUUID()
     let observation = await observe(page, document)
-    write({ observation: { ...observation, outcome: 'snapshot' } })
+    write({ observation: { ...observation, outcome: 'snapshot', url: page.url() } })
     while (retain) {
       const command = await nextCommand()
       if (!command) break
-      if (page.url() !== url) throw new Error('The approved document changed')
+      if (page.url() !== expectedDocument) throw new Error('The approved document changed')
       observation = await observe(page, document)
-      const reply = command.action
-        ? await clickButton(page, url, document, observation, command.action)
-        : { ...observation, outcome: 'snapshot' }
-      write({ observation: reply })
+      let reply
+      switch (command.method) {
+        case 'snapshot':
+          reply = { ...observation, outcome: 'snapshot' }
+          break
+        case 'click':
+          reply = await clickButton(page, expectedDocument, document, observation, command.action)
+          break
+        case 'check_link':
+        case 'follow_link': {
+          const action = command.action
+          reply = await checkLink(page, expectedDocument, document, observation, action)
+          if (command.method === 'follow_link' && reply.outcome === 'verified') {
+            expectedDocument = action.url
+            documentRequested = false
+            documentRequests = 0
+            write({ navigation: expectedDocument })
+            const response = await page.goto(expectedDocument, { waitUntil: 'domcontentloaded', timeout: 4700 })
+            if (!response?.ok() || page.url() !== expectedDocument) throw new Error('Link document did not load')
+            document = randomUUID()
+            reply = { ...await observe(page, document), outcome: 'verified' }
+          }
+          break
+        }
+        default: throw new Error('Unknown browser command')
+      }
+      write({ observation: { ...reply, url: page.url() } })
     }
     await context.close()
   } finally {
@@ -96,6 +132,28 @@ async function main() {
     input.close()
     await browser.close()
   }
+}
+
+async function checkLink(page, source, document, before, action) {
+  if (before.snapshot !== action.snapshot) return { ...before, outcome: 'stale' }
+  const target = page.getByRole('link', { name: action.link, exact: true }).filter({ visible: true })
+  if (await target.count() !== 1) return { ...before, outcome: 'not_actionable' }
+  let destination
+  try {
+    destination = await target.evaluate(anchor => {
+      if (anchor.localName === 'a' && anchor.hasAttribute('href') && !anchor.hasAttribute('download')) {
+        return anchor.href
+      }
+      return null
+    }, undefined, { timeout: 800 })
+  } catch {
+    return { ...before, outcome: 'not_actionable' }
+  }
+  if (!destination || destination !== action.url || destination === source || new URL(destination).origin !== new URL(source).origin) {
+    return { ...before, outcome: 'not_actionable' }
+  }
+  const after = await observe(page, document)
+  return { ...after, outcome: page.url() === source && after.snapshot === before.snapshot ? 'verified' : 'stale' }
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1 })

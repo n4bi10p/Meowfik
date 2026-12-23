@@ -43,6 +43,14 @@ pub struct Input {
     action: Click,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkInput {
+    session: String,
+    epoch: u32,
+    action: Link,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionCommand {
@@ -58,6 +66,16 @@ pub enum SessionCommand {
     Click {
         epoch: u32,
         action: Click,
+        agent: bool,
+    },
+    CheckLink {
+        epoch: u32,
+        action: Link,
+        agent: bool,
+    },
+    FollowLink {
+        epoch: u32,
+        action: Link,
         agent: bool,
     },
 }
@@ -95,6 +113,7 @@ pub struct LiveSession {
     started: Instant,
     active_at: Instant,
     attempted: HashSet<String>,
+    documents: u32,
 }
 
 impl LiveSession {
@@ -120,6 +139,7 @@ impl LiveSession {
             started: now,
             active_at: now,
             attempted: HashSet::new(),
+            documents: 1,
         };
         let reply = session.state(observation)?;
         Ok((session, reply))
@@ -176,6 +196,20 @@ impl LiveSession {
         })?)
     }
 
+    fn link_destination(&self, action: &Link) -> Result<reqwest::Url> {
+        ensure!(
+            self.documents < navigation::DOCUMENT_LIMIT,
+            "retained page document limit reached; open a new browser session"
+        );
+        let destination = action.target()?;
+        let source = reqwest::Url::parse(&self.source)?;
+        ensure!(
+            destination.origin() == source.origin() && destination != source,
+            "select a link to a different document on the retained page's origin"
+        );
+        Ok(destination)
+    }
+
     pub async fn command(
         &mut self,
         device: &str,
@@ -230,6 +264,34 @@ impl LiveSession {
                     "browser input already dispatched or page input limit reached"
                 );
                 self.page.observe(Some(action)).await?
+            }
+            SessionCommand::CheckLink {
+                epoch,
+                action,
+                agent,
+            } => {
+                self.check_controller(device, epoch, agent)?;
+                self.link_destination(&action)?;
+                self.page.check_link(action).await?
+            }
+            SessionCommand::FollowLink {
+                epoch,
+                action,
+                agent,
+            } => {
+                self.check_controller(device, epoch, agent)?;
+                let destination = self.link_destination(&action)?;
+                ensure!(
+                    self.attempted.len() < 64 && self.attempted.insert(operation.into()),
+                    "browser input already dispatched or page input limit reached"
+                );
+                let observation = self.page.follow_link(action).await?;
+                if observation.outcome == Outcome::Verified {
+                    self.source = destination.to_string();
+                    self.epoch += 1;
+                    self.documents += 1;
+                }
+                observation
             }
         };
         self.active_at = Instant::now();
@@ -384,4 +446,81 @@ pub async fn click_page(
         Outcome::Unknown => bail!("browser click outcome unknown; inspect the retained page"),
         Outcome::Snapshot => bail!("browser returned an observation without an input outcome"),
     }
+}
+
+pub async fn follow_link(
+    db: &Db,
+    run: &str,
+    worker: &gateway::Worker,
+    input: LinkInput,
+    agent: bool,
+) -> Result<String> {
+    ensure!(
+        worker.browser_links,
+        "reviewed links are unavailable on the selected browser worker"
+    );
+    let destination = input.action.target()?;
+    web_fetch::parse(destination.as_str())?;
+    let (device, thread) = db.browser_actor(run)?;
+    let check = SessionCommand::CheckLink {
+        epoch: input.epoch,
+        action: input.action.clone(),
+        agent,
+    };
+    let raw = worker
+        .call(session_op(&thread, &device, &input.session, check)?)
+        .await?;
+    let before: State = serde_json::from_str(&raw)?;
+    let source = web_fetch::parse(&before.source)?;
+    ensure!(
+        before.epoch == input.epoch
+            && before.session == input.session
+            && source.origin() == destination.origin()
+            && source != destination,
+        "browser link is outside the current approved page"
+    );
+    ensure!(
+        before.observation.outcome == Outcome::Verified
+            && before.observation.snapshot == input.action.snapshot,
+        "browser link changed, is ambiguous, or no longer matches the current snapshot"
+    );
+    let review = format!(
+        "Follow link {:?} from {source}.\nLoad {destination} with a public GET.\nBrowser {} · epoch {}\nSnapshot {}",
+        input.action.link, input.session, input.epoch, input.action.snapshot,
+    );
+    db.request(
+        run,
+        json!({"worker":worker.device,"path":destination.as_str(),"diff":review,
+        "browser_session":input.session,"browser_epoch":input.epoch,"browser_agent":agent}),
+    )?;
+    let operation = loop {
+        if let Some(operation) = db.claim(run, store::Claim::External)? {
+            break operation;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let command = SessionCommand::FollowLink {
+        epoch: input.epoch,
+        action: input.action,
+        agent,
+    };
+    let raw = worker
+        .call_named(
+            operation.clone(),
+            session_op(&thread, &device, &input.session, command)?,
+        )
+        .await?;
+    let state: State = serde_json::from_str(&raw)?;
+    let verified = state.observation.outcome == Outcome::Verified
+        && state.session == input.session
+        && input.epoch.checked_add(1) == Some(state.epoch)
+        && state.source == destination.as_str()
+        && state.observation.snapshot != before.observation.snapshot;
+    db.applied(run, json!({"operation":operation,"tool":"browser_follow_link","session":input.session,
+        "worker":worker.device,"verified":verified,"source":state.source,"result_sha256":hash(&raw)}))?;
+    ensure!(
+        verified,
+        "browser link navigation was blocked or could not be verified; inspect the current page"
+    );
+    Ok(format!("Link navigation verified\n{}", state.display()))
 }

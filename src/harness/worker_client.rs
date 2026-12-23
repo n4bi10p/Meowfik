@@ -54,7 +54,7 @@ impl Runtime {
             .as_ref()
             .is_some_and(browser::Browser::public_enabled);
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),

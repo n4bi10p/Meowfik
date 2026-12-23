@@ -12,6 +12,7 @@ const SCRIPT: &str = concat!(
     include_str!("../../../browser/navigate.cjs")
 );
 const REQUEST_LIMIT: u32 = 48;
+pub(super) const DOCUMENT_LIMIT: u32 = 8;
 const RESOURCE_LIMIT: usize = 1024 * 1024;
 const TOTAL_LIMIT: usize = 4 * RESOURCE_LIMIT;
 
@@ -110,6 +111,7 @@ struct Request {
 #[serde(untagged)]
 enum Message {
     Resource { request: Request },
+    Navigation { navigation: String },
     Observation { observation: PageObservation },
 }
 
@@ -118,14 +120,25 @@ pub(super) struct PageObservation {
     pub snapshot: String,
     pub text: String,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     #[serde(default)]
     pub resources: u32,
 }
 
 type Reply = oneshot::Sender<Result<PageObservation>>;
 
+#[derive(Serialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+enum PageInput {
+    Snapshot,
+    Click { action: Click },
+    CheckLink { action: Link },
+    FollowLink { action: Link },
+}
+
 struct Input {
-    action: Option<Click>,
+    command: PageInput,
     reply: Reply,
 }
 
@@ -142,9 +155,28 @@ impl Drop for Page {
 
 impl Page {
     pub async fn observe(&self, action: Option<Click>) -> Result<PageObservation> {
+        self.command(action.map_or(PageInput::Snapshot, |action| PageInput::Click { action }))
+            .await
+    }
+
+    pub async fn check_link(&self, action: Link) -> Result<PageObservation> {
+        self.command(PageInput::CheckLink { action }).await
+    }
+
+    pub async fn follow_link(&self, action: Link) -> Result<PageObservation> {
+        match self.command(PageInput::FollowLink { action }).await {
+            Ok(observation) => Ok(observation),
+            Err(error) => {
+                self.task.abort();
+                Err(error.context("could not confirm link navigation; reopen the retained page"))
+            }
+        }
+    }
+
+    async fn command(&self, command: PageInput) -> Result<PageObservation> {
         let (reply, received) = oneshot::channel();
         self.input
-            .try_send(Input { action, reply })
+            .try_send(Input { command, reply })
             .map_err(|_| anyhow::anyhow!("browser page is offline or busy"))?;
         tokio::time::timeout(Duration::from_secs(7), received)
             .await
@@ -167,6 +199,9 @@ pub(super) struct Site {
     url: reqwest::Url,
     client: reqwest::Client,
     document: bool,
+    document_requested: bool,
+    documents: u32,
+    requests: u32,
     bytes_left: usize,
     served: u32,
 }
@@ -177,9 +212,34 @@ impl Site {
             url,
             client,
             document: false,
+            document_requested: false,
+            documents: 1,
+            requests: 0,
             bytes_left: TOTAL_LIMIT,
             served: 0,
         }
+    }
+
+    fn advance(&mut self, destination: &str) -> Result<()> {
+        let url = reqwest::Url::parse(destination)?;
+        ensure!(
+            self.document
+                && self.documents < DOCUMENT_LIMIT
+                && url.origin() == self.url.origin()
+                && url != self.url
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none(),
+            "browser link must lead to a different same-origin document within the session limit"
+        );
+        self.url = url;
+        self.document = false;
+        self.document_requested = false;
+        self.documents += 1;
+        self.requests = 0;
+        self.bytes_left = TOTAL_LIMIT;
+        self.served = 0;
+        Ok(())
     }
 
     fn validate(&self, request: &Request) -> Option<reqwest::Url> {
@@ -202,7 +262,9 @@ impl Site {
             return None;
         }
         match request.kind.as_str() {
-            "document" if !self.document && url == self.url => Some(url),
+            "document" if !self.document && !self.document_requested && url == self.url => {
+                Some(url)
+            }
             "script" | "stylesheet" | "image" | "font" | "xhr" | "fetch" if self.document => {
                 Some(url)
             }
@@ -211,11 +273,17 @@ impl Site {
     }
 
     async fn resource(&mut self, request: &Request) -> Option<Resource> {
+        if self.requests >= REQUEST_LIMIT {
+            return None;
+        }
+        self.requests += 1;
         let url = self.validate(request)?;
         let max = self.bytes_left.min(RESOURCE_LIMIT);
         if max == 0 {
             return None;
         }
+        let is_document = request.kind == "document";
+        self.document_requested |= is_document;
         let mut response = self
             .client
             .get(url)
@@ -239,7 +307,6 @@ impl Site {
             .to_str()
             .ok()?
             .to_owned();
-        let is_document = request.kind == "document";
         if is_document
             && !mime
                 .split(';')
@@ -318,6 +385,7 @@ impl Browser {
         let (input, mut commands) = mpsc::channel::<Input>(1);
         let task = tokio::spawn(async move {
             let mut pending = Some(ready);
+            let mut approved_link = None;
             let result: Result<()> = async {
                 send_frame(&mut stdin, &json!({"url":site.url.as_str(),"retain":retain})).await?;
                 let mut previous = 0;
@@ -332,14 +400,21 @@ impl Browser {
                                 "Chromium exited or returned an invalid navigation frame");
                             match serde_json::from_slice::<Message>(&line)? {
                                 Message::Resource { request } => {
-                                    ensure!(request.id == previous + 1 && request.id <= REQUEST_LIMIT, "invalid browser resource sequence");
+                                    ensure!(request.id == previous + 1 && request.id <= REQUEST_LIMIT * DOCUMENT_LIMIT, "invalid browser resource sequence");
                                     previous = request.id;
                                     let resource = site.resource(&request).await;
                                     send_frame(&mut stdin, &json!({"id":request.id,"response":resource})).await?;
                                 }
+                                Message::Navigation { navigation } => {
+                                    ensure!(approved_link.take().as_deref() == Some(navigation.as_str()),
+                                        "browser attempted an unapproved document navigation");
+                                    site.advance(&navigation)?;
+                                }
                                 Message::Observation { mut observation } => {
                                     ensure!(site.document && observation.text.len() <= 8192 && observation.snapshot.len() == 64
-                                        && observation.snapshot.bytes().all(|b| b.is_ascii_hexdigit()), "invalid browser observation");
+                                        && observation.snapshot.bytes().all(|b| b.is_ascii_hexdigit())
+                                        && observation.url.as_deref() == Some(site.url.as_str()), "invalid browser observation");
+                                    approved_link = None;
                                     observation.resources = site.served;
                                     observation.text = clean(&observation.text);
                                     let reply = pending.take().context("unsolicited browser observation")?;
@@ -357,8 +432,11 @@ impl Browser {
                         command=commands.recv(), if pending.is_none()=> {
                             let Some(command) = command else { return Ok(()) };
                             if command.reply.is_closed() { continue; }
+                            if let PageInput::FollowLink { action } = &command.command {
+                                approved_link = Some(action.url.clone());
+                            }
                             pending = Some(command.reply);
-                            send_frame(&mut stdin, &json!({"command":{"action":command.action}})).await?;
+                            send_frame(&mut stdin, &json!({"command":command.command})).await?;
                         }
                     }
                 }
@@ -406,6 +484,11 @@ mod tests {
             site.validate(&request("https://example.org/script.js", "script", "GET"))
                 .is_none()
         );
+        site.document_requested = true;
+        assert!(
+            site.validate(&request("https://example.org/page", "document", "GET"))
+                .is_none()
+        );
         site.document = true;
         assert!(
             site.validate(&request("https://example.org/script.js", "script", "GET"))
@@ -422,6 +505,16 @@ mod tests {
         ] {
             assert!(site.validate(&request).is_none(), "{request:?}");
         }
+        assert!(site.advance("https://other.example.org/next").is_err());
+        site.advance("https://example.org/next")?;
+        assert!(
+            site.validate(&request("https://example.org/next", "document", "GET"))
+                .is_some()
+        );
+        assert!(
+            site.validate(&request("https://example.org/page", "document", "GET"))
+                .is_none()
+        );
         Ok(())
     }
 
@@ -440,11 +533,14 @@ mod tests {
         };
         let blocked = Arc::new(AtomicUsize::new(0));
         let trap = blocked.clone();
+        let next_reads = Arc::new(AtomicUsize::new(0));
+        let next = next_reads.clone();
         let cross_origin = std::net::TcpListener::bind("127.0.0.1:0")?;
         cross_origin.set_nonblocking(true)?;
         let html = format!(
             r#"<!doctype html><html lang="en"><body>
 <h1 id="title">Before script</h1><button id="release">Show Linux</button><script src="/page.js" defer></script>
+<a id="next" href="/next">Continue to releases</a>
 <iframe src="/blocked"></iframe><img src="http://{}/blocked">
 </body></html>"#,
             cross_origin.local_addr()?
@@ -459,12 +555,23 @@ mod tests {
                         r#"
 document.getElementById('title').textContent = 'Rendered same-origin script'
 fetch('/blocked', { method: 'POST' }).catch(() => {})
+document.getElementById('next').onclick = event => {
+  event.preventDefault()
+  fetch('/blocked').catch(() => {})
+}
 let clicks = 0
 document.getElementById('release').onclick = () => {
   document.getElementById('title').textContent = `Linux downloads ${++clicks}`
 }
 "#,
                     )
+                }),
+            )
+            .route(
+                "/next",
+                get(move || {
+                    next.fetch_add(1, Ordering::SeqCst);
+                    async { Html("<html><body><h1>Release documents</h1></body></html>") }
                 }),
             )
             .route(
@@ -628,12 +735,125 @@ document.getElementById('release').onclick = () => {
                 .unwrap()
                 .contains("Linux downloads 1")
         );
+        let link = Link {
+            snapshot: retained["observation"]["snapshot"].as_str().unwrap().into(),
+            link: "Continue to releases".into(),
+            url: url.join("/next")?.into(),
+        };
+        let wrong_destination = Link {
+            url: url.join("/blocked")?.into(),
+            ..link.clone()
+        };
+        let ignored = session
+            .command(
+                "operator-a",
+                "wrong-destination",
+                SessionCommand::FollowLink {
+                    epoch: 3,
+                    action: wrong_destination,
+                    agent: true,
+                },
+            )
+            .await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&ignored)?["observation"]["outcome"],
+            "not_actionable"
+        );
+        let check = session
+            .command(
+                "operator-a",
+                "check-link",
+                SessionCommand::CheckLink {
+                    epoch: 3,
+                    action: link.clone(),
+                    agent: true,
+                },
+            )
+            .await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&check)?["observation"]["outcome"],
+            "verified"
+        );
+        assert_eq!(next_reads.load(Ordering::SeqCst), 0);
+        let followed = session
+            .command(
+                "operator-a",
+                "approved-link",
+                SessionCommand::FollowLink {
+                    epoch: 3,
+                    action: link.clone(),
+                    agent: true,
+                },
+            )
+            .await?;
+        let followed: Value = serde_json::from_str(&followed)?;
+        assert_eq!(followed["epoch"], 4);
+        assert_eq!(followed["source"], link.url);
+        assert_eq!(followed["observation"]["outcome"], "verified");
+        assert!(
+            followed["observation"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Release documents")
+        );
+        assert_ne!(followed["observation"]["snapshot"], link.snapshot);
+        assert!(
+            session
+                .command(
+                    "operator-a",
+                    "approved-link",
+                    SessionCommand::FollowLink {
+                        epoch: 3,
+                        action: link,
+                        agent: true,
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(next_reads.load(Ordering::SeqCst), 1);
         assert_eq!(blocked.load(Ordering::SeqCst), 0);
         assert_eq!(
             cross_origin.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
         service.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Chromium worker and live public HTTPS access"]
+    async fn retained_public_link_loads_a_second_document() -> Result<()> {
+        let browser = Browser {
+            html: None,
+            origins: web_fetch::Web::from_origins(vec!["https://www.iana.org".into()])?,
+            node: std::env::var("MEOWFIK_TEST_NODE")?.into(),
+            playwright_core: std::env::var("MEOWFIK_TEST_PLAYWRIGHT_CORE")?.into(),
+            chromium: std::env::var("MEOWFIK_TEST_CHROMIUM")?.into(),
+        };
+        let source = "https://www.iana.org/domains/reserved";
+        let destination = "https://www.iana.org/domains";
+        let (page, start) = browser.retained_page(source).await?;
+        let action = Link {
+            snapshot: start.snapshot.clone(),
+            link: "Domains".into(),
+            url: destination.into(),
+        };
+        let (mut session, _) = LiveSession::attach(page, start, source, "live-fixture")?;
+        let result = session
+            .command(
+                "fixture",
+                "fixture-link",
+                SessionCommand::FollowLink {
+                    epoch: 1,
+                    action,
+                    agent: true,
+                },
+            )
+            .await?;
+        let result: Value = serde_json::from_str(&result)?;
+        assert_eq!(result["source"], destination);
+        assert_eq!(result["observation"]["outcome"], "verified");
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ mod session;
 pub use navigation::{Open, open_page};
 pub use session::{
     Control, ControlCommand, LiveSession, SessionCommand, State, advisor_snapshot, click_page,
-    control, open_session,
+    control, follow_link, open_session,
 };
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, process::Stdio, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,6 +56,48 @@ impl Click {
             );
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    snapshot: String,
+    link: String,
+    url: String,
+}
+
+impl Link {
+    fn target(&self) -> Result<reqwest::Url> {
+        ensure!(
+            self.snapshot.len() == 64 && self.snapshot.bytes().all(|b| b.is_ascii_hexdigit()),
+            "use the current browser snapshot ID"
+        );
+        ensure!(
+            !self.link.is_empty()
+                && self.link.len() <= 256
+                && self.link.trim() == self.link
+                && !self.link.chars().any(char::is_control)
+                && clean(&self.link) == self.link,
+            "use the exact accessible link name on one line"
+        );
+        ensure!(
+            self.url.len() <= 2048
+                && !self
+                    .url
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control()),
+            "invalid browser link destination"
+        );
+        let url = reqwest::Url::parse(&self.url)?;
+        ensure!(
+            url.as_str() == self.url
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none(),
+            "use a canonical absolute document URL without credentials or a fragment"
+        );
+        Ok(url)
     }
 }
 

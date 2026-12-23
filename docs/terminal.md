@@ -314,11 +314,11 @@ public_origins = ["https://example.org"]
 
 Select that worker and enter `/browse https://example.org/`. Approval covers the exact URL and bounded same-origin GET resources used by the page. The worker renders JavaScript in a fresh sandbox and reports what appears in its accessibility tree. Use `/browse` for a one-time snapshot or `/browser open https://example.org/` to keep the page open.
 
-The worker requires an active systemd user manager and cgroup v2. Chromium runs with its own sandbox inside a network-isolated Bubblewrap process. A separate Rust broker resolves and pins public IPs, validates TLS and supplies same-origin resources through pipes. It sends no browser cookies or credentials and blocks redirects, additional documents and non-GET methods. Sites that need sign-in, cross-origin assets or blocked requests may render incompletely.
+The worker requires an active systemd user manager and cgroup v2. Chromium runs with its own sandbox inside a network-isolated Bubblewrap process. A separate Rust broker resolves and pins public IPs, validates TLS and supplies same-origin resources through pipes. The broker accepts the reviewed document and bounded GET resources from its origin. Sites that need sign-in, cross-origin assets or redirects may render incompletely.
 
 ### Control a retained page
 
-The open response prints a session ID, controller epoch and snapshot ID. A retained page belongs to the selected worker and thread. Use `/browser snapshot SESSION`, `/browser take SESSION`, `/browser handback SESSION` and `/browser close SESSION` in the TUI. These controls also work from the CLI, for example `meowfik browser take SESSION --thread main --worker WORKER_ID`. While an agent click approval is visible, Ctrl+B takes control and invalidates the pending review.
+The open response prints a session ID, controller epoch and snapshot ID. A retained page belongs to the selected worker and thread. Use `/browser snapshot SESSION`, `/browser take SESSION`, `/browser handback SESSION` and `/browser close SESSION` in the TUI. These controls also work from the CLI, for example `meowfik browser take SESSION --thread main --worker WORKER_ID`. While an agent browser input approval is visible, Ctrl+B takes control and invalidates the pending review.
 
 After taking control, use the new epoch and snapshot from the response to request one click. Review it using the usual approval controls. The button is matched by its exact accessible name, and the requested heading must become visible after the click.
 
@@ -326,7 +326,13 @@ After taking control, use the new epoch and snapshot from the response to reques
 /browser click {"session":"SESSION_ID","epoch":2,"action":{"snapshot":"SNAPSHOT_ID","button":"Download options","heading":"Linux downloads"}}
 ```
 
-Handback gives the model access to fresh observations again. The worker keeps one retained page for up to five idle minutes or 15 minutes total. It closes when the worker disconnects. After an interrupted click, inspect the page if it is still available. A lost session must be opened again, and old inputs are never replayed.
+To follow a visible link on the same origin, use its exact accessible name and absolute destination from the snapshot. Review the source and destination before approving. A successful navigation returns the new URL, epoch and snapshot for the next action. The same command works in `meowfik chat --thread main --worker WORKER_ID`.
+
+```text
+/browser follow {"session":"SESSION_ID","epoch":2,"action":{"snapshot":"SNAPSHOT_ID","link":"Downloads","url":"https://example.org/downloads"}}
+```
+
+Handback gives the model access to fresh observations again. The worker keeps one retained page for up to five idle minutes or 15 minutes total. A session can load up to eight reviewed documents. It closes when the worker disconnects. After an interrupted input, inspect the page if it is still available. Reopen a lost session and collect a fresh snapshot before sending new input.
 
 ## Optional MCP
 
@@ -360,6 +366,6 @@ The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://m
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline coding smoke test started with 12,308 KiB RSS and peaked at 13,512 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified forking during a pending review, workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search and control handoff on a retained public page. The ARM64 release binary was 11,730,224 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline coding smoke test started with 11,744 KiB RSS and peaked at 13,324 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified forking during a pending review, workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search, and control handoff and same-origin navigation on a retained public page. The ARM64 release binary was 11,802,416 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

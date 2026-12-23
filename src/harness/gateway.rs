@@ -31,6 +31,7 @@ pub struct Worker {
     pub preview_click: bool,
     pub public_browser: bool,
     pub browser_sessions: bool,
+    pub browser_links: bool,
     workspace: Option<String>,
 }
 impl Worker {
@@ -282,7 +283,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -583,6 +584,8 @@ struct Grant {
     public_browser: bool,
     #[serde(default)]
     browser_sessions: bool,
+    #[serde(default)]
+    browser_links: bool,
     workspace: Option<String>,
 }
 async fn worker(
@@ -621,6 +624,9 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 preview_click: grant.preview && grant.preview_click,
                 public_browser: grant.public_browser,
                 browser_sessions: grant.public_browser && grant.browser_sessions,
+                browser_links: grant.public_browser
+                    && grant.browser_sessions
+                    && grant.browser_links,
                 workspace: grant.workspace,
             },
         );
@@ -662,7 +668,8 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 pending = Some(Pending {
                     id:job.id,
                     reply,
-                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}|Op::Navigate{..}|Op::BrowserOpen{..}|Op::BrowserSession{..}),
+                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}|Op::Navigate{..}|Op::BrowserOpen{..}|Op::BrowserSession{..})
+                        && !matches!(job.op, Op::BrowserSession {command:browser::SessionCommand::FollowLink{..},..}),
                 });
             },
             msg = socket.recv() => {
