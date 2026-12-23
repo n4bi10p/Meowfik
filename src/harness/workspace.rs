@@ -1,6 +1,7 @@
 mod search;
 
 use super::*;
+use fs2::FileExt;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, openat, renameat, unlinkat};
 use std::{
     fs::File,
@@ -168,15 +169,29 @@ impl Root {
         Ok(())
     }
 
-    pub fn require_git_directory(&self) -> Result<()> {
-        openat(
+    pub fn git_directory(&self) -> Result<File> {
+        Ok(openat(
             &self.dir,
             ".git",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .context("Git inspection requires a workspace with its own .git directory")?;
-        Ok(())
+        .context("select a primary checkout or register the linked Git metadata explicitly")?
+        .into())
+    }
+
+    pub fn git_link(&self) -> Result<String> {
+        read(&self.dir, ".git").map(|(text, _)| text)
+    }
+
+    pub fn lock_worker(&self) -> Result<()> {
+        FileExt::try_lock_shared(&self.dir).context("workspace is being removed")
+    }
+
+    pub fn lock_cleanup(&self) -> Result<()> {
+        self.dir
+            .try_lock_exclusive()
+            .context("stop workers in this checkout before removing it")
     }
 
     pub fn instructions(&self) -> Result<String> {

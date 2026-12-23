@@ -41,6 +41,11 @@ pub enum Action {
     Revoke {
         device: String,
     },
+    /// Manage linked Git checkouts on this machine.
+    Worktree {
+        #[command(subcommand)]
+        action: worktree::Action,
+    },
     /// Share one directory until this process exits.
     Worker {
         #[arg(long)]
@@ -65,6 +70,9 @@ pub enum Action {
         /// Enable read-only Git status and diff in Bubblewrap.
         #[arg(long)]
         git_inspect: bool,
+        /// Grant read-only Git metadata for a linked checkout using this primary .git directory.
+        #[arg(long, requires = "git_inspect")]
+        git_common_dir: Option<PathBuf>,
         /// Path to a JSON argv array for a single approval-gated check.
         #[arg(long)]
         check_config: Option<PathBuf>,
@@ -501,6 +509,7 @@ pub async fn run(action: Action) -> Result<()> {
         Action::Backup { out } => backup::create(&home, &out)?,
         Action::Restore { from } => backup::restore(&home, &from)?,
         Action::Revoke { device } => Db::open(&home)?.revoke(&device)?,
+        Action::Worktree { action } => worktree::run(action, &home).await?,
         Action::Worker {
             root,
             allow_edits,
@@ -510,6 +519,7 @@ pub async fn run(action: Action) -> Result<()> {
             search,
             browser_preview,
             git_inspect,
+            git_common_dir,
             check_config,
         } => {
             let client = client()?;
@@ -519,12 +529,23 @@ pub async fn run(action: Action) -> Result<()> {
             );
             store::private_state(&home)?;
             let root = workspace::Root::open(&root, allow_edits, &home)?;
+            root.lock_worker()?;
+            let linked = git_common_dir
+                .as_deref()
+                .map(|common| {
+                    ensure!(
+                        !path.canonicalize()?.starts_with(common.canonicalize()?),
+                        "credential inside shared Git metadata"
+                    );
+                    worktree::LinkedGit::open(&root, common, &home)
+                })
+                .transpose()?;
             let browser = browser_preview
                 .as_deref()
                 .map(|file| browser::Browser::open(file, &root, &home, &path))
                 .transpose()?;
             let journal = receipts::Journal::open(&home, hash(&client.token), checkpoints)?;
-            let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config).await?;
+            let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config, linked).await?;
             return worker_client::Runtime::new(
                 root,
                 journal,

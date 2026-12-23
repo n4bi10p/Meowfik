@@ -123,7 +123,7 @@ Copy the operation ID from a file receipt in the TUI or `meowfik log THREAD`. On
 
 ## Git and registered checks
 
-On a worker with Bubblewrap, `worker --git-inspect` adds `/git status`, `/git diff PATH` and `/git staged PATH`. Diffs take one visible, existing UTF-8 file and support a repository with its own `.git` directory. Use the disposable checkout you have authorized the agent to inspect.
+On a worker with Bubblewrap, `worker --git-inspect` adds `/git status`, `/git diff PATH` and `/git staged PATH`. Diffs take one visible, existing UTF-8 file. A linked checkout also needs a `--git-common-dir` grant pointing to the primary checkout's `.git` directory.
 
 Start the worker with `--search` for literal text search. Use `/search TODO` with that worker selected. It returns relative paths, line numbers and snippets. The scan skips hidden paths, symlinks, binary files and common generated directories. It caps scanning at 512 files and 4 MiB, returning up to 32 matches and indicating when it reaches a limit. The model can narrow a search to a subdirectory.
 
@@ -136,6 +136,22 @@ To register a repeatable test or lint command, write its literal argument vector
 Use `/check` from a thread with that worker selected. The operator reviews the command and isolation settings before each run. A failed check reports its exit status and output so the model can work from the failure. Models and project files cannot register a command or choose its arguments.
 
 Git and checks run in a Bubblewrap namespace with a read-only workspace and system tools, no host home, a cleared environment, no network, and a scratch directory limited to 64 MiB. The runner caps execution at ten seconds and captures up to 12 KiB per output stream. It uses `prlimit` for per-process CPU, virtual memory and file descriptor limits. Worker startup fails if the namespace probe fails. This is suited to short, self-contained checks with installed tooling and any needed dependencies already present. Avoid mounting private data inside the registered workspace.
+
+### Work in an isolated Git checkout
+
+On the worker host, choose a primary checkout and an existing parent directory for separate worktrees. The new checkout uses committed content from `HEAD`. Pass `--base REF` to choose a different local commit. The local worktree command accepts a primary repository without executable filter or include configuration. [Git worktree command reference](https://git-scm.com/docs/git-worktree).
+
+```sh
+meowfik worktree add feature --root /path/to/repo --under /path/to/worktrees
+meowfik worktree list --root /path/to/repo
+MEOWFIK_TOKEN_FILE=/path/to/feature-worker.token meowfik worker \
+  --root /path/to/worktrees/feature --allow-edits --git-inspect \
+  --git-common-dir /path/to/repo/.git
+```
+
+Use a separate worker credential and thread for the child checkout. Select that worker in the TUI with **Ctrl+W** and review edits there. Git inspection validates the linked checkout and mounts its authorized shared metadata read-only through Bubblewrap's `--ro-bind-fd`. Registered checks still receive the child checkout as their workspace.
+
+To clean up, stop the worker and other writers in that checkout, then run `meowfik worktree remove feature --root /path/to/repo --under /path/to/worktrees`. Removal requires a clean checkout, including untracked and ignored files. The `meowfik/feature` branch keeps its commits. You can also enroll a linked checkout created by T3 Code and use T3 Code's worktree controls for its lifecycle. [Git worktree options](https://git-scm.com/docs/git-worktree#_options).
 
 ## Network and trust
 
@@ -384,6 +400,6 @@ The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://m
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline coding smoke test started with 12,764 KiB RSS and peaked at 14,080 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a scheduled checkpoint and inbox acknowledgment with zero model requests, forking during a pending review, workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, an approved remote MCP result, a reviewed search, and control handoff and same-origin navigation on a retained public page. The ARM64 release binary was 12,022,576 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline coding smoke test started with 12,832 KiB RSS and peaked at 14,432 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a reviewed worktree edit and diff, a scheduled checkpoint and inbox acknowledgment with zero model requests, forking during a pending review, workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, an approved remote MCP result, a reviewed search, and control handoff and same-origin navigation on a retained public page. The ARM64 release binary was 12,178,608 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

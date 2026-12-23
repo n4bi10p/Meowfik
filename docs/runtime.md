@@ -93,6 +93,8 @@ The [profile and memory contract](memory.md) specifies file ownership, confirmat
 
 ## Autonomy and integrations
 
+An operator can create a separate Git checkout on the worker host, enroll it as a worker and run an independent thread there. The worker keeps a shared directory lease. Cleanup requires an exclusive lease, a clean checkout and the expected branch. The branch survives cleanup. This follows Agent Orchestrator's clean-only removal approach. [Agent Orchestrator worktree commands](https://github.com/OrchestratorInc/agent-orchestrator/blob/55f4de574c1727ab5145344aacfeadc7608a9f66/backend/internal/adapters/workspace/gitworktree/commands.go#L55).
+
 | Capability | First useful version | Boundary |
 |---|---|---|
 | Plan, supervised, auto-edit, auto, full access | Expose only modes actually supported by the worker. Plan uses approved read tools. Supervised asks before mutations. Auto-edit covers selected project patches. | Full access remains bounded by the configured service account, workspace and worker policy. No model-controlled elevation. |

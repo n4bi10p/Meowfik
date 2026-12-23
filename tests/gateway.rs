@@ -46,6 +46,176 @@ fn output(c: &mut Command) -> Value {
 }
 
 #[test]
+fn linked_worktree_worker_edits_and_inspects_its_own_checkout() {
+    let state = tempfile::tempdir().unwrap();
+    let projects = tempfile::Builder::new()
+        .prefix("worktree-fixture-")
+        .tempdir()
+        .unwrap();
+    let root = projects.path().join("parent");
+    let under = projects.path().join("children");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&under).unwrap();
+    let git = |directory: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(directory)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&root, &["init", "-b", "main"]);
+    std::fs::write(root.join("doc"), "committed baseline\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+    git(&root, &["add", "doc", ".gitignore"]);
+    git(&root, &["commit", "-m", "Initial fixture"]);
+    std::fs::write(root.join("doc"), "parent uncommitted\n").unwrap();
+    std::fs::write(root.join("unrelated"), "keep forever\n").unwrap();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("home"), &url);
+    let worktree = |action| {
+        let mut cli = cli();
+        cli.args(["worktree", action, "task", "--root"])
+            .arg(&root)
+            .arg("--under")
+            .arg(&under);
+        cli
+    };
+    git(
+        &root,
+        &["config", "filter.fixture.smudge", "/usr/bin/false"],
+    );
+    let denied = worktree("add").output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("filter, include"));
+    assert!(!under.join("task").exists());
+    git(&root, &["config", "--unset", "filter.fixture.smudge"]);
+    let created = output(&mut worktree("add"));
+    assert_eq!(created["branch"], "meowfik/task");
+    assert_eq!(output(&mut worktree("add")), created);
+    let child = under.join("task");
+    assert_eq!(
+        std::fs::read_to_string(child.join("doc")).unwrap(),
+        "committed baseline\n"
+    );
+    assert!(!child.join("unrelated").exists());
+
+    let _gateway = launch(cli().args([
+        "serve",
+        "--provider",
+        "offline",
+        "--port",
+        &port.to_string(),
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker.token");
+    let worker = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let id = worker["device"].as_str().unwrap();
+    let wrong = cli()
+        .env("MEOWFIK_TOKEN_FILE", &token)
+        .args(["worker", "--git-inspect", "--root"])
+        .arg(&child)
+        .arg("--git-common-dir")
+        .arg(child.join(".git"))
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    let worker = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", &token)
+            .args(["worker", "--allow-edits", "--git-inspect", "--root"])
+            .arg(&child)
+            .arg("--git-common-dir")
+            .arg(root.join(".git")),
+    );
+    wait(|| {
+        output(cli().arg("workers"))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|worker| worker["device"] == id && worker["git"] == true)
+    });
+    let status = || chat(cli().args(["chat", "--thread", "child", "--worker", id, "/git status"]));
+    assert!(status().contains("## meowfik/task"));
+    let denied = worktree("remove").output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("stop workers"));
+
+    let edit = output(cli().args([
+        "chat",
+        "--thread",
+        "child",
+        "--worker",
+        id,
+        "--detach",
+        r#"/replace {"path":"doc","old":"committed baseline","new":"child result"}"#,
+    ]));
+    let mut approval = None;
+    wait(|| {
+        approval = output(cli().args(["log", "child"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["run"] == edit["run"] && e["kind"] == "approval")
+            .map(|e| e["data"]["id"].as_str().unwrap().to_owned());
+        approval.is_some()
+    });
+    output(cli().args(["approve", &approval.unwrap()]));
+    wait(|| {
+        std::fs::read_to_string(child.join("doc")).unwrap() == "child result\n"
+            && output(cli().arg("threads"))[0]["state"] == "completed"
+    });
+    let diff = chat(cli().args(["chat", "--thread", "child", "--worker", id, "/git diff doc"]));
+    assert!(diff.contains("+child result") && !diff.contains("parent uncommitted"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc")).unwrap(),
+        "parent uncommitted\n"
+    );
+    drop(worker);
+    assert!(!worktree("remove").output().unwrap().status.success());
+    git(&child, &["add", "doc"]);
+    git(&child, &["commit", "-m", "Preserve child result"]);
+    let child_head = git(&child, &["rev-parse", "HEAD"]);
+    std::fs::write(child.join("ignored.log"), "could contain work").unwrap();
+    assert!(!worktree("remove").output().unwrap().status.success());
+    std::fs::remove_file(child.join("ignored.log")).unwrap();
+    assert_eq!(
+        output(&mut worktree("remove"))["retained_branch"],
+        "meowfik/task"
+    );
+    assert!(!child.exists());
+    assert_eq!(git(&root, &["rev-parse", "meowfik/task"]), child_head);
+    assert_eq!(
+        std::fs::read_to_string(root.join("unrelated")).unwrap(),
+        "keep forever\n"
+    );
+}
+
+#[test]
 fn scheduled_goal_review_delivers_once_to_its_owner_and_pauses_on_restore() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");

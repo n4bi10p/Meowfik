@@ -17,11 +17,17 @@ pub struct Check {
 
 pub struct Sandbox {
     git: bool,
+    linked: Option<worktree::LinkedGit>,
     check: Option<Check>,
 }
 
 impl Sandbox {
-    pub async fn open(root: &workspace::Root, git: bool, config: Option<PathBuf>) -> Result<Self> {
+    pub async fn open(
+        root: &workspace::Root,
+        git: bool,
+        config: Option<PathBuf>,
+        linked: Option<worktree::LinkedGit>,
+    ) -> Result<Self> {
         let check = config
             .map(|path| {
                 let path = path.canonicalize()?;
@@ -46,9 +52,9 @@ impl Sandbox {
                 Ok::<_, anyhow::Error>(Check { argv })
             })
             .transpose()?;
-        let sandbox = Self { git, check };
+        let sandbox = Self { git, check, linked };
         if sandbox.git || sandbox.check.is_some() {
-            let probe = run(root, &["/usr/bin/true"])
+            let probe = run(root, &["/usr/bin/true"], sandbox.linked.as_ref())
                 .await
                 .context("start Bubblewrap sandbox")?;
             ensure!(
@@ -71,7 +77,13 @@ impl Sandbox {
         match op {
             Op::GitStatus | Op::GitDiff { .. } => {
                 ensure!(self.git, "worker has no Git inspection grant");
-                root.require_git_directory()?;
+                let git_dir = if let Some(linked) = &self.linked {
+                    linked.check(root)?;
+                    linked.git_dir()
+                } else {
+                    root.git_directory()?;
+                    "--git-dir=.git".into()
+                };
                 let mut argv = vec![
                     "/usr/bin/git",
                     "--no-pager",
@@ -80,7 +92,7 @@ impl Sandbox {
                     "core.fsmonitor=false",
                     "-c",
                     "core.hooksPath=/dev/null",
-                    "--git-dir=.git",
+                    &git_dir,
                     "--work-tree=.",
                 ];
                 match op {
@@ -106,7 +118,7 @@ impl Sandbox {
                     }
                     _ => unreachable!(),
                 }
-                let output = run(root, &argv).await?;
+                let output = run(root, &argv, self.linked.as_ref()).await?;
                 ensure!(
                     output.status.success(),
                     "Git inspection failed: {}",
@@ -135,7 +147,7 @@ impl Sandbox {
                     "check arguments changed since review"
                 );
                 let argv = check.argv.iter().map(String::as_str).collect::<Vec<_>>();
-                let output = run(root, &argv).await?;
+                let output = run(root, &argv, None).await?;
                 Ok(format!(
                     "Check {}\n{}{}",
                     output.status, output.stdout, output.stderr
@@ -162,7 +174,11 @@ async fn read_output(pipe: impl AsyncRead + Unpin) -> Result<String> {
     Ok(clean(&String::from_utf8_lossy(&bytes)))
 }
 
-async fn run(root: &workspace::Root, argv: &[&str]) -> Result<Output> {
+async fn run(
+    root: &workspace::Root,
+    argv: &[&str],
+    linked: Option<&worktree::LinkedGit>,
+) -> Result<Output> {
     let mut command = Command::new("/usr/bin/bwrap");
     command
         .current_dir(root.descriptor_path())
@@ -188,6 +204,12 @@ async fn run(root: &workspace::Root, argv: &[&str]) -> Result<Output> {
         // Most current systems link these into /usr. Bind the resolved directory
         // for systems with a separate loader directory.
         command.args(["--ro-bind-try", directory, directory]);
+    }
+    if let Some(linked) = linked {
+        // Pass only the directory the operator opened, even if its pathname is replaced.
+        command
+            .stdin(Stdio::from(linked.common_fd()?))
+            .args(["--ro-bind-fd", "0", "/git-common"]);
     }
     command
         .args([
@@ -295,7 +317,7 @@ mod tests {
             std::fs::read_link("/proc/self/ns/net")?
         ]);
         std::fs::write(&config, argv.to_string())?;
-        let sandbox = match Sandbox::open(&root, false, Some(config)).await {
+        let sandbox = match Sandbox::open(&root, false, Some(config), None).await {
             Ok(sandbox) => sandbox,
             Err(error) => {
                 assert!(error.to_string().contains("Bubblewrap"));

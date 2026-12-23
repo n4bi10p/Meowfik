@@ -18,6 +18,7 @@ mod web_fetch;
 mod web_search;
 mod worker_client;
 mod workspace;
+mod worktree;
 use anyhow::{Context, Result, bail, ensure};
 pub use client::{Action, run};
 use serde::{Deserialize, Serialize};
