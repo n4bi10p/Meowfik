@@ -69,7 +69,7 @@ impl Runtime {
             .is_some_and(browser::Browser::public_enabled);
         let worktrees = self.worktrees.is_some();
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}&browser_frames={public}&browser_scroll={public}&worktrees={worktrees}&delegation_parent={worktrees}&linked_checkout={checkout}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}&browser_frames={public}&browser_scroll={public}&worktrees={worktrees}&worktree_merge={worktrees}&delegation_parent={worktrees}&linked_checkout={checkout}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
@@ -247,7 +247,8 @@ impl Runtime {
                 Op::WorktreeList
                 | Op::WorktreePreview { .. }
                 | Op::WorktreeCreate { .. }
-                | Op::WorktreeResolve { .. } => {
+                | Op::WorktreeResolve { .. }
+                | Op::WorktreeMerge { .. } => {
                     let task = async {
                         let enrollment = self
                             .worktrees

@@ -10,12 +10,15 @@ pub(in crate::harness) struct ChildEdit {
     pub path: String,
     pub base: String,
     pub target: String,
+    pub first_operation: String,
+    pub first_target: String,
 }
 
 pub(in crate::harness) struct ChildIntegration {
     pub worker: String,
     pub scope: String,
     pub branch: String,
+    pub launch_commit: String,
     pub files: Vec<ChildEdit>,
 }
 
@@ -175,9 +178,10 @@ impl Db {
         workspace: &str,
     ) -> Result<ChildIntegration> {
         self.with(|db| {
-            let (worker, scope, branch): (String, String, String) = db
+            let (worker, scope, branch, launch_commit): (String, String, String, String) = db
                 .query_row(
-                    "SELECT source.worker, sw.workspace, json_extract(launch.data,'$.branch')
+                    "SELECT source.worker, sw.workspace, json_extract(launch.data,'$.branch'),
+                        json_extract(launch.data,'$.commit')
                  FROM child_runs link
                  JOIN runs source ON source.id=link.run
                  JOIN runs parent ON parent.id=link.parent
@@ -193,7 +197,7 @@ impl Db {
                    AND cw.workspace=?4 AND pw.workspace=cw.workspace
                    AND sw.workspace<>cw.workspace",
                     params![run, child, primary, workspace],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .context(
                     "select the original parent thread and primary worker of a completed child run",
@@ -208,7 +212,7 @@ impl Db {
             );
             // Patch receipts use the approval ID, with a suffix for each file after the first.
             let mut receipts = db.prepare(
-                "SELECT f.path,f.sha256,f.received,f.worker,
+                "SELECT f.path,f.sha256,f.received,f.worker,f.operation,
                    (SELECT json_extract(file.value,'$.base')
                     FROM events e, json_each(e.data,'$.files') file
                     WHERE e.run=f.run AND e.kind='approval'
@@ -224,14 +228,15 @@ impl Db {
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })?;
             let digest =
                 |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
             let mut files = std::collections::BTreeMap::<String, ChildEdit>::new();
             for row in rows {
-                let (path, target, received, actor, base) = row?;
+                let (path, target, received, actor, operation, base) = row?;
                 let base = base
                     .filter(|base| digest(base))
                     .context("child edit is missing its reviewed base")?;
@@ -247,7 +252,16 @@ impl Db {
                     );
                     previous.target = target;
                 } else {
-                    files.insert(path.clone(), ChildEdit { path, base, target });
+                    files.insert(
+                        path.clone(),
+                        ChildEdit {
+                            path,
+                            base,
+                            first_target: target.clone(),
+                            target,
+                            first_operation: operation,
+                        },
+                    );
                 }
             }
             let files = files
@@ -258,6 +272,7 @@ impl Db {
                 worker,
                 scope,
                 branch,
+                launch_commit,
                 files,
             })
         })

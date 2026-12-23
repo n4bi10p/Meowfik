@@ -36,6 +36,7 @@ pub struct Worker {
     pub browser_frames: bool,
     pub browser_scroll: bool,
     pub worktrees: bool,
+    pub worktree_merge: bool,
     pub delegation_parent: bool,
     workspace: Option<String>,
     linked_checkout: Option<String>,
@@ -68,6 +69,7 @@ impl Worker {
                 | Op::WorktreePreview { .. }
                 | Op::WorktreeCreate { .. }
                 | Op::WorktreeResolve { .. }
+                | Op::WorktreeMerge { .. }
         ) {
             Duration::from_secs(25)
         } else {
@@ -860,6 +862,8 @@ struct Grant {
     #[serde(default)]
     worktrees: bool,
     #[serde(default)]
+    worktree_merge: bool,
+    #[serde(default)]
     delegation_parent: bool,
     workspace: Option<String>,
     linked_checkout: Option<String>,
@@ -911,6 +915,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                     && grant.browser_frames
                     && grant.browser_scroll,
                 worktrees: grant.worktrees,
+                worktree_merge: grant.worktrees && grant.worktree_merge,
                 delegation_parent: grant.worktrees && grant.delegation_parent,
                 workspace: grant.workspace,
                 linked_checkout: grant.linked_checkout.filter(|_| grant.git),

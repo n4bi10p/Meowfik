@@ -1,7 +1,11 @@
 use super::*;
 use fs2::FileExt;
 use rustix::fs::{Mode, OFlags, openat};
-use std::{fs::File, os::unix::fs::MetadataExt, process::Stdio};
+use std::{
+    fs::File,
+    os::unix::fs::MetadataExt,
+    process::{ExitStatus, Stdio},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -61,6 +65,25 @@ pub struct Target {
     pub commit: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeInput {
+    pub path: String,
+    pub commit: String,
+    pub base_sha256: String,
+    pub primary_sha256: String,
+    pub contents: String,
+    pub checkpoint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum MergeResult {
+    Merged { contents: String },
+    Conflict,
+    BaseUnavailable,
+}
+
 impl Target {
     pub fn validate(&self, scope: &str) -> Result<()> {
         path_text(&self.path)?;
@@ -68,7 +91,7 @@ impl Target {
             self.path.is_absolute()
                 && workspace_scope(&self.path) == scope
                 && self.branch.strip_prefix("meowfik/").is_some_and(valid)
-                && is_commit(&self.commit),
+                && is_object_id(&self.commit),
             "invalid delegated worktree target"
         );
         Ok(())
@@ -121,7 +144,7 @@ async fn review_create(
             && plan.branch == format!("meowfik/{name}")
             && plan.path.is_absolute()
             && plan.path.file_name().is_some_and(|part| part == name)
-            && is_commit(&plan.commit),
+            && is_object_id(&plan.commit),
         "worktree plan does not match the request"
     );
     let path = path_text(&plan.path)?.to_owned();
@@ -246,7 +269,7 @@ impl Enrollment {
                 ensure!(
                     plan.path == destination(&self.repo_path, &self.parent_path, &plan.name)?
                         && plan.branch == format!("meowfik/{}", plan.name)
-                        && is_commit(&plan.commit),
+                        && is_object_id(&plan.commit),
                     "worktree plan does not match this enrollment"
                 );
                 require_absent(&plan.path)?;
@@ -285,9 +308,109 @@ impl Enrollment {
                 target.validate(scope)?;
                 Ok(serde_json::to_string(&target)?)
             }
+            Op::WorktreeMerge { input } => {
+                vet_config(&repo).await?;
+                let result = self.merge_preview(root, &repo, input).await?;
+                Ok(serde_json::to_string(&result)?)
+            }
             _ => bail!("invalid worktree operation"),
         }
     }
+
+    async fn merge_preview(
+        &self,
+        root: &workspace::Root,
+        repo: &Path,
+        input: &MergeInput,
+    ) -> Result<MergeResult> {
+        ensure!(is_object_id(&input.commit), "invalid child launch commit");
+        let primary = root.handle(Op::Read {
+            path: input.path.clone(),
+        })?;
+        ensure!(
+            hash(&primary) == input.primary_sha256,
+            "primary file changed during merge preview"
+        );
+        let committed;
+        let base = if let Some(checkpoint) = &input.checkpoint {
+            checkpoint.as_str()
+        } else {
+            committed = approved_blob(repo, input).await?;
+            let Some(contents) = committed.as_deref() else {
+                return Ok(MergeResult::BaseUnavailable);
+            };
+            contents
+        };
+        ensure!(
+            hash(base) == input.base_sha256,
+            "merge base does not match the approved child version"
+        );
+        ensure!(
+            [&primary, base, &input.contents]
+                .iter()
+                .all(|data| { data.len() <= workspace::LIMIT && clean(data) == *data }),
+            "merge preview requires bounded text that can be displayed safely"
+        );
+        let scratch = tempfile::tempdir_in(&self.home)?;
+        for (name, data) in [
+            ("primary", primary.as_str()),
+            ("base", base),
+            ("child", input.contents.as_str()),
+        ] {
+            std::fs::write(scratch.path().join(name), data)?;
+        }
+        let (status, out, _) = git_output(
+            scratch.path(),
+            &[
+                "merge-file",
+                "--stdout",
+                "--quiet",
+                "--",
+                "primary",
+                "base",
+                "child",
+            ],
+        )
+        .await?;
+        if status.code().is_some_and(|code| (1..=127).contains(&code)) {
+            return Ok(MergeResult::Conflict);
+        }
+        ensure!(status.success(), "Git could not prepare the merge preview");
+        let contents = String::from_utf8(out).context("Git returned non-UTF-8 merge output")?;
+        ensure!(
+            contents.len() <= workspace::LIMIT,
+            "merged file exceeds the workspace text limit"
+        );
+        Ok(MergeResult::Merged { contents })
+    }
+}
+
+async fn approved_blob(repo: &Path, input: &MergeInput) -> Result<Option<String>> {
+    let raw = git(
+        repo,
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "--full-tree",
+            "-z",
+            &input.commit,
+            "--",
+            &input.path,
+        ],
+    )
+    .await?;
+    let Some((header, path)) = raw.strip_suffix('\0').and_then(|row| row.split_once('\t')) else {
+        return Ok(None);
+    };
+    let fields: Vec<_> = header.split_whitespace().collect();
+    let ["100644" | "100755", "blob", oid] = fields.as_slice() else {
+        return Ok(None);
+    };
+    if path != input.path || !is_object_id(oid) {
+        return Ok(None);
+    }
+    let blob = git(repo, &["cat-file", "blob", oid]).await?;
+    Ok((hash(&blob) == input.base_sha256).then_some(blob))
 }
 
 fn checkout_scope(common: &File, root: &workspace::Root) -> Result<String> {
@@ -521,8 +644,8 @@ fn require_absent(path: &Path) -> Result<()> {
     }
 }
 
-fn is_commit(commit: &str) -> bool {
-    matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+fn is_object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 async fn resolve_commit(repo: &Path, base: &str) -> Result<String> {
@@ -533,7 +656,7 @@ async fn resolve_commit(repo: &Path, base: &str) -> Result<String> {
     let rev = format!("{base}^{{commit}}");
     let oid = git(repo, &["rev-parse", "--verify", "--end-of-options", &rev]).await?;
     let commit = oid.trim_end_matches('\n');
-    ensure!(is_commit(commit), "Git did not resolve a commit");
+    ensure!(is_object_id(commit), "Git did not resolve a commit");
     Ok(commit.into())
 }
 
@@ -660,6 +783,16 @@ async fn entries(repo: &Path) -> Result<Vec<Entry>> {
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<String> {
+    let (status, out, err) = git_output(root, args).await?;
+    ensure!(
+        status.success(),
+        "Git worktree operation failed: {}",
+        clean(String::from_utf8_lossy(&err).trim())
+    );
+    String::from_utf8(out).context("Git returned non-UTF-8 worktree data")
+}
+
+async fn git_output(root: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut command = Command::new("/usr/bin/git");
     let mut child = command
         .current_dir(root)
@@ -695,7 +828,7 @@ async fn git(root: &Path, args: &[&str]) -> Result<String> {
         .spawn()?;
     let stdout = child.stdout.take().context("Git stdout")?;
     let stderr = child.stderr.take().context("Git stderr")?;
-    let (status, out, err) = timeout(Duration::from_secs(30), async {
+    timeout(Duration::from_secs(30), async {
         tokio::try_join!(
             async { Ok::<_, anyhow::Error>(child.wait().await?) },
             read_output(stdout),
@@ -703,13 +836,7 @@ async fn git(root: &Path, args: &[&str]) -> Result<String> {
         )
     })
     .await
-    .context("Git worktree operation timed out; inspect the checkout before retrying")??;
-    ensure!(
-        status.success(),
-        "Git worktree operation failed: {}",
-        clean(String::from_utf8_lossy(&err).trim())
-    );
-    String::from_utf8(out).context("Git returned non-UTF-8 worktree data")
+    .context("Git worktree operation timed out; inspect the checkout before retrying")?
 }
 
 async fn read_output(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>> {

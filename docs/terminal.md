@@ -175,7 +175,9 @@ In the completed parent thread, select the original primary worker and enter the
 meowfik chat --thread PARENT_THREAD --worker PRIMARY_WORKER '/integrate CHILD_RUN'
 ```
 
-Meowfik checks the child checkout and the receipts for up to four edited text files. It captures the exact confirmed content and offers a fresh diff review. A primary file is eligible when its bytes match the first approved child base. A file that already matches the final result is skipped. A divergent file stops the whole proposal before approval. After approval, Meowfik checks all destination versions again before writing and records one receipt per file. The reviewed patch applies to the primary working tree. Both branches and their commit history remain available for manual integration when files conflict.
+Meowfik checks the child checkout and the receipts for up to four edited text files. For a divergent primary file, the primary worker previews a three-way merge using the exact approved child base. It can recover that base from the launch commit or a retained checkpoint on a child enrolled with `--checkpoints`. Restart an older primary worker with the updated binary to enable merge previews. [Git merge-file](https://git-scm.com/docs/git-merge-file).
+
+The review lists files that merged cleanly and shows the proposed patch against the current primary working tree. Files that already contain the confirmed changes are skipped. Overlapping edits or a missing approved base stop the whole proposal before approval. After approval, Meowfik checks all destination versions again before writing and records one receipt per file. Resolve conflicts in the original checkouts, then start a fresh review.
 
 ## Network and trust
 

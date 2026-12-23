@@ -165,7 +165,16 @@ pub(super) async fn integrate(
         );
         files.push((edit, contents));
     }
-    edits::integrate(&s.db, run, primary, child, files).await
+    edits::integrate(
+        &s.db,
+        run,
+        primary,
+        &source,
+        child,
+        &plan.launch_commit,
+        files,
+    )
+    .await
 }
 
 async fn resolve(primary: &Worker, scope: &str, checkout: &str) -> Result<worktree::Target> {

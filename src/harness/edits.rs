@@ -20,6 +20,7 @@ struct Prepared {
     sha256: String,
     diff: String,
     contents: String,
+    three_way: bool,
 }
 
 impl Prepared {
@@ -47,6 +48,7 @@ impl Prepared {
             sha256: hash(&contents),
             diff,
             contents,
+            three_way: false,
         })
     }
 }
@@ -87,7 +89,9 @@ pub(super) async fn integrate(
     db: &Db,
     run: &str,
     primary: &Worker,
+    source: &Worker,
     child: &str,
+    launch_commit: &str,
     files: Vec<(store::ChildEdit, String)>,
 ) -> Result<String> {
     let mut prepared = Vec::with_capacity(files.len());
@@ -103,21 +107,86 @@ pub(super) async fn integrate(
         if digest == edit.target {
             continue;
         }
-        if digest != edit.base {
-            conflicts.push(clean(&edit.path));
-            continue;
+        let three_way = digest != edit.base;
+        let merged = if !three_way {
+            contents
+        } else {
+            if !primary.worktree_merge {
+                conflicts.push(format!(
+                    "{} · primary worker needs a version with merge previews",
+                    clean(&edit.path)
+                ));
+                continue;
+            }
+            let checkpoint = child_checkpoint(source, &edit).await?;
+            let raw = primary
+                .call(Op::WorktreeMerge {
+                    input: worktree::MergeInput {
+                        path: edit.path.clone(),
+                        commit: launch_commit.into(),
+                        base_sha256: edit.base,
+                        primary_sha256: digest,
+                        contents,
+                        checkpoint,
+                    },
+                })
+                .await
+                .with_context(|| format!("could not prepare merge for {}", clean(&edit.path)))?;
+            match serde_json::from_str(&raw).context("invalid worker merge result")? {
+                worktree::MergeResult::Merged { contents } => contents,
+                worktree::MergeResult::Conflict => {
+                    conflicts.push(format!("{} · overlapping edits", clean(&edit.path)));
+                    continue;
+                }
+                worktree::MergeResult::BaseUnavailable => {
+                    conflicts.push(format!(
+                        "{} · approved base content is unavailable",
+                        clean(&edit.path)
+                    ));
+                    continue;
+                }
+            }
+        };
+        if current != merged {
+            let mut edit = Prepared::new(edit.path, current, merged)?;
+            edit.three_way = three_way;
+            prepared.push(edit);
         }
-        prepared.push(Prepared::new(edit.path, current, contents)?);
     }
     ensure!(
         conflicts.is_empty(),
-        "Integration stopped before review. These primary files differ from the approved child bases:\n{}",
+        "Integration stopped before review. Reconcile these files first:\n{}",
         conflicts.join("\n")
     );
     if prepared.is_empty() {
-        return Ok("The primary already matches the confirmed child edits.".into());
+        return Ok("The primary already contains the confirmed child edits.".into());
     }
     review(db, run, primary, prepared, Some(child)).await
+}
+
+async fn child_checkpoint(source: &Worker, edit: &store::ChildEdit) -> Result<Option<String>> {
+    if !source.checkpoints {
+        return Ok(None);
+    }
+    let Ok(raw) = source
+        .call(Op::Checkpoint {
+            operation: edit.first_operation.clone(),
+        })
+        .await
+    else {
+        return Ok(None);
+    };
+    let snapshot: receipts::Checkpoint =
+        serde_json::from_str(&raw).context("invalid child checkpoint")?;
+    ensure!(
+        snapshot.path == edit.path
+            && snapshot.after_sha256 == edit.first_target
+            && snapshot.before.len() <= workspace::LIMIT
+            && hash(&snapshot.before) == edit.base,
+        "checkpoint does not match the approved child base for {}",
+        clean(&edit.path)
+    );
+    Ok(Some(snapshot.before))
 }
 
 async fn review(
@@ -133,8 +202,18 @@ async fn review(
         .map(|edit| edit.diff.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    let merged: Vec<_> = prepared
+        .iter()
+        .filter(|edit| edit.three_way)
+        .map(|edit| edit.path.as_str())
+        .collect();
     if let Some(child) = child {
-        diff = format!("Apply confirmed edits from child {child}\n\n{diff}");
+        let merges = if merged.is_empty() {
+            String::new()
+        } else {
+            format!("\nThree-way merge · {}", merged.join(", "))
+        };
+        diff = format!("Apply confirmed edits from child {child}{merges}\n\n{diff}");
     }
     ensure!(
         diff.len() <= MAX_DIFF_BYTES,
@@ -155,6 +234,7 @@ async fn review(
     });
     if let Some(child) = child {
         request["child_run"] = json!(child);
+        request["three_way_files"] = json!(merged);
     }
     db.request(run, request)?;
 

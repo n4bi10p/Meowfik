@@ -61,6 +61,9 @@ pub enum Op {
         scope: String,
         checkout: String,
     },
+    WorktreeMerge {
+        input: worktree::MergeInput,
+    },
     CheckInfo,
     CheckRun {
         fingerprint: String,
