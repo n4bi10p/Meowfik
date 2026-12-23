@@ -34,7 +34,10 @@ fn help() -> Vec<Line<'static>> {
     for (group, commands) in [
         ("Conversation", "/fork /model /compare /cost"),
         ("Memory", "/remember /recall /memory /correct /forget"),
-        ("Background", "/goals /goal /schedule /inbox /delegate"),
+        (
+            "Background",
+            "/goals /goal /schedule /inbox /delegate /integrate",
+        ),
         (
             "Workspace",
             "/list /read /search /replace /patch /undo /git /check /worktree",

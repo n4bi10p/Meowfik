@@ -309,7 +309,7 @@ fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<Strin
     db.close_goal(run, thread, id, revision, verb == "archive")
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost · /compare LEFT RIGHT text|tool\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF] · /delegate CHILD_WORKER TASK\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost · /compare LEFT RIGHT text|tool\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF] · /delegate CHILD_WORKER TASK · /integrate CHILD_RUN\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -356,6 +356,15 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             }
             "/delegate" => {
                 return delegation::command(
+                    s,
+                    id,
+                    worker.context("select an enrolled primary worker")?,
+                    arg,
+                )
+                .await;
+            }
+            "/integrate" => {
+                return delegation::integrate(
                     s,
                     id,
                     worker.context("select an enrolled primary worker")?,

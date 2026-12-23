@@ -7,6 +7,7 @@ mod queue;
 pub mod schedules;
 mod scoped;
 pub use children::Child;
+pub(super) use children::ChildEdit;
 pub use goals::Goal;
 pub use models::ModelSelection;
 pub use queue::retire_restored;

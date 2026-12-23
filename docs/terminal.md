@@ -167,6 +167,16 @@ Review the child worker, exact checkout, branch, commit and task. After approval
 
 Each parent can launch one child with workspace tools from its linked worker. Both runs share the gateway's per-turn model request and output-token ceiling. Provisioning, provisioning approval and child launch are separate operator actions. A fresh approval is needed if a worker reconnects or the reviewed checkout changes before launch.
 
+### Integrate confirmed child edits
+
+In the completed parent thread, select the original primary worker and enter the `/integrate CHILD_RUN` command shown in the child report. The primary needs `--allow-edits` and `--worktree-parent`. Keep the linked worker online for the initial capture. In the CLI, use the same worker and thread with:
+
+```sh
+meowfik chat --thread PARENT_THREAD --worker PRIMARY_WORKER '/integrate CHILD_RUN'
+```
+
+Meowfik checks the child checkout and the receipts for up to four edited text files. It captures the exact confirmed content and offers a fresh diff review. A primary file is eligible when its bytes match the first approved child base. A file that already matches the final result is skipped. A divergent file stops the whole proposal before approval. After approval, Meowfik checks all destination versions again before writing and records one receipt per file. The reviewed patch applies to the primary working tree. Both branches and their commit history remain available for manual integration when files conflict.
+
 ## Network and trust
 
 Each device uses a separate 0600 token file. Set `MEOWFIK_TOKEN_FILE` on the client or worker. Issue credentials locally and deliver them over a protected channel outside the workspace. Operator devices can read all threads, submit work and decide approvals. Viewers can read all threads and workers can only receive jobs and return results. No per-project isolation exists between operators. The worker trusts the gateway to enforce approval. A compromised gateway can use any active worker grant.

@@ -6,6 +6,19 @@ pub struct Child {
     pub turn: Turn,
 }
 
+pub(in crate::harness) struct ChildEdit {
+    pub path: String,
+    pub base: String,
+    pub target: String,
+}
+
+pub(in crate::harness) struct ChildIntegration {
+    pub worker: String,
+    pub scope: String,
+    pub branch: String,
+    pub files: Vec<ChildEdit>,
+}
+
 pub(super) fn terminal(state: &str) -> bool {
     matches!(state, "completed" | "failed" | "cancelled" | "denied")
 }
@@ -151,6 +164,102 @@ impl Db {
                 params![run, phase], |row| row.get(0),
             )?;
             Ok(Some((phase, serde_json::from_str(&data)?)))
+        })
+    }
+
+    pub(in crate::harness) fn child_integration(
+        &self,
+        run: &str,
+        child: &str,
+        primary: &str,
+        workspace: &str,
+    ) -> Result<ChildIntegration> {
+        self.with(|db| {
+            let (worker, scope, branch): (String, String, String) = db
+                .query_row(
+                    "SELECT source.worker, sw.workspace, json_extract(launch.data,'$.branch')
+                 FROM child_runs link
+                 JOIN runs source ON source.id=link.run
+                 JOIN runs parent ON parent.id=link.parent
+                 JOIN runs current ON current.id=?1
+                 JOIN run_workspaces sw ON sw.run=source.id
+                 JOIN run_workspaces pw ON pw.run=parent.id
+                 JOIN run_workspaces cw ON cw.run=current.id
+                 JOIN events launch ON launch.run=parent.id AND launch.kind='child_started'
+                   AND json_extract(launch.data,'$.run')=source.id
+                 WHERE source.id=?2 AND source.phase='completed' AND parent.phase='completed'
+                   AND current.phase='running' AND current.thread=parent.thread
+                   AND current.worker=?3 AND parent.worker=current.worker
+                   AND cw.workspace=?4 AND pw.workspace=cw.workspace
+                   AND sw.workspace<>cw.workspace",
+                    params![run, child, primary, workspace],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .context(
+                    "select the original parent thread and primary worker of a completed child run",
+                )?;
+            ensure!(
+                worker_active(db, &worker)?,
+                "child worker grant is unavailable"
+            );
+            ensure!(
+                !checkout_busy(db, &scope, false)?,
+                "wait for the active run in the child checkout"
+            );
+            // Patch receipts use the approval ID, with a suffix for each file after the first.
+            let mut receipts = db.prepare(
+                "SELECT f.path,f.sha256,f.received,f.worker,
+                   (SELECT json_extract(file.value,'$.base')
+                    FROM events e, json_each(e.data,'$.files') file
+                    WHERE e.run=f.run AND e.kind='approval'
+                      AND f.operation = CASE file.key WHEN 0 THEN json_extract(e.data,'$.id')
+                          ELSE json_extract(e.data,'$.id') || '-' || file.key END
+                      AND json_extract(file.value,'$.path')=f.path
+                      AND json_extract(file.value,'$.target')=f.sha256)
+                 FROM file_effects f WHERE f.run=?1 ORDER BY f.rowid",
+            )?;
+            let rows = receipts.query_map([child], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            let digest =
+                |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
+            let mut files = std::collections::BTreeMap::<String, ChildEdit>::new();
+            for row in rows {
+                let (path, target, received, actor, base) = row?;
+                let base = base
+                    .filter(|base| digest(base))
+                    .context("child edit is missing its reviewed base")?;
+                ensure!(
+                    received && actor == worker && digest(&target),
+                    "child edit is missing a confirmed receipt"
+                );
+                if let Some(previous) = files.get_mut(&path) {
+                    ensure!(
+                        previous.target == base,
+                        "child file {} changed between approved edits",
+                        clean(&path)
+                    );
+                    previous.target = target;
+                } else {
+                    files.insert(path.clone(), ChildEdit { path, base, target });
+                }
+            }
+            let files = files
+                .into_values()
+                .filter(|edit| edit.base != edit.target)
+                .collect();
+            Ok(ChildIntegration {
+                worker,
+                scope,
+                branch,
+                files,
+            })
         })
     }
 }

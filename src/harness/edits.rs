@@ -3,7 +3,7 @@ use gateway::Worker;
 use std::collections::HashSet;
 use store::{Claim, EditIntent, edit_operation};
 
-const MAX_FILES: usize = 4;
+pub(super) const MAX_FILES: usize = 4;
 const MAX_DIFF_BYTES: usize = 96 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -80,16 +80,62 @@ pub async fn replace(
         let contents = before.replacen(&old, &new, 1);
         prepared.push(Prepared::new(path, before, contents)?);
     }
-    review(db, run, worker, prepared).await
+    review(db, run, worker, prepared, None).await
 }
 
-async fn review(db: &Db, run: &str, worker: &Worker, prepared: Vec<Prepared>) -> Result<String> {
+pub(super) async fn integrate(
+    db: &Db,
+    run: &str,
+    primary: &Worker,
+    child: &str,
+    files: Vec<(store::ChildEdit, String)>,
+) -> Result<String> {
+    let mut prepared = Vec::with_capacity(files.len());
+    let mut conflicts = Vec::new();
+    for (edit, contents) in files {
+        let current = primary
+            .call(Op::Read {
+                path: edit.path.clone(),
+            })
+            .await
+            .with_context(|| format!("could not verify primary file {}", clean(&edit.path)))?;
+        let digest = hash(&current);
+        if digest == edit.target {
+            continue;
+        }
+        if digest != edit.base {
+            conflicts.push(clean(&edit.path));
+            continue;
+        }
+        prepared.push(Prepared::new(edit.path, current, contents)?);
+    }
+    ensure!(
+        conflicts.is_empty(),
+        "Integration stopped before review. These primary files differ from the approved child bases:\n{}",
+        conflicts.join("\n")
+    );
+    if prepared.is_empty() {
+        return Ok("The primary already matches the confirmed child edits.".into());
+    }
+    review(db, run, primary, prepared, Some(child)).await
+}
+
+async fn review(
+    db: &Db,
+    run: &str,
+    worker: &Worker,
+    prepared: Vec<Prepared>,
+    child: Option<&str>,
+) -> Result<String> {
     let first = prepared.first().context("empty patch")?;
-    let diff = prepared
+    let mut diff = prepared
         .iter()
         .map(|edit| edit.diff.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    if let Some(child) = child {
+        diff = format!("Apply confirmed edits from child {child}\n\n{diff}");
+    }
     ensure!(
         diff.len() <= MAX_DIFF_BYTES,
         "patch is too large to review together"
@@ -104,9 +150,13 @@ async fn review(db: &Db, run: &str, worker: &Worker, prepared: Vec<Prepared>) ->
         .iter()
         .map(|edit| json!({"path":edit.path,"base":edit.expected,"target":edit.sha256}))
         .collect::<Vec<_>>();
-    db.request(run,json!({
+    let mut request = json!({
         "worker":worker.device,"path":path,"diff":diff,"files":files,"base":first.expected,"target":first.sha256,
-    }))?;
+    });
+    if let Some(child) = child {
+        request["child_run"] = json!(child);
+    }
+    db.request(run, request)?;
 
     let intents = prepared
         .iter()
@@ -120,7 +170,7 @@ async fn review(db: &Db, run: &str, worker: &Worker, prepared: Vec<Prepared>) ->
     }
     // Recheck every base before the first write. Each worker write also checks
     // its own base again, so changes racing the patch cannot be overwritten.
-    if count > 1 {
+    if count > 1 || child.is_some() {
         for edit in &prepared {
             let latest = worker
                 .call(Op::Read {
@@ -222,6 +272,7 @@ pub async fn undo(
         run,
         worker,
         vec![Prepared::new(effect.path, current, snapshot.before)?],
+        None,
     )
     .await
 }

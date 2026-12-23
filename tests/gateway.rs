@@ -1087,7 +1087,7 @@ fn remote_worktrees_require_enrollment_and_create_only_the_reviewed_commit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn parent_run_owns_cancellation_without_absorbing_child_approvals() {
+async fn parent_run_owns_child_approvals_and_integrates_confirmed_edits() {
     use axum::{Json, Router, routing::post};
     use std::sync::{
         Arc,
@@ -1109,9 +1109,17 @@ async fn parent_run_owns_cancellation_without_absorbing_child_approvals() {
                 assert!(last["content"].as_str().unwrap().contains("Updated doc"));
                 (json!({"content":"Reviewed fixture updated"}), "stop")
             } else {
-                assert!(matches!(last["content"].as_str().unwrap(), "Fix the fixture" | "Abandon the edit"));
+                let task = last["content"].as_str().unwrap();
+                let doc = json!({"path":"doc","old":"fixture before",
+                    "new":if task == "Try another fix" { "fixture alternative" } else { "fixture after" }});
+                let (name, args) = match task {
+                    "Fix the fixture" => ("patch", json!({"replacements":[doc,
+                        {"path":"side","old":"side before","new":"side after"}]})),
+                    "Abandon the edit" | "Try another fix" => ("replace", doc),
+                    _ => panic!("unexpected child task"),
+                };
                 (json!({"tool_calls":[{"index":0,"id":"child-write","function":{
-                    "name":"replace","arguments":"{\"path\":\"doc\",\"old\":\"fixture before\",\"new\":\"fixture after\"}"
+                    "name":name,"arguments":args.to_string()
                 }}]}), "tool_calls")
             };
             format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
@@ -1131,14 +1139,17 @@ async fn parent_run_owns_cancellation_without_absorbing_child_approvals() {
     let root = project.path().join("primary");
     let under = project.path().join("children");
     let checkout = under.join("task");
+    let alternative = under.join("alternative");
     std::fs::create_dir(&root).unwrap();
     std::fs::create_dir(&under).unwrap();
     git_fixture(&root, &["init", "-b", "main"]);
     std::fs::write(root.join("doc"), "fixture before\n").unwrap();
-    git_fixture(&root, &["add", "doc"]);
+    std::fs::write(root.join("side"), "side before\n").unwrap();
+    git_fixture(&root, &["add", "doc", "side"]);
     git_fixture(&root, &["commit", "-m", "Create fixture"]);
     let committed = git_fixture(&root, &["rev-parse", "HEAD"]);
     std::fs::write(root.join("doc"), "main work in progress\n").unwrap();
+    std::fs::write(root.join("notes"), "unrelated parent work\n").unwrap();
 
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -1150,6 +1161,13 @@ async fn parent_run_owns_cancellation_without_absorbing_child_approvals() {
     output(
         cli()
             .args(["worktree", "add", "task", "--root"])
+            .arg(&root)
+            .arg("--under")
+            .arg(&under),
+    );
+    output(
+        cli()
+            .args(["worktree", "add", "alternative", "--root"])
             .arg(&root)
             .arg("--under")
             .arg(&under),
@@ -1189,7 +1207,7 @@ async fn parent_run_owns_cancellation_without_absorbing_child_approvals() {
     let _primary = launch(
         cli()
             .env("MEOWFIK_TOKEN_FILE", token)
-            .args(["worker", "--root"])
+            .args(["worker", "--allow-edits", "--root"])
             .arg(&root)
             .arg("--worktree-parent")
             .arg(&under),
@@ -1210,10 +1228,19 @@ async fn parent_run_owns_cancellation_without_absorbing_child_approvals() {
             .args(["worker", "--root"])
             .arg(&checkout),
     );
+    let (alternative_worker, token) = pair("alternative.token");
+    let _alternative_worker = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--git-inspect", "--allow-edits", "--root"])
+            .arg(&alternative)
+            .arg("--git-common-dir")
+            .arg(root.join(".git")),
+    );
     wait(|| {
         let workers = output(cli().arg("workers"));
         let workers = workers.as_array().unwrap();
-        workers.len() == 3
+        workers.len() == 4
             && workers
                 .iter()
                 .any(|w| w["device"] == worker && w["linked_worktree"] == true)
@@ -1381,6 +1408,126 @@ async fn parent_run_owns_cancellation_without_absorbing_child_approvals() {
             .status
             .success()
     );
+    let alternative_parent = begin("alternative-parent", &alternative_worker, "Try another fix");
+    confirm(
+        "approve",
+        &event("alternative-parent", &alternative_parent, "approval"),
+    );
+    let second_child = event("alternative-parent", &alternative_parent, "child_started");
+    let (second_thread, second_run) = child_address(&second_child);
+    confirm("approve", &event(second_thread, second_run, "approval"));
+    event("alternative-parent", &alternative_parent, "completed");
+    assert_eq!(inference.load(Ordering::SeqCst), 5);
+    let integrate = |thread: &str, child: &str| {
+        output(cli().args([
+            "chat",
+            "--worker",
+            &primary,
+            "--thread",
+            thread,
+            "--detach",
+            &format!("/integrate {child}"),
+        ]))["run"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let fails_before_review = |thread, run, reason| {
+        let failure = event(thread, run, "failed");
+        assert!(failure.as_str().unwrap().contains(reason), "{failure}");
+        assert!(log(thread).as_array().unwrap().iter().all(|entry| {
+            entry["run"] != run || (entry["kind"] != "approval" && entry["kind"] != "receipt")
+        }));
+    };
+    let wrong_thread = integrate("wrong", run);
+    fails_before_review("wrong", &wrong_thread, "original parent thread");
+    let conflict = integrate("fix-parent", run);
+    fails_before_review("fix-parent", &conflict, "Integration stopped before review");
+    assert_eq!(
+        std::fs::read_to_string(root.join("side")).unwrap(),
+        "side before\n"
+    );
+    std::fs::write(root.join("doc"), "fixture before\n").unwrap();
+    std::fs::write(checkout.join("doc"), "unreviewed child edit\n").unwrap();
+    let drifted = integrate("fix-parent", run);
+    fails_before_review(
+        "fix-parent",
+        &drifted,
+        "changed since its last confirmed edit",
+    );
+    std::fs::write(checkout.join("doc"), "fixture after\n").unwrap();
+
+    let stale = integrate("fix-parent", run);
+    let approval = event("fix-parent", &stale, "approval");
+    assert_eq!(approval["child_run"], run);
+    assert_eq!(approval["files"].as_array().unwrap().len(), 2);
+    assert!(approval["diff"].as_str().unwrap().contains("+side after"));
+    std::fs::write(root.join("side"), "changed after review\n").unwrap();
+    confirm("approve", &approval);
+    assert!(
+        event("fix-parent", &stale, "failed")
+            .as_str()
+            .unwrap()
+            .contains("changed since review")
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc")).unwrap(),
+        "fixture before\n"
+    );
+    std::fs::write(root.join("side"), "side before\n").unwrap();
+    let applied = integrate("fix-parent", run);
+    confirm("approve", &event("fix-parent", &applied, "approval"));
+    event("fix-parent", &applied, "completed");
+    assert_eq!(
+        log("fix-parent")
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["run"] == applied && entry["kind"] == "receipt")
+            .count(),
+        2
+    );
+    let already = integrate("fix-parent", run);
+    assert_eq!(
+        event("fix-parent", &already, "completed"),
+        "The primary already matches the confirmed child edits."
+    );
+    std::fs::write(root.join("side"), "side before\n").unwrap();
+    let retry = integrate("fix-parent", run);
+    let retry_review = event("fix-parent", &retry, "approval");
+    assert_eq!(retry_review["files"].as_array().unwrap().len(), 1);
+    assert_eq!(retry_review["files"][0]["path"], "side");
+    confirm("approve", &retry_review);
+    event("fix-parent", &retry, "completed");
+    assert_eq!(event("fix-parent", &retry, "receipt")["path"], "side");
+    let second_conflict = integrate("alternative-parent", second_run);
+    fails_before_review(
+        "alternative-parent",
+        &second_conflict,
+        "Integration stopped before review",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc")).unwrap(),
+        "fixture after\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("side")).unwrap(),
+        "side after\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes")).unwrap(),
+        "unrelated parent work\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("doc")).unwrap(),
+        "fixture after\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(alternative.join("doc")).unwrap(),
+        "fixture alternative\n"
+    );
+    assert_eq!(git_fixture(&root, &["rev-parse", "HEAD"]), committed);
+    assert_eq!(inference.load(Ordering::SeqCst), 5);
     mock.abort();
 }
 

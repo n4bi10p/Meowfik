@@ -95,10 +95,77 @@ pub async fn command(s: &Server, run: &str, primary: &Worker, arguments: &str) -
                 json!({"run":child_run,"thread":thread,"state":phase,"writes":writes}),
             )?;
             ensure!(phase == "completed", "{report}");
-            return Ok(report);
+            return if writes.is_empty() {
+                Ok(report)
+            } else {
+                Ok(format!(
+                    "{report}\n\nReview changes with /integrate {child_run}"
+                ))
+            };
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+pub(super) async fn integrate(
+    s: &Server,
+    run: &str,
+    primary: &Worker,
+    child: &str,
+) -> Result<String> {
+    let child = child.trim();
+    ensure!(
+        uuid::Uuid::parse_str(child).is_ok(),
+        "use /integrate CHILD_RUN"
+    );
+    ensure!(
+        primary.delegation_parent && primary.edits,
+        "select an editable primary worker with --worktree-parent"
+    );
+    let workspace = primary
+        .registered_workspace()
+        .context("primary workspace is unavailable")?;
+    let plan =
+        s.db.child_integration(run, child, &primary.device, workspace)?;
+    if plan.files.is_empty() {
+        return Ok("This child has no net confirmed edits to integrate.".into());
+    }
+    ensure!(
+        plan.files.len() <= edits::MAX_FILES,
+        "automatic integration reviews up to {} files per child run",
+        edits::MAX_FILES
+    );
+    let source = s
+        .find_worker(&plan.worker)
+        .context("child worker is offline")?;
+    ensure!(
+        source.registered_workspace() == Some(plan.scope.as_str()),
+        "child worker workspace changed since launch"
+    );
+    let checkout = source
+        .linked_checkout()
+        .context("child worker needs its linked checkout grant")?;
+    let target = resolve(primary, &plan.scope, checkout).await?;
+    ensure!(
+        target.branch == plan.branch,
+        "child branch changed since launch"
+    );
+    let mut files = Vec::with_capacity(plan.files.len());
+    for edit in plan.files {
+        let contents = source
+            .call(Op::Read {
+                path: edit.path.clone(),
+            })
+            .await
+            .with_context(|| format!("could not verify child file {}", clean(&edit.path)))?;
+        ensure!(
+            hash(&contents) == edit.target,
+            "child file {} changed since its last confirmed edit",
+            clean(&edit.path)
+        );
+        files.push((edit, contents));
+    }
+    edits::integrate(&s.db, run, primary, child, files).await
 }
 
 async fn resolve(primary: &Worker, scope: &str, checkout: &str) -> Result<worktree::Target> {
