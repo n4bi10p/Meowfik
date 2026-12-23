@@ -195,6 +195,7 @@ impl Bridge {
         let request = self
             .client
             .submit(Turn {
+                model_revision: None,
                 thread: session.to_owned(),
                 id: uuid(),
                 text,

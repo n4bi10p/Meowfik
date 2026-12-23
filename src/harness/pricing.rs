@@ -36,7 +36,7 @@ pub fn summary(usage: &Value) -> String {
     lines.join("\n")
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
     input_token_ceiling: u32,

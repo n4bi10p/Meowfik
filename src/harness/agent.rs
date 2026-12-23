@@ -608,6 +608,10 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     let definitions =
         (!definitions.is_empty() && provider.config.tools_enabled).then(|| json!(definitions));
     let schemas = serde_json::to_vec(&definitions)?.len();
+    db.event(id, "inference_route", json!({
+        "model":provider.config.model,"profile":provider.config.profile,"provider":provider.config.kind,
+        "origin":provider.config.url.origin().ascii_serialization(),
+    }))?;
     let mut seen = HashSet::new();
     for step in 0..provider.config.max_steps {
         let trimmed = context::fit(
@@ -735,11 +739,8 @@ struct Completion {
     finish: String,
 }
 impl Provider {
-    pub fn new(config: providers::Config) -> Result<Self> {
-        Ok(Self {
-            client: http()?,
-            config,
-        })
+    pub fn new(config: providers::Config, client: reqwest::Client) -> Self {
+        Self { client, config }
     }
     async fn complete(
         &self,

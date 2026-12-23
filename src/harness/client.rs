@@ -16,6 +16,15 @@ pub enum Action {
     Providers,
     /// Show the model and limits of the connected gateway.
     ModelStatus,
+    /// Inspect or select the model profile for a thread and worker.
+    Model {
+        #[arg(long, global = true, default_value = "main")]
+        thread: String,
+        #[arg(long, global = true)]
+        worker: Option<String>,
+        #[command(subcommand)]
+        action: Option<ModelAction>,
+    },
     /// Show token usage, estimated costs and reservations for the current UTC day.
     Usage,
     /// Mint a device credential locally on the gateway host.
@@ -186,6 +195,13 @@ pub enum Action {
         #[arg(long)]
         worker: Option<String>,
     },
+}
+
+#[derive(clap::Subcommand)]
+pub enum ModelAction {
+    List,
+    Use { profile: String },
+    Reset,
 }
 
 #[derive(clap::Subcommand)]
@@ -390,6 +406,43 @@ impl Client {
     pub async fn session(&self) -> Result<Value> {
         self.request("session", None).await
     }
+    pub async fn models(
+        &self,
+        action: ModelAction,
+        target: model_routes::Target,
+    ) -> Result<model_routes::Catalog> {
+        ensure!(
+            valid(&target.thread) && target.worker.as_deref().is_none_or(valid),
+            "invalid thread or worker"
+        );
+        let result = match action {
+            ModelAction::List => {
+                let mut route = format!("models?thread={}", target.thread);
+                if let Some(worker) = target.worker {
+                    route.push_str(&format!("&worker={worker}"));
+                }
+                self.request(&route, None).await?
+            }
+            ModelAction::Use { profile } => {
+                ensure!(valid(&profile), "invalid inference profile name");
+                let change = model_routes::Change {
+                    target,
+                    profile: Some(profile),
+                };
+                self.request("models", Some(serde_json::to_value(change)?))
+                    .await?
+            }
+            ModelAction::Reset => {
+                let change = model_routes::Change {
+                    target,
+                    profile: None,
+                };
+                self.request("models", Some(serde_json::to_value(change)?))
+                    .await?
+            }
+        };
+        Ok(serde_json::from_value(result)?)
+    }
     pub async fn submit(&self, turn: Turn) -> Result<Value> {
         self.request("turns", Some(json!(turn))).await
     }
@@ -506,6 +559,18 @@ pub async fn run(action: Action) -> Result<()> {
         Action::Serve(config) => return gateway::serve(home, *config).await,
         Action::Providers => providers::Kind::catalog(),
         Action::ModelStatus => client()?.session().await?,
+        Action::Model {
+            thread,
+            worker,
+            action,
+        } => serde_json::to_value(
+            client()?
+                .models(
+                    action.unwrap_or(ModelAction::List),
+                    model_routes::Target { thread, worker },
+                )
+                .await?,
+        )?,
         Action::Usage => client()?.request("usage", None).await?,
         Action::Pair { role, out } => Db::open(&home)?.pair(&role, &out)?,
         Action::Devices => Db::open(&home)?.devices()?,
@@ -649,6 +714,7 @@ pub async fn run(action: Action) -> Result<()> {
                     thread: thread.clone(),
                     worker,
                     worker_scope: None,
+                    model_revision: None,
                     steer,
                     enqueue,
                     id: id.unwrap_or_else(uuid),

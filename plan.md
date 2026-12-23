@@ -6,6 +6,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Inference setup.** Built-in OpenRouter, OpenAI and DeepSeek presets accept a hidden key prompt or an existing credential. The custom adapter retains its environment configuration and accepts a full endpoint, model and request limits through CLI options. Named TOML profiles keep provider endpoints and credential sources together. See the [setup guide](docs/terminal.md#model-profile-and-skills).
 
+**Live profile switching.** The CLI and TUI select from operator-enrolled models for future turns in a thread and workspace. Active and queued work retains its accepted route. A stale selection requires review after restart, and the TUI preserves an unsent draft when another client changes its selected model.
+
 **Recovery and streaming.** Terminal subscriptions replay from a cursor, workers can reconnect without replaying jobs, and the original worker can confirm a lost file-edit receipt without repeating the write. Opt-in worker checkpoints support a reviewed rollback for a single confirmed edit.
 
 **Workspace checks.** The worker can offer bounded literal search. Git status and per-file diffs run in a read-only Bubblewrap namespace. A worker can register a fixed test command for explicit approval with the same isolation.

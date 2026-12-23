@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS child_runs (
  run TEXT PRIMARY KEY REFERENCES runs(id), parent TEXT NOT NULL UNIQUE REFERENCES runs(id));
 CREATE TABLE IF NOT EXISTS run_contexts (
  run TEXT PRIMARY KEY, scope TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS thread_inference (
+ thread TEXT NOT NULL, scope TEXT NOT NULL, profile TEXT NOT NULL, route TEXT NOT NULL,
+ PRIMARY KEY (thread,scope));
 CREATE TABLE IF NOT EXISTS thread_forks (
  thread TEXT PRIMARY KEY, source TEXT NOT NULL, basis TEXT NOT NULL, scope TEXT NOT NULL, requested_run TEXT);
 CREATE TABLE IF NOT EXISTS fork_turns (
@@ -65,4 +68,4 @@ CREATE TABLE IF NOT EXISTS inbox_notices (
  schedule TEXT NOT NULL, goal INTEGER NOT NULL, revision INTEGER NOT NULL,
  created_at INTEGER NOT NULL, read_at INTEGER, UNIQUE(owner,goal,revision));
 CREATE INDEX IF NOT EXISTS inbox_by_owner ON inbox_notices(owner,id);
-PRAGMA user_version=13;
+PRAGMA user_version=14;

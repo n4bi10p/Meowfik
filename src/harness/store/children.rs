@@ -117,7 +117,7 @@ impl Db {
             let run = uuid();
             let turn = Turn {
                 thread: format!("child-{run}"), id: run.clone(), text: text.into(),
-                worker: Some(worker.into()), worker_scope: Some(scope.into()), steer: None, enqueue: false,
+                worker: Some(worker.into()), worker_scope: Some(scope.into()), model_revision: None, steer: None, enqueue: false,
             };
             let digest = hash(&serde_json::to_string(&turn)?);
             db.execute(

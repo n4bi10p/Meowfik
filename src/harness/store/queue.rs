@@ -3,6 +3,7 @@ use super::*;
 pub struct QueuedTurn {
     pub run: String,
     pub device: String,
+    pub route: String,
     pub turn: Turn,
 }
 
@@ -75,31 +76,33 @@ pub(super) fn retire_device(db: &Connection, device: &str) -> Result<()> {
 }
 
 impl Db {
-    pub fn ready_queue(&self, route: &str) -> Result<Vec<QueuedTurn>> {
+    pub fn ready_queue(&self) -> Result<Vec<QueuedTurn>> {
         self.with(|db| {
             if !slot_available(db)? {
                 return Ok(Vec::new());
             }
             let mut stmt = db.prepare(
-                "SELECT r.id,r.device,r.thread,r.request,q.text,r.worker,w.workspace
+                "SELECT r.id,r.device,r.thread,r.request,q.text,r.worker,w.workspace,q.route
                  FROM queued_turns q JOIN runs r ON q.run=r.id
-                 LEFT JOIN run_workspaces w ON w.run=r.id WHERE q.route=?1
-                 AND NOT EXISTS(SELECT 1 FROM runs a WHERE a.thread=r.thread
+                 LEFT JOIN run_workspaces w ON w.run=r.id
+                 WHERE NOT EXISTS(SELECT 1 FROM runs a WHERE a.thread=r.thread
                                 AND a.phase NOT IN ('failed','completed','cancelled','denied','queued'))
                  AND NOT EXISTS(SELECT 1 FROM queued_turns older JOIN runs previous ON older.run=previous.id
                                 WHERE previous.thread=r.thread AND older.seq<q.seq)
                  ORDER BY q.seq",
             )?;
-            let rows = stmt.query_map([route], |row| {
+            let rows = stmt.query_map([], |row| {
                 Ok(QueuedTurn {
                     run: row.get(0)?,
                     device: row.get(1)?,
+                    route: row.get(7)?,
                     turn: Turn {
                         thread: row.get(2)?,
                         id: row.get(3)?,
                         text: row.get(4)?,
                         worker: row.get(5)?,
                         worker_scope: row.get(6)?,
+                        model_revision: None,
                         steer: None,
                         enqueue: false,
                     },

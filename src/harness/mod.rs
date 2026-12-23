@@ -9,6 +9,7 @@ mod edits;
 mod feed;
 mod gateway;
 mod mcp;
+mod model_routes;
 mod pricing;
 mod providers;
 mod receipts;
@@ -69,6 +70,8 @@ struct Turn {
     worker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     steer: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

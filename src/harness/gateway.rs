@@ -88,7 +88,7 @@ pub struct Server {
     pub db: Db,
     workers: Arc<Mutex<HashMap<String, Worker>>>,
     pub provider: Option<Arc<agent::Provider>>,
-    queue_route: Arc<str>,
+    models: Arc<model_routes::Registry>,
     schedules_wake: Option<Arc<Notify>>,
     pub profile: Arc<String>,
     pub skills: Arc<agent::Skills>,
@@ -110,11 +110,16 @@ impl Server {
     }
 
     pub fn usage(&self) -> Result<Value> {
-        let config = self.provider.as_ref().map(|p| &p.config);
         self.db.usage(
-            config.and_then(|c| c.daily_output_tokens),
-            config.and_then(|c| c.daily_spend_microusd),
+            self.models.daily_output_tokens,
+            self.models.daily_spend_microusd,
         )
+    }
+
+    fn on_route(&self, route: &model_routes::Route) -> Self {
+        let mut state = self.clone();
+        state.provider = route.provider.clone();
+        state
     }
 }
 type Api<T> = std::result::Result<T, (StatusCode, String)>;
@@ -166,6 +171,9 @@ pub struct ServeOptions {
     /// Run explicitly enrolled schedules for local goal reviews.
     #[arg(long)]
     run_schedules: bool,
+    /// Enroll a named model profile for selection in the CLI and TUI. Repeat to add more.
+    #[arg(long = "enable-inference-profile")]
+    enabled_profiles: Vec<String>,
     #[command(flatten)]
     inference: providers::Options,
     #[command(flatten)]
@@ -181,6 +189,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         web_origins,
         heartbeat_goals,
         run_schedules,
+        enabled_profiles,
         inference,
         search,
     } = config;
@@ -189,11 +198,8 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
     lock.try_lock_exclusive()
         .context("gateway already running")?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let provider = inference
-        .load()?
-        .map(agent::Provider::new)
-        .transpose()?
-        .map(Arc::new);
+    let models = Arc::new(model_routes::Registry::load(inference, enabled_profiles)?);
+    let provider = models.default().provider.clone();
     let profile = Arc::new(agent::profile(profile)?);
     let skills = Arc::new(agent::load_skills(skills)?);
     let mcp = if mcp.is_empty() {
@@ -231,13 +237,6 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         },
         home.display()
     );
-    let queue_route = provider.as_ref().map_or_else(
-        || "offline".into(),
-        |p| {
-            let c = &p.config;
-            hash(&json!([c.kind, c.profile, c.model, c.url.as_str(), c.key]).to_string())
-        },
-    );
     let schedules_wake = run_schedules.then(|| {
         let wake = Arc::new(Notify::new());
         tokio::spawn(run_goal_schedules(db.clone(), wake.clone()));
@@ -246,7 +245,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
     let server = Server {
         db,
         provider,
-        queue_route: queue_route.into(),
+        models,
         schedules_wake,
         profile,
         skills,
@@ -259,6 +258,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
     let app = Router::new()
         .route("/v1/health", get(|| async { Json(json!({"version":1})) }))
         .route("/v1/session", get(session))
+        .route("/v1/models", get(models_catalog).post(select_model))
         .route("/v1/usage", get(usage))
         .route("/v1/threads", get(threads))
         .route("/v1/threads/fork", post(fork))
@@ -388,12 +388,73 @@ async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
         "schedules_enabled": s.schedules_wake.is_some(),
         "provider": s.provider.as_ref().map(|p| p.config.kind),
         "inference_profile":s.provider.as_ref().and_then(|p|p.config.profile.as_deref()),
+        "model_selection": true,
         "max_steps": s.provider.as_ref().map(|p| p.config.max_steps),
         "context_bytes": s.provider.as_ref().map(|p| p.config.context_bytes),
-        "daily_output_tokens": s.provider.as_ref().and_then(|p| p.config.daily_output_tokens),
-        "daily_spend_microusd": s.provider.as_ref().and_then(|p| p.config.daily_spend_microusd),
+        "daily_output_tokens": s.models.daily_output_tokens,
+        "daily_spend_microusd": s.models.daily_spend_microusd,
         "model_tools": s.provider.as_ref().is_some_and(|p| p.config.tools_enabled),
     })))
+}
+
+fn model_workspace(s: &Server, target: &model_routes::Target) -> Result<Option<String>> {
+    ensure!(
+        valid(&target.thread) && target.worker.as_deref().is_none_or(valid),
+        "invalid thread or worker"
+    );
+    target
+        .worker
+        .as_deref()
+        .map(|id| {
+            s.find_worker(id)
+                .and_then(|worker| worker.registered_workspace().map(str::to_owned))
+                .context("select an online registered workspace for its model profile")
+        })
+        .transpose()
+}
+
+async fn models_catalog(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Query(target): Query<model_routes::Target>,
+) -> Api<Json<model_routes::Catalog>> {
+    auth(&s.db, &h, READ)?;
+    let workspace = model_workspace(&s, &target).map_err(bad)?;
+    let selected =
+        s.db.model_selection(&target, workspace.as_deref())
+            .map_err(bad)?;
+    Ok(Json(s.models.catalog(selected)))
+}
+
+async fn select_model(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Json(change): Json<model_routes::Change>,
+) -> Api<Json<model_routes::Catalog>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let workspace = model_workspace(&s, &change.target).map_err(bad)?;
+    let selected = change
+        .profile
+        .map(|profile| -> Result<_> {
+            let route = s
+                .models
+                .named(&profile)
+                .context("model profile is not enrolled on this gateway")?;
+            Ok(store::ModelSelection {
+                profile,
+                route: route.key.clone(),
+            })
+        })
+        .transpose()
+        .map_err(bad)?;
+    s.db.set_model_selection(
+        &user.id,
+        &change.target,
+        workspace.as_deref(),
+        selected.as_ref(),
+    )
+    .map_err(bad)?;
+    Ok(Json(s.models.catalog(selected)))
 }
 async fn usage(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;
@@ -444,12 +505,17 @@ async fn start(State(s): State<Server>, h: HeaderMap, Json(cmd): Json<Turn>) -> 
     let user = auth(&s.db, &h, &["operator"])?;
     let worker = s.worker_for(&cmd);
     let workspace = worker.as_ref().and_then(Worker::registered_workspace);
-    let (receipt, start_now) =
-        s.db.begin(&user.id, &cmd, workspace, &s.queue_route)
+    let (receipt, route) =
+        s.db.begin(&user.id, &cmd, workspace, &s.models)
             .map_err(bad)?;
-    if start_now {
+    if let Some(route) = route {
         let id = receipt["run"].as_str().unwrap().to_owned();
-        spawn_turn(s, id, user.id, cmd, worker);
+        let provider = s
+            .models
+            .route(&route)
+            .context("accepted model route is unavailable")
+            .map_err(bad)?;
+        spawn_turn(s.on_route(provider), id, user.id, cmd, worker);
     }
     Ok(Json(receipt))
 }
@@ -480,13 +546,22 @@ async fn dispatch_queue(s: Server) {
 }
 
 fn schedule_ready_turns(s: &Server) -> Result<()> {
-    for pending in s.db.ready_queue(&s.queue_route)? {
+    for pending in s.db.ready_queue()? {
+        let Some(route) = s.models.route(&pending.route) else {
+            continue;
+        };
         let worker = s.worker_for(&pending.turn);
         if pending.turn.worker.is_some() && worker.is_none() {
             continue;
         }
         if s.db.claim_queued(&pending)? {
-            spawn_turn(s.clone(), pending.run, pending.device, pending.turn, worker);
+            spawn_turn(
+                s.on_route(route),
+                pending.run,
+                pending.device,
+                pending.turn,
+                worker,
+            );
         }
     }
     Ok(())

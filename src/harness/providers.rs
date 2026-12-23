@@ -47,7 +47,7 @@ impl Kind {
     }
 }
 
-#[derive(clap::Args)]
+#[derive(clap::Args, Clone, Default)]
 pub struct Options {
     /// Read named inference settings from a trusted TOML file.
     #[arg(long, conflicts_with = "endpoint")]
@@ -91,6 +91,8 @@ pub struct Options {
     /// Omit stream_options for endpoints that do not support it.
     #[arg(long)]
     no_stream_usage: bool,
+    #[arg(skip)]
+    enrolled: bool,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +196,50 @@ pub struct Config {
 }
 
 impl Options {
+    pub fn load_enrolled(&self, names: Vec<String>) -> Result<Vec<Config>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unique = names.iter().collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            names.len() <= 8 && unique.len() == names.len() && names.iter().all(|name| valid(name)),
+            "enroll up to eight distinct inference profile names"
+        );
+        let file = self
+            .inference_config
+            .clone()
+            .or_else(|| std::env::var_os("MEOWFIK_INFERENCE_CONFIG").map(PathBuf::from))
+            .context("--enable-inference-profile requires an inference configuration")?;
+        ensure!(
+            self.provider != Some(Kind::Offline),
+            "offline mode cannot enroll hosted model profiles"
+        );
+        names
+            .into_iter()
+            .map(|name| {
+                let options = Self {
+                    inference_config: Some(file.clone()),
+                    inference_profile: Some(name.clone()),
+                    max_output_tokens: self.max_output_tokens,
+                    context_bytes: self.context_bytes,
+                    daily_output_tokens: self.daily_output_tokens,
+                    max_steps: self.max_steps,
+                    no_model_tools: self.no_model_tools,
+                    no_stream_usage: self.no_stream_usage,
+                    enrolled: true,
+                    ..Self::default()
+                };
+                options
+                    .resolve(
+                        |key| std::env::var(key).ok(),
+                        |_| bail!("enrolled profile needs its configured credential"),
+                    )
+                    .with_context(|| format!("enroll inference profile {name}"))?
+                    .context("enrolled profiles must select a hosted provider")
+            })
+            .collect()
+    }
+
     pub fn load(self) -> Result<Option<Config>> {
         self.resolve(
             |name| std::env::var(name).ok(),
@@ -233,6 +279,14 @@ impl Options {
                 "select a named profile or set a provider and endpoint directly"
             );
             let (name, profile) = read_profile(&file, profile_name)?;
+            ensure!(
+                !self.enrolled
+                    || profile.provider != Kind::Custom
+                    || profile.no_api_key
+                    || profile.key_env.is_some()
+                    || profile.key_file.is_some(),
+                "enrolled custom profiles require an explicit key_env, key_file or no_api_key"
+            );
             daily_spend_microusd = profile.daily_spend_microusd;
             pricing = profile.pricing;
             if let Some(price) = pricing {
@@ -382,6 +436,41 @@ impl Options {
             tools_enabled: !self.no_model_tools,
             stream_usage: !self.no_stream_usage,
         }))
+    }
+}
+
+impl Config {
+    pub fn legacy_route(&self) -> String {
+        hash(
+            &json!([
+                self.kind,
+                self.profile,
+                self.model,
+                self.url.as_str(),
+                self.key
+            ])
+            .to_string(),
+        )
+    }
+
+    pub fn route(&self) -> String {
+        format!(
+            "v2-{}",
+            hash(
+                &json!([
+                    self.legacy_route(),
+                    self.max_steps,
+                    self.max_output_tokens,
+                    self.context_bytes,
+                    self.daily_output_tokens,
+                    self.daily_spend_microusd,
+                    self.pricing,
+                    self.tools_enabled,
+                    self.stream_usage,
+                ])
+                .to_string()
+            )
+        )
     }
 }
 
@@ -657,6 +746,41 @@ no_stream_usage = true
                 .resolve(env, |_| panic!("unexpected key prompt"))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn enrolled_custom_profile_requires_an_explicit_credential_policy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("inference.toml");
+        let custom = r#"
+[profiles.lab]
+provider = "custom"
+endpoint = "http://127.0.0.1:8090/v1/chat/completions"
+model = "fixture-model"
+"#;
+        std::fs::write(&file, custom)?;
+        let filename = file.to_str().context("fixture file name")?;
+        let opts = options(&[
+            "--inference-config",
+            filename,
+            "--prompt-key",
+            "--no-model-tools",
+        ]);
+        let failure = opts
+            .load_enrolled(vec!["lab".into()])
+            .err()
+            .context("expected failure")?;
+        assert!(
+            format!("{failure:#}").contains("enrolled custom profiles require an explicit key_env")
+        );
+        std::fs::write(&file, format!("{custom}no_api_key = true\n"))?;
+        let config = opts
+            .load_enrolled(vec!["lab".into()])?
+            .pop()
+            .context("missing profile")?;
+        assert!(config.key.is_none());
+        assert!(!config.tools_enabled);
         Ok(())
     }
 }

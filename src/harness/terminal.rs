@@ -2,6 +2,7 @@ mod background;
 mod brand;
 mod editor;
 mod layout;
+mod models;
 mod picker;
 mod transcript;
 
@@ -45,6 +46,7 @@ struct View {
     legacy_gateway: bool,
     reconnecting: bool,
     model: Option<String>,
+    model_revision: Option<String>,
     usage: Option<(u64, u64)>,
     response: transcript::Response,
     picker: Option<Picker>,
@@ -68,6 +70,7 @@ struct PendingTurn {
     text: String,
     mode: ComposeMode,
     id: String,
+    model_revision: Option<String>,
 }
 
 impl View {
@@ -246,6 +249,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
     let model = session
         .get("model")
         .map(|m| clean(m.as_str().unwrap_or("Tools only")).replace(['\n', '\t'], " "));
+    let model_selection = session["model_selection"] == true;
     let mut term = ratatui::init();
     let result = async {
         crossterm::execute!(std::io::stdout(), EnableBracketedPaste)?;
@@ -254,6 +258,9 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             model: model.clone(),
             ..View::default()
         };
+        if model_selection {
+            models::refresh(&mut view, &client, &thread, worker.as_deref()).await;
+        }
         let mut dirty = true;
         let mut pending: Option<PendingTurn> = None;
         let mut drafts = HashMap::new();
@@ -265,7 +272,12 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                     Update::Disconnected => {
                         view.reconnecting = true;
                     }
-                    Update::Connected => view.reconnecting = false,
+                    Update::Connected => {
+                        if view.reconnecting && model_selection {
+                            models::refresh(&mut view, &client, &thread, worker.as_deref()).await;
+                        }
+                        view.reconnecting = false;
+                    }
                 }
                 dirty = true;
             }
@@ -313,6 +325,10 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                         if worker != choice.worker {
                             worker = choice.worker;
                             pending = None;
+                            if model_selection {
+                                models::refresh(&mut view, &client, &thread, worker.as_deref())
+                                    .await;
+                            }
                         }
                     } else if thread != choice.id {
                         match tokio::time::timeout(
@@ -354,6 +370,10 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                                     ..View::default()
                                 };
                                 view.editor.set(draft);
+                                if model_selection {
+                                    models::refresh(&mut view, &client, &thread, worker.as_deref())
+                                        .await;
+                                }
                             }
                             Ok(Err(error)) => view.notice = clean(&error.to_string()),
                             Err(_) => view.notice = "Could not subscribe to that thread".into(),
@@ -398,6 +418,25 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             } else {
                 ComposeMode::Send
             };
+            if matches!(mode, ComposeMode::Send | ComposeMode::Queue)
+                && let Some(command) = models::parse(&text)
+            {
+                let result = match command {
+                    Ok(command) => models::call(&client, &thread, worker.as_deref(), command).await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(catalog) => {
+                        view.local_status(&catalog.display());
+                        models::apply(&mut view, catalog);
+                        view.editor.set(String::new());
+                        view.mode = ComposeMode::Send;
+                        pending = None;
+                    }
+                    Err(error) => view.notice = clean(&error.to_string()),
+                }
+                continue;
+            }
             if mode == ComposeMode::Send
                 && let Some(command) = background::parse(&text, &thread)
             {
@@ -501,6 +540,19 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             let result = if let Some((verb, target)) = decision {
                 client.decide(&verb[1..], target).await
             } else {
+                let uses_model = model_selection
+                    && (model_routes::uses_model(&text) || mode == ComposeMode::Queue);
+                let retry = pending
+                    .as_ref()
+                    .is_some_and(|draft| draft.text == text && draft.mode == mode);
+                if uses_model && !retry && view.model_revision.is_none() {
+                    models::refresh(&mut view, &client, &thread, worker.as_deref()).await;
+                    if view.model_revision.is_none() {
+                        view.notice =
+                            "Select an available profile with /model before sending".into();
+                        continue;
+                    }
+                }
                 let request = pending
                     .take()
                     .filter(|draft| draft.text == text && draft.mode == mode)
@@ -508,14 +560,17 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                         text: text.clone(),
                         mode: mode.clone(),
                         id: uuid(),
+                        model_revision: view.model_revision.clone().filter(|_| uses_model),
                     });
                 let id = request.id.clone();
+                let model_revision = request.model_revision.clone();
                 pending = Some(request);
                 client
                     .submit(Turn {
                         thread: thread.clone(),
                         worker: worker.clone(),
                         worker_scope: None,
+                        model_revision,
                         enqueue: mode == ComposeMode::Queue,
                         steer: match mode {
                             ComposeMode::Steer(run) => Some(run),
@@ -536,7 +591,16 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                     view.scroll = 0;
                     view.notice.clear()
                 }
-                Err(e) => view.notice = clean(&e.to_string()),
+                Err(e) => {
+                    let message = e.to_string();
+                    if model_selection && message.ends_with(model_routes::CHANGED) {
+                        pending = None;
+                        models::refresh(&mut view, &client, &thread, worker.as_deref()).await;
+                        view.notice = model_routes::CHANGED.into();
+                    } else {
+                        view.notice = clean(&message);
+                    }
+                }
             }
         }
     }

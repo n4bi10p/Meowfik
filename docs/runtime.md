@@ -37,6 +37,8 @@ Forks pin up to six completed exchanges within 48 KiB of conversation through a 
 
 Offer manual model selection, chat and tool-capable agent modes. Let users configure a direct system prompt and choose a hosted endpoint per project, including a custom OpenAI-compatible endpoint. Keep tool permissions independent of text generation. Store a tested capability matrix per provider, endpoint and model revision. Include tool schema support, parallel calls, stream termination, usage fields, context limit, data handling, price and observed latency. A marketing label cannot establish these properties.
 
+The gateway enrolls named inference profiles at startup and stores operator selection by thread and workspace. Admission pins each turn's provider configuration before dispatch or queueing. The TUI confirms the model revision when submitting a new model turn and keeps a draft if the selection changed. Model events record the selected provider, profile and origin. This follows T3 Code's next-turn selection rule. [T3 Code selection transition](https://github.com/pingdotgg/t3code/blob/b909bbbd0a8da0c9b31b77dae3cc741a07d1b2ac/packages/provider-core/src/server/selectionTransition.ts#L15).
+
 | Response | Decision |
 |---|---|
 | Valid answer or tool call | Retain the actual provider, model, token usage and finish reason. |

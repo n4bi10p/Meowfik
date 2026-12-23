@@ -2,11 +2,13 @@ use super::*;
 mod children;
 mod forks;
 mod goals;
+mod models;
 mod queue;
 pub mod schedules;
 mod scoped;
 pub use children::Child;
 pub use goals::Goal;
+pub use models::ModelSelection;
 pub use queue::retire_restored;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -368,8 +370,8 @@ impl Db {
         device: &str,
         cmd: &Turn,
         workspace: Option<&str>,
-        route: &str,
-    ) -> Result<(Value, bool)> {
+        registry: &model_routes::Registry,
+    ) -> Result<(Value, Option<String>)> {
         ensure!(
             !cmd.text.trim().is_empty()
                 && cmd.text.len() <= 16384
@@ -381,6 +383,10 @@ impl Db {
                     .as_deref()
                     .is_none_or(|id| uuid::Uuid::parse_str(id).is_ok())
                 && cmd.worker.as_deref().is_none_or(valid)
+                && cmd
+                    .model_revision
+                    .as_deref()
+                    .is_none_or(|id| uuid::Uuid::parse_str(id).is_ok())
                 && cmd
                     .worker_scope
                     .as_deref()
@@ -410,8 +416,15 @@ impl Db {
                 .optional()?;
             if let Some((id, cursor, saved)) = old {
                 ensure!(saved == digest, "id reused with different input");
-                return Ok((json!({"run":id,"after":cursor}), false));
+                return Ok((json!({"run":id,"after":cursor}), None));
             }
+            let route = models::for_turn(db, cmd, workspace, registry)?;
+            ensure!(
+                cmd.model_revision.as_deref().is_none_or(|revision| registry
+                    .route(&route)
+                    .is_some_and(|route| route.revision == revision)),
+                model_routes::CHANGED
+            );
             children::require_independent_thread(db, &cmd.thread)?;
             forks::require_workspace(db, &cmd.thread, cmd.worker.as_deref(), workspace)?;
             if let Some(scope) = workspace.filter(|_| !cmd.enqueue) {
@@ -489,11 +502,14 @@ impl Db {
             }
             scoped::register(db, &id, cmd.worker.as_deref(), workspace)?;
             if cmd.enqueue {
-                queue::admit(db, &id, route, cmd)?;
+                queue::admit(db, &id, &route, cmd)?;
             } else {
                 emit(db, &id, "user", &json!(cmd.text))?;
             }
-            Ok((json!({"run":id,"after":cursor}), !cmd.enqueue))
+            Ok((
+                json!({"run":id,"after":cursor}),
+                (!cmd.enqueue).then_some(route),
+            ))
         })
     }
 

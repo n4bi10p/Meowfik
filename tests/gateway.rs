@@ -70,6 +70,280 @@ fn git_fixture(directory: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_switch_preserves_reviews_queue_routes_and_workspace_context() {
+    use axum::{Json, Router, extract::Path as RouteParam, http::HeaderMap, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen = calls.clone();
+    let model = Router::new().route("/{route}", post(move |RouteParam(route): RouteParam<String>, headers: HeaderMap, Json(body): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let (expected_model, key) = if route == "alpha" { ("fixture-alpha", "alpha-key") } else { ("fixture-beta", "beta-key") };
+            assert_eq!(headers["authorization"], format!("Bearer {key}"));
+            assert_eq!(body["model"], expected_model);
+            let last = &body["messages"].as_array().unwrap().last().unwrap();
+            let prompt = last["content"].as_str().unwrap();
+            seen.lock().unwrap().push((route.clone(), prompt.into()));
+            let (delta, finish) = match prompt {
+                "Begin reviewed edit" => {
+                    assert_eq!(route, "alpha");
+                    (json!({"tool_calls":[{"id":"edit","index":0,"function":{"name":"replace",
+                        "arguments":"{\"path\":\"doc\",\"old\":\"alpha baseline\",\"new\":\"approved from alpha\"}"}}]}), "tool_calls")
+                }
+                "Check other workspace" => {
+                    assert_eq!(route, "alpha");
+                    assert!(!body.to_string().contains("Begin reviewed edit"));
+                    (json!({"content":"other workspace stayed on alpha"}), "stop")
+                }
+                previous if last["role"] == "tool" => {
+                    assert_eq!(route, "alpha");
+                    assert!(previous.contains("Updated doc"));
+                    (json!({"content":"approved edit finished on alpha"}), "stop")
+                }
+                _ => (json!({"content":format!("{route} handled {prompt}")}), "stop"),
+            };
+            format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":delta,"finish_reason":finish}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":4}}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::Builder::new()
+        .prefix("profile-switch-")
+        .tempdir()
+        .unwrap();
+    let other = tempfile::Builder::new()
+        .prefix("profile-other-")
+        .tempdir()
+        .unwrap();
+    std::fs::write(project.path().join("doc"), "alpha baseline\n").unwrap();
+    let configuration = state.path().join("models.toml");
+    let write_config = |beta_path| {
+        std::fs::write(
+            &configuration,
+            format!(
+                r#"
+default_profile = "alpha"
+[profiles.alpha]
+provider = "custom"
+model = "fixture-alpha"
+endpoint = "{base}/alpha"
+key_env = "MEOWFIK_FIXTURE_ALPHA"
+max_output_tokens = 16
+daily_output_tokens = 500
+
+[profiles.beta]
+provider = "custom"
+model = "fixture-beta"
+endpoint = "{base}/{beta_path}"
+key_env = "MEOWFIK_FIXTURE_BETA"
+max_output_tokens = 16
+daily_output_tokens = 90
+
+[profiles.hidden]
+provider = "custom"
+model = "unregistered"
+endpoint = "{base}/hidden"
+no_api_key = true
+"#
+            ),
+        )
+        .unwrap()
+    };
+    write_config("beta");
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let home = state.path().join("home");
+    let cli = || command(&home, &url);
+    let serve = || {
+        launch(
+            cli()
+                .env("MEOWFIK_FIXTURE_ALPHA", "alpha-key")
+                .env("MEOWFIK_FIXTURE_BETA", "beta-key")
+                .args(["serve", "--port", &port.to_string(), "--inference-config"])
+                .arg(&configuration)
+                .args(["--enable-inference-profile", "beta"]),
+        )
+    };
+    let gateway = serve();
+    let ready = || cli().arg("model-status").output().unwrap().status.success();
+    wait(ready);
+    assert_eq!(output(cli().arg("model-status"))["daily_output_tokens"], 90);
+    let enroll = |name: &str, directory: &Path| {
+        let token = state.path().join(name);
+        let paired = output(
+            cli()
+                .args(["pair", "--role", "worker", "--out"])
+                .arg(&token),
+        );
+        let worker = launch(
+            cli()
+                .env("MEOWFIK_TOKEN_FILE", token)
+                .args(["worker", "--reconnect", "--allow-edits", "--root"])
+                .arg(directory),
+        );
+        (paired["device"].as_str().unwrap().to_owned(), worker)
+    };
+    let (worker, _project_worker) = enroll("project.token", project.path());
+    let (other_worker, _other_worker) = enroll("other.token", other.path());
+    let connected = || output(cli().arg("workers")).as_array().unwrap().len() == 2;
+    wait(connected);
+
+    let catalog = || output(cli().args(["model", "list", "--worker", &worker]));
+    let before = catalog();
+    assert_eq!(before["active"]["profile"], "alpha");
+    assert_eq!(before["profiles"].as_array().unwrap().len(), 2);
+    assert!(!before.to_string().contains("alpha-key"));
+    assert!(!before.to_string().contains("/alpha"));
+    assert!(
+        !cli()
+            .args(["model", "use", "hidden", "--worker", &worker])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let viewer = state.path().join("viewer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer),
+    );
+    assert!(
+        !cli()
+            .env("MEOWFIK_TOKEN_FILE", viewer)
+            .args(["model", "use", "beta", "--worker", &worker])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let submit = |request: &str, text: &str, enqueue: bool| {
+        let mut cli = cli();
+        cli.args(["chat", "--worker", &worker, "--id", request, "--detach"]);
+        if enqueue {
+            cli.arg("--enqueue");
+        }
+        output(cli.arg(text))["run"].as_str().unwrap().to_owned()
+    };
+    let event = |run: &str, kind| {
+        let mut found = None;
+        wait(|| {
+            found = output(cli().args(["log", "main"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["run"] == run && event["kind"] == kind)
+                .cloned();
+            found.is_some()
+        });
+        found.unwrap()["data"].clone()
+    };
+    let original = submit("original", "Begin reviewed edit", false);
+    let approval = event(&original, "approval");
+    let queued_alpha = submit("queued-alpha", "queued before switch", true);
+    let switched = output(cli().args(["model", "use", "beta", "--worker", &worker]));
+    assert_eq!(switched["active"]["profile"], "beta");
+    assert_ne!(before["revision"], switched["revision"]);
+    assert_eq!(output(cli().arg("threads"))[0]["approval"], approval["id"]);
+
+    let operator = std::fs::read_to_string(home.join("operator.token")).unwrap();
+    let stale_turn = reqwest::Client::new()
+        .post(format!("{url}/v1/turns"))
+        .bearer_auth(operator.trim())
+        .json(&json!({"id":"stale-client","thread":"main","worker":worker,
+            "enqueue":true,"text":"must stay in the draft","model_revision":before["revision"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_turn.status(), reqwest::StatusCode::CONFLICT);
+    assert!(
+        stale_turn
+            .text()
+            .await
+            .unwrap()
+            .contains("Model selection changed")
+    );
+    let queued_beta = submit("queued-beta", "queued after switch", true);
+    output(cli().args(["approve", approval["id"].as_str().unwrap()]));
+    assert_eq!(
+        event(&original, "completed"),
+        "approved edit finished on alpha"
+    );
+    assert_eq!(
+        event(&queued_alpha, "completed"),
+        "alpha handled queued before switch"
+    );
+    assert_eq!(
+        event(&queued_beta, "completed"),
+        "beta handled queued after switch"
+    );
+    assert_eq!(event(&original, "inference_route")["profile"], "alpha");
+    assert_eq!(event(&queued_beta, "inference_route")["profile"], "beta");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("doc")).unwrap(),
+        "approved from alpha\n"
+    );
+    assert!(
+        chat(cli().args(["chat", "--worker", &other_worker, "Check other workspace"]))
+            .contains("other workspace stayed on alpha")
+    );
+
+    let review = submit(
+        "before-restart",
+        r#"/replace {"path":"doc","old":"from alpha","new":"after restart"}"#,
+        false,
+    );
+    event(&review, "approval");
+    let waiting = submit("pinned-before-restart", "must stay on retired beta", true);
+    drop(gateway);
+    write_config("beta-v2");
+    let _gateway = serve();
+    wait(ready);
+    wait(connected);
+    let stale = catalog();
+    assert_eq!(stale["selected"], "beta");
+    assert_eq!(stale["stale"], true);
+    assert!(stale["active"].is_null());
+    assert!(
+        !cli()
+            .args(["chat", "--worker", &worker, "profile must be reselected"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(output(cli().arg("threads"))[0]["queued"], 1);
+    output(cli().args(["cancel", &waiting]));
+    output(cli().args(["model", "use", "beta", "--worker", &worker]));
+    let updated = submit("new-beta", "explicit new beta", false);
+    assert_eq!(
+        event(&updated, "completed"),
+        "beta-v2 handled explicit new beta"
+    );
+    let reset = output(cli().args(["model", "reset", "--worker", &worker]));
+    assert!(reset["selected"].is_null());
+    assert_eq!(reset["active"]["profile"], "alpha");
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, prompt)| prompt.starts_with("must stay"))
+    );
+    mock.abort();
+}
+
 #[test]
 fn linked_worktree_worker_edits_and_inspects_its_own_checkout() {
     let state = tempfile::tempdir().unwrap();
@@ -1325,7 +1599,7 @@ async fn queued_followups_resume_in_order_only_on_the_original_worker_workspace(
     output(cli().args(["backup", "--out"]).arg(&snapshot));
     rusqlite::Connection::open(&snapshot)
         .unwrap()
-        .execute_batch("DROP TABLE child_runs; DROP INDEX inference_by_run; DROP INDEX runs_by_workspace; PRAGMA user_version=12;")
+        .execute_batch("DROP TABLE thread_inference; DROP TABLE child_runs; DROP INDEX inference_by_run; DROP INDEX runs_by_workspace; PRAGMA user_version=12;")
         .unwrap();
 
     drop(worker_proc);
