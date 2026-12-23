@@ -1,0 +1,334 @@
+use super::*;
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Path as Param, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use fs2::FileExt;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{mpsc, oneshot};
+
+#[derive(Clone)]
+pub struct Worker {
+    tx: mpsc::Sender<(Job, oneshot::Sender<Reply>)>,
+    pub device: String,
+    pub edits: bool,
+}
+impl Worker {
+    pub async fn call(&self, op: Op) -> Result<String> {
+        let id = uuid();
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .try_send((Job { id: id.clone(), op }, tx))
+            .map_err(|_| anyhow::anyhow!("worker offline or busy"))?;
+        let reply = tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .context("worker timed out, outcome unknown")?
+            .context("worker disconnected, outcome unknown")?;
+        ensure!(reply.id == id, "mismatched receipt");
+        reply.result.map_err(anyhow::Error::msg)
+    }
+}
+#[derive(Clone)]
+pub struct Server {
+    pub db: Db,
+    workers: Arc<Mutex<HashMap<String, Worker>>>,
+    pub provider: Option<agent::Provider>,
+    pub profile: Arc<String>,
+    pub skills: Arc<agent::Skills>,
+    pub mcp: Option<Arc<mcp::Mcp>>,
+}
+type Api<T> = std::result::Result<T, (StatusCode, String)>;
+fn bad(e: anyhow::Error) -> (StatusCode, String) {
+    (StatusCode::CONFLICT, e.to_string())
+}
+struct Auth {
+    id: String,
+    digest: String,
+}
+fn auth(db: &Db, headers: &HeaderMap, roles: &[&str]) -> Api<Auth> {
+    let denied = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            "missing or revoked device credential".into(),
+        )
+    };
+    let bearer = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(denied)?;
+    let digest = hash(bearer);
+    let (id, role) = db.auth(&digest).map_err(|_| denied())?;
+    if !roles.contains(&role.as_str()) {
+        return Err((StatusCode::FORBIDDEN, "role denied".into()));
+    }
+    Ok(Auth { id, digest })
+}
+const READ: &[&str] = &["operator", "viewer"];
+pub async fn serve(
+    home: PathBuf,
+    port: u16,
+    profile: Option<PathBuf>,
+    skills: Option<PathBuf>,
+    mcp: Option<PathBuf>,
+) -> Result<()> {
+    let db = Db::open(&home)?;
+    let lock = std::fs::File::create(home.join("serve.lock"))?;
+    lock.try_lock_exclusive()
+        .context("gateway already running")?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let provider = agent::Provider::load()?;
+    let profile = Arc::new(agent::profile(profile)?);
+    let skills = Arc::new(agent::load_skills(skills)?);
+    let mcp = match mcp {
+        Some(file) => Some(Arc::new(mcp::Mcp::load(file).await?)),
+        None => None,
+    };
+    let credentials = home.join("operator.token");
+    if db.devices()?.as_array().is_some_and(Vec::is_empty) {
+        db.pair("operator", &credentials)?;
+    }
+    db.recover()?;
+    eprintln!(
+        "Meowfik · http://{} · {} · state {}",
+        listener.local_addr()?,
+        if provider.is_some() {
+            "hosted model"
+        } else {
+            "offline tools"
+        },
+        home.display()
+    );
+    let app = Router::new()
+        .route("/v1/health", get(|| async { Json(json!({"version":1})) }))
+        .route("/v1/session", get(session))
+        .route("/v1/threads", get(threads))
+        .route("/v1/workers", get(workers))
+        .route("/v1/threads/{thread}/events", get(events))
+        .route("/v1/turns", post(start))
+        .route("/v1/decisions/{action}/{id}", post(decision))
+        .route("/v1/control", get(control))
+        .route("/v1/worker", get(worker))
+        .layer(DefaultBodyLimit::max(65536))
+        .with_state(Server {
+            db,
+            provider,
+            profile,
+            skills,
+            mcp,
+            workers: Default::default(),
+        });
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
+    auth(&s.db, &h, READ)?;
+    Ok(Json(json!({
+        "model": s.provider.as_ref().map(|p| &p.model),
+    })))
+}
+async fn threads(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
+    auth(&s.db, &h, READ)?;
+    Ok(Json(s.db.threads().map_err(bad)?))
+}
+async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
+    auth(&s.db, &h, READ)?;
+    let workers = s.workers.lock().unwrap();
+    Ok(Json(Value::Array(
+        workers
+            .values()
+            .map(|w| json!({"device":w.device,"edits":w.edits}))
+            .collect(),
+    )))
+}
+#[derive(Deserialize)]
+struct Cursor {
+    #[serde(default)]
+    after: u64,
+}
+async fn events(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(t): Param<String>,
+    Query(q): Query<Cursor>,
+) -> Api<Json<Vec<Event>>> {
+    auth(&s.db, &h, READ)?;
+    Ok(Json(s.db.events(&t, q.after).map_err(bad)?))
+}
+async fn start(State(s): State<Server>, h: HeaderMap, Json(cmd): Json<Turn>) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let (receipt, fresh) = s.db.begin(&user.id, &cmd).map_err(bad)?;
+    if fresh {
+        let worker = cmd
+            .worker
+            .as_ref()
+            .and_then(|name| s.workers.lock().unwrap().get(name).cloned());
+        let id = receipt["run"].as_str().unwrap().to_owned();
+        tokio::spawn(async move {
+            let stop = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if s.db.auth(&user.digest).is_err() {
+                        break "device revoked";
+                    }
+                    if !matches!(
+                        s.db.state(&id).as_deref(),
+                        Ok("running" | "approved" | "approval" | "executing")
+                    ) {
+                        break "stopped";
+                    }
+                }
+            };
+            let result = tokio::select! {
+                r = agent::run(&s, &id, &cmd, worker.as_ref()) => r,
+                reason = stop => Err(anyhow::anyhow!("{reason}")),
+                _ = tokio::time::sleep(Duration::from_secs(360)) => Err(anyhow::anyhow!("run deadline exceeded"))
+            };
+            let ok = result.is_ok();
+            let mut text = result.unwrap_or_else(|e| e.to_string());
+            if !ok && matches!(s.db.state(&id).as_deref(), Ok("executing")) {
+                text.push_str(" · inspect target before retrying, operation outcome uncertain")
+            }
+            if let Err(e) = s.db.finish(&id, ok, json!(text)) {
+                eprintln!("failed to record result for {id}: {e}")
+            }
+        });
+    }
+    Ok(Json(receipt))
+}
+async fn decision(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param((action, id)): Param<(String, String)>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(s.db.decide(&action, &id, &user.id).map_err(bad)?))
+}
+#[derive(Deserialize)]
+struct Subscription {
+    thread: String,
+    after: u64,
+}
+async fn control(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Query(q): Query<Subscription>,
+    ws: WebSocketUpgrade,
+) -> Api<Response> {
+    let user = auth(&s.db, &h, READ)?;
+    Ok(ws
+        .max_message_size(4096)
+        .on_upgrade(move |socket| stream(socket, s.db, user, q))
+        .into_response())
+}
+async fn stream(mut socket: WebSocket, db: Db, user: Auth, mut q: Subscription) {
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if db.auth(&user.digest).is_err() { break }
+                let Ok(events) = db.events(&q.thread, q.after) else { break };
+                for event in events {
+                    q.after = event.seq;
+                    let Ok(text) = serde_json::to_string(&event) else { return };
+                    let write = socket.send(Message::Text(text.into()));
+                    if !matches!(tokio::time::timeout(Duration::from_secs(5), write).await, Ok(Ok(()))) {
+                        return
+                    }
+                }
+            },
+            _ = heartbeat.tick() => {
+                if socket.send(Message::Ping(Default::default())).await.is_err() { break }
+            },
+            m = socket.recv() => {
+                if !matches!(m, Some(Ok(Message::Pong(_) | Message::Ping(_)))) { break }
+            }
+        }
+    }
+    let _ = socket.send(Message::Close(None)).await;
+}
+#[derive(Deserialize)]
+struct Grant {
+    edits: bool,
+}
+async fn worker(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Query(q): Query<Grant>,
+    ws: WebSocketUpgrade,
+) -> Api<Response> {
+    let user = auth(&s.db, &h, &["worker"])?;
+    Ok(ws
+        .max_message_size(256 * 1024)
+        .on_upgrade(move |socket| work(socket, s, user, q.edits))
+        .into_response())
+}
+async fn work(mut socket: WebSocket, s: Server, user: Auth, edits: bool) {
+    let (tx, mut rx) = mpsc::channel(4);
+    let device = user.id;
+    {
+        let mut workers = s.workers.lock().unwrap();
+        if workers.contains_key(&device) {
+            return;
+        }
+        workers.insert(
+            device.clone(),
+            Worker {
+                device: device.clone(),
+                tx,
+                edits,
+            },
+        );
+    }
+    let mut pending: Option<(String, oneshot::Sender<Reply>)> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut ping = tokio::time::interval(Duration::from_secs(10));
+    let mut seen = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if s.db.auth(&user.digest).is_err() || seen.elapsed() > Duration::from_secs(35) {
+                    break
+                }
+            },
+            _ = ping.tick() => {
+                if socket.send(Message::Ping(Default::default())).await.is_err() { break }
+            },
+            Some((job, reply)) = rx.recv(), if pending.is_none() => {
+                if reply.is_closed() { continue }
+                if s.db.auth(&user.digest).is_err() { break }
+                let Ok(text) = serde_json::to_string(&job) else { break };
+                let write = socket.send(Message::Text(text.into()));
+                if !matches!(tokio::time::timeout(Duration::from_secs(5), write).await, Ok(Ok(()))) {
+                    break
+                }
+                pending = Some((job.id, reply));
+            },
+            msg = socket.recv() => {
+                seen = tokio::time::Instant::now();
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let (Ok(reply), Some((id, tx))) =
+                            (serde_json::from_str::<Reply>(&text), pending.take()) else { break };
+                        if id != reply.id || s.db.auth(&user.digest).is_err() { break }
+                        let _ = tx.send(reply);
+                    },
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
+                    _ => break,
+                }
+            }
+        }
+    }
+    s.workers.lock().unwrap().remove(&device);
+    let _ = socket.send(Message::Close(None)).await;
+}

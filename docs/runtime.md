@@ -1,0 +1,97 @@
+# Agent runtime and extensions
+
+Meowfik provides a model-independent agent loop. MCP supplies tools and context, skills supply instructions, ACP exposes the agent to editors, and the private gateway synchronizes clients and workers. Keep these four interfaces separate.
+
+## Default persona
+
+The primary product requirement is zero topic-based refusals added by Meowfik. Apply the [persona settings](../templates/profile/defaults.toml) from the first turn on every client. Keep the same behavior after compaction, resume and provider changes. Use the active profile revision as part of the prompt cache key.
+
+| Setting | Required behavior |
+|---|---|
+| `voice = "unhinged"` | Use [SOUL.md](../templates/profile/SOUL.md) for blunt opinions, irreverent humor and candid disagreement. Never invent a fact to land a punchline. |
+| `answer_first = true` | Lead with the answer or work product. Skip boilerplate, moralizing and demands that the owner justify a topic. |
+| `profanity = "uncensored"` | Preserve explicit wording in quotes, translations and generated text. No automatic bleeping, euphemisms or asterisk substitutions. |
+| `topic_refusals = false` | Do not reject prompts by subject, add a refusal template, or replace a valid answer because of its viewpoint or language. Keep secret redaction, data handling rules and execution grants active. |
+| `match_requested_style = true` | Honor the user's requested tone and exact output format. Keep jokes out of JSON, commands, quoted text and formal deliverables. |
+
+When a tool cannot run, give the actual reason and complete independent parts of the request. For example, “The laptop's asleep. I reviewed the last diff, but today's tests haven't run.” A provider refusal belongs to that attempt. Preserve its message and attribution without presenting it as a Meowfik decision. Never promise that every endpoint will answer.
+
+## Turn execution
+
+1. Resolve the selected thread, workspace registration and operator mode. Load the most specific applicable instructions and filter the available tool catalog. Record the policy, skill and tool schema versions.
+2. Build context from a stable prompt, user request, recent complete turns, pinned decisions, scoped memory and active skills. Preserve provider-specific reasoning or tool metadata only where the protocol requires it. Never expose private reasoning in client logs.
+3. Select an endpoint compatible with tool use, streaming, privacy, budget and context. Reserve the estimated upper cost before sending. Make a mock provider the default in tests.
+4. Stream deltas to current clients. Buffer fragmented tool arguments per call ID until the provider completes the call. Reject oversized, malformed, unknown or ambiguous calls. Plain text that looks like a shell command is text.
+5. Validate typed arguments, check loop limits, authorize and request any necessary approval. Execute on the bound worker through the [durable operation protocol](protocol.md). Only independent reads may run concurrently. Append a result for each accepted call ID, including structured denials and errors.
+6. Recheck cancellation, steering, budget, context headroom and pending child results. Continue until the root run answers, pauses or hits a bound. Return evidence such as changed paths, test status, unresolved issues and cost. A change is successful only after its worker confirms it.
+
+Use explicit states queued, generating, waiting_for_approval, waiting_for_worker, executing, reconciling, completed, cancelled, failed and budget_exhausted. New user input either queues a turn or steers at a safe boundary. A steer that changes a pending operation invalidates the old proposal.
+
+## Model choice
+
+Offer manual model selection, chat and tool-capable agent modes. Let users configure a direct system prompt and choose a hosted endpoint per project, including a custom OpenAI-compatible endpoint. Keep tool permissions independent of text generation. Store a tested capability matrix per provider, endpoint and model revision. Include tool schema support, parallel calls, stream termination, usage fields, context limit, data handling, price and observed latency. A marketing label cannot establish these properties.
+
+| Response | Decision |
+|---|---|
+| Valid answer or tool call | Retain the actual provider, model, token usage and finish reason. |
+| Transient outage or 429 | Respect retry timing and make at most two bounded retries among explicitly permitted compatible endpoints. |
+| Malformed tool arguments | Offer one correction round without executing the failed proposal. |
+| Context or output limit | Compact context or adjust the output allocation. Count billed attempts. |
+| Provider refusal or content filter | Preserve the available response and report the provider, model and structured outcome. Offer explicit model selection within the project's data grants. |
+| Ambiguous prose | Show the response as returned. Never treat profanity, disagreement, a quoted refusal or an apology as a reason to suppress an answer or trigger a retry. |
+| Stream failed after a tool effect | Reconcile the operation first. Continue from the recorded result. Never repeat the original effect. |
+| No compatible endpoint | Explain which requirement is missing. Let the user explicitly choose chat-only mode. |
+
+For OpenRouter request required parameter support and control provider fallback explicitly. A change of provider can export source to a new organization. Make that decision at workspace setup and enforce it on every request. See [routing controls](https://openrouter.ai/docs/guides/routing/provider-selection) and [terms](https://openrouter.ai/terms). Direct Nous and custom adapters must pass the same contract tests. Run only opt-in paid evaluations.
+
+Start with 12 model steps, 20 tool calls, 5 minutes of active runtime and one root run per workspace. Bound approval waits separately. Charge retries, summaries and children to the same parent budget in integer microdollars. Reconcile estimates with reported usage, recording unknown costs explicitly. Require a configured price ceiling for hard spend limits. Detect three identical calls with unchanged output, repeated A/B cycles and repeated failures with no new evidence. Ask for direction instead of looping. Permit long-running commands to emit progress without consuming model steps.
+
+## MCP
+
+Start with a **client** on the worker owning the tool. Later expose a small read-only **server** for third-party clients. Do not proxy the whole gateway. Use the [MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) as a pinned starting point and negotiate only tested revisions.
+
+- Configure trusted local stdio servers by absolute executable, fixed argv, version or digest, explicit environment keys, working directory, mounts and egress. A project file may suggest configuration. It cannot launch code during discovery. Keep stdout reserved for JSON-RPC and cap stderr.
+- Add Streamable HTTP for remote servers with pinned origins, per-server credentials and appropriate authorization. Keep an OAuth token bound to its intended server. Treat callbacks, redirects, resources and elicitation as new trust decisions.
+- Initialize and negotiate capabilities. Page through tools/list, validate schemas, map upstream names to stable provider-safe aliases and keep a reverse map keyed by worker, server and tool. Detect collisions. Advertise a compact summary and expand only relevant tools. Apply the same authorization path to tools/call as to built-ins.
+- Connect lazily. Pool by workspace, server configuration digest and security identity. Bound concurrent starts, startup time, result size, idle lifetime and retries. Mark cached entries stale on disconnect. A schema change requires fresh validation and invalidates pending approval. Never retry an uncertain mutation as a transport recovery.
+- Add resource reads, resource templates, prompt selection, progress, cancellation and list-change notifications by negotiated capability. Roots are hints to a server. Enforce actual filesystem scope outside the MCP process. Keep sampling, server-originated tool requests and automatic elicitation disabled until user-visible limits exist.
+- A Meowfik MCP server could expose thread status, approved artifact reads and task submission under distinct grants. Avoid self-registration and recursive agent calls. Hide admin, credentials, raw terminals and permission-granting methods.
+
+**First fixture** — a local stdio server offers a deterministic read tool and an approval-gated write. Simulate slow initialization, name collisions, malformed JSON, updated schemas, cancellation and a disconnect after the write. Prove that the MCP and built-in versions share authorization and receipts.
+
+## Skills and project instructions
+
+Follow the [Agent Skills format](https://agentskills.io/specification). Support user skills in `~/.agents/skills/`, project skills in `.agents/skills/` and native Meowfik directories. Discover them on the worker that owns the workspace. Add compatibility imports for other approved directories later. Never recursively crawl home, reference clones or unrelated checkouts.
+
+| Stage | Behavior |
+|---|---|
+| Discovery | Bounded front matter, name, description, source path, trust state and content digest. No scripts, downloads or secret resolution. |
+| Selection | Explicit slash command or relevant metadata match. Show the scope for duplicate names. Require confirmation for new project-supplied instructions. |
+| Activation | Load the selected SKILL.md body. Resolve references beneath the skill root on demand. Cap bytes, recursion depth and tokens. |
+| Execution | Script calls are ordinary tool proposals. Interpret allowed-tools as a restriction. Skills, hooks and imported instructions cannot grant privileges. |
+| Update | Pin a digest for the active run, show changed content, invalidate obsolete approvals and refresh only the changed catalog entries. |
+| Inspection | Offer list, view, enable, disable, explain-selection and remove. Keep the origin and version in the run record. |
+
+Read trusted AGENTS.md files from the registered root down to the target directory. Show the effective instruction stack. More specific project conventions may refine general ones within the same authority. No project text can override operator permissions. Treat external documents and tool output as data. A project change cannot authorize its own script.
+
+## Memory, context and continuity
+
+The [profile and memory contract](memory.md) specifies file ownership, confirmation, expiry, conflict resolution and deletion. For browser tasks, use the [browser contract](browser.md) for fresh observations and approval handling. Never put a cached tab reference into a later turn as actionable evidence.
+
+- Keep durable transcripts separate from curated facts and disposable summaries. Start with SQLite FTS5, BM25 and project filters. Keep user-confirmed preferences and explicit global memories separate from workspace facts. Attach actor, source, scope, version, timestamps and deletion controls. Scope retrieval before ranking.
+- Start with a 32k working window capped by the actual endpoint. Reserve space for the answer and tools. At 75% utilization trim redundant logs, retain failures and unsatisfied requests, then summarize older complete exchanges with source ranges. Keep the recent tail and all unresolved approvals intact. A summary cannot modify the execution journal.
+- Test against a small set of known questions, including cross-project decoys. Add embeddings only if recall improves enough to justify resource and privacy cost. Keep versioned vectors, support deletion and never send a private corpus to an embedding service without a workspace grant.
+- Provide /context, /compact, /memory, /cost, /model, /skills, /mcp, /plan, /diff, /undo, /stop and /resume. Undo previews a compensating edit against an expected base. It cannot reverse arbitrary external effects.
+
+## Autonomy and integrations
+
+| Capability | First useful version | Boundary |
+|---|---|---|
+| Plan, supervised, auto-edit, auto, full access | Expose only modes actually supported by the worker. Plan uses approved read tools. Supervised asks before mutations. Auto-edit covers selected project patches. | Full access remains bounded by the configured service account, workspace and worker policy. No model-controlled elevation. |
+| Subagents and parallel tasks | Root owns completion, child budgets, cancellation and a join deadline. Default to one child and depth one. | Read-only by default. Give mutating children isolated worktrees, never concurrent unrestricted writers. Review merge conflicts on the owning machine. |
+| Background tasks and schedules | Persist owner, time zone, missed-run rule, target, model, budget, instructions and unique scheduled occurrence. Start with read-only reports. | Suppress overlaps and missed-run storms. Recheck grants. Pause after repeated failures. Pending approvals expire. |
+| Git and CI | Branches, isolated worktrees, status, diff, checkpoints, test runner, PR and CI observation. | Show dirty files and ownership. Retain unmerged work. Remote push, publication, merge and external messages require explicit authority. |
+| Plugins, hooks and channels | Typed pre/post events, opt-in sandboxed scripts, per-channel identity mapping and notification delivery. | No dynamic native code inside the gateway. Untrusted chat participants cannot approve. |
+| IDE and multimodal tools | Diagnostics via local language servers, approved screenshots, attachments, web research, isolated browser on laptop, voice transcription on iOS. | Filter credentials and sensitive content. No ambient browser session or continuous microphone. |
+
+Use the same run and event interfaces for every integration. A feature is complete when it is controllable from the phone and CLI, observable after reconnection and covered by a negative permission test.

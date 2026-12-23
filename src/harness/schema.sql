@@ -1,0 +1,14 @@
+CREATE TABLE IF NOT EXISTS devices (
+ id TEXT PRIMARY KEY, role TEXT NOT NULL, digest TEXT UNIQUE NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS runs (
+ id TEXT PRIMARY KEY, thread TEXT NOT NULL, device TEXT NOT NULL, request TEXT NOT NULL, digest TEXT NOT NULL,
+ worker TEXT, cursor INTEGER NOT NULL, phase TEXT NOT NULL, approval TEXT UNIQUE, expiry INTEGER,
+ UNIQUE(device,request));
+CREATE UNIQUE INDEX IF NOT EXISTS active_thread ON runs(thread)
+ WHERE phase NOT IN ('failed','completed','cancelled','denied');
+CREATE TABLE IF NOT EXISTS events (
+ thread TEXT NOT NULL, seq INTEGER NOT NULL, run TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL,
+ at INTEGER NOT NULL, PRIMARY KEY(thread,seq));
+CREATE INDEX IF NOT EXISTS by_run ON events(run);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory USING fts5(thread UNINDEXED, fact);
+PRAGMA user_version=1;

@@ -1,0 +1,353 @@
+[
+  {
+    "name": "t3code",
+    "origin": "https://github.com/pingdotgg/t3code.git",
+    "revision": "b909bbbd0a8da0c9b31b77dae3cc741a07d1b2ac",
+    "depth": 1,
+    "sparse": true,
+    "licenses": [
+      "LICENSE"
+    ],
+    "source": [
+      {
+        "path": "apps/server/src/orchestration-v2/EventSink.ts",
+        "line": 1248,
+        "symbol": "eventStore.append"
+      },
+      {
+        "path": "apps/server/src/orchestration-v2/EffectWorker.ts",
+        "line": 955,
+        "symbol": "claimNext"
+      },
+      {
+        "path": "docs/user/providers-acp.md",
+        "line": 10,
+        "symbol": "Local ACP command"
+      },
+      {
+        "path": "apps/server/src/preview/ServerBrowserStream.ts",
+        "line": 225,
+        "symbol": "const superseded = pending"
+      }
+    ]
+  },
+  {
+    "name": "openclaw",
+    "origin": "https://github.com/openclaw/openclaw.git",
+    "revision": "2a835e20c824c95c51f46509051c6ece63a02fcf",
+    "depth": 1,
+    "sparse": true,
+    "licenses": [
+      "LICENSE"
+    ],
+    "source": [
+      {
+        "path": "src/infra/device-pairing.ts",
+        "line": 96,
+        "symbol": "requestDevicePairing"
+      },
+      {
+        "path": "src/gateway/node-registry.ts",
+        "line": 414,
+        "symbol": "register("
+      },
+      {
+        "path": "src/gateway/node-registry.ts",
+        "line": 207,
+        "symbol": "disconnectPending"
+      },
+      {
+        "path": "src/agents/workspace.ts",
+        "line": 100,
+        "symbol": "const WORKSPACE_ONBOARDING_PROFILE_FILENAMES"
+      },
+      {
+        "path": "docs/reference/templates/HEARTBEAT.md",
+        "line": 8,
+        "symbol": "# HEARTBEAT.md is retired"
+      },
+      {
+        "path": "extensions/browser/src/browser/snapshot-delta-cache.ts",
+        "line": 57,
+        "symbol": "const sameDocument"
+      }
+    ]
+  },
+  {
+    "name": "hermes-agent",
+    "origin": "https://github.com/nousresearch/hermes-agent.git",
+    "revision": "6b9936c12c3a467713029e6b27bac4dfdefe9917",
+    "depth": 1,
+    "sparse": true,
+    "licenses": [
+      "LICENSE"
+    ],
+    "source": [
+      {
+        "path": "agent/skills_index_delta.py",
+        "line": 102,
+        "symbol": "stage_skills_index_note"
+      },
+      {
+        "path": "tools/memory_tool_store.py",
+        "line": 68,
+        "symbol": "_entries_version"
+      },
+      {
+        "path": "tools/mcp/manager.py",
+        "line": 83,
+        "symbol": "_connect_cooldown_active"
+      },
+      {
+        "path": "agent/context_compressor_prune.py",
+        "line": 152,
+        "symbol": "terminal_stub"
+      },
+      {
+        "path": "agent/memory_caller_scope.py",
+        "line": 74,
+        "symbol": "def caller_scope"
+      },
+      {
+        "path": "tools/browser_harness_lease.py",
+        "line": 80,
+        "symbol": "def acquire"
+      }
+    ]
+  },
+  {
+    "name": "opencode",
+    "origin": "https://github.com/anomalyco/opencode.git",
+    "revision": "bd3006ee136168a4bca98a20f14e7a210ec3ecec",
+    "depth": 1,
+    "sparse": true,
+    "licenses": [
+      "LICENSE"
+    ],
+    "source": [
+      {
+        "path": "packages/core/src/mcp/pool.ts",
+        "line": 85,
+        "symbol": "const key"
+      },
+      {
+        "path": "packages/core/src/mcp/resilience.ts",
+        "line": 27,
+        "symbol": "nextRetry"
+      },
+      {
+        "path": "packages/core/src/permission/policy.ts",
+        "line": 122,
+        "symbol": "function fallback"
+      },
+      {
+        "path": "packages/core/src/session/compaction.ts",
+        "line": 84,
+        "symbol": "keepID"
+      },
+      {
+        "path": "packages/desktop/crates/browser-pane/src/tools/snapshot/mod.rs",
+        "line": 22,
+        "symbol": "pub struct SnapshotOptions"
+      },
+      {
+        "path": "packages/desktop/crates/browser-pane/src/tools/field_value.rs",
+        "line": 72,
+        "symbol": "pub fn readable_field"
+      }
+    ]
+  },
+  {
+    "name": "zeroclaw",
+    "origin": "https://github.com/zeroclaw-labs/zeroclaw.git",
+    "revision": "f5e111e889bb8c3f3630003137b2ccab015321a8",
+    "depth": 1,
+    "sparse": false,
+    "licenses": [
+      "LICENSE-MIT",
+      "LICENSE-APACHE",
+      "NOTICE"
+    ],
+    "source": [
+      {
+        "path": "crates/zeroclaw-kernel/src/agent/loop_detector.rs",
+        "line": 202,
+        "symbol": "check_before_call"
+      },
+      {
+        "path": "crates/zeroclaw-kernel/src/agent/loop_detector.rs",
+        "line": 429,
+        "symbol": "exact_repeat_warning_at_threshold"
+      },
+      {
+        "path": "crates/zeroclaw-config/src/policy.rs",
+        "line": 235,
+        "symbol": "reserve_for_current"
+      },
+      {
+        "path": "crates/zeroclaw-runtime/src/heartbeat/engine.rs",
+        "line": 259,
+        "symbol": "pub async fn collect_runnable_tasks"
+      }
+    ]
+  },
+  {
+    "name": "nanoclaw",
+    "origin": "https://github.com/nanocoai/nanoclaw.git",
+    "revision": "e501c28f824f071f2cf17a58c754f029fd597085",
+    "depth": 1,
+    "sparse": false,
+    "licenses": [
+      "LICENSE"
+    ],
+    "source": [
+      {
+        "path": "src/modules/mount-security/index.ts",
+        "line": 330,
+        "symbol": "validateMount"
+      },
+      {
+        "path": "src/session-manager.ts",
+        "line": 70,
+        "symbol": "withSessionCreationLock"
+      },
+      {
+        "path": "src/modules/mount-security/index.ts",
+        "line": 231,
+        "symbol": "export async function reservedMountClass"
+      }
+    ]
+  },
+  {
+    "name": "NemoClaw",
+    "origin": "https://github.com/NVIDIA/NemoClaw.git",
+    "revision": "273908907543340d41f6cdb5637aee4e82d57b27",
+    "depth": 1,
+    "sparse": false,
+    "licenses": [
+      "LICENSE"
+    ],
+    "source": [
+      {
+        "path": "crates/nemoclaw-openshell/src/policy.rs",
+        "line": 21,
+        "symbol": "ExplicitPolicy"
+      },
+      {
+        "path": "crates/nemoclaw-openshell/src/policy.rs",
+        "line": 65,
+        "symbol": "PolicyLandlock"
+      },
+      {
+        "path": "crates/nemoclaw-openshell/src/credential_metadata.rs",
+        "line": 13,
+        "symbol": "fn pack"
+      },
+      {
+        "path": "crates/nemoclaw-openshell/src/policy.rs",
+        "line": 87,
+        "symbol": "pub struct PolicyRule"
+      }
+    ]
+  },
+  {
+    "name": "agent-orchestrator",
+    "origin": "https://github.com/OrchestratorInc/agent-orchestrator.git",
+    "revision": "55f4de574c1727ab5145344aacfeadc7608a9f66",
+    "depth": 1,
+    "sparse": true,
+    "licenses": [
+      "LICENSE"
+    ],
+    "source": [
+      {
+        "path": "backend/internal/adapters/workspace/gitworktree/workspace.go",
+        "line": 302,
+        "symbol": "Create("
+      },
+      {
+        "path": "backend/internal/adapters/workspace/gitworktree/workspace.go",
+        "line": 2732,
+        "symbol": "validateManagedPath"
+      },
+      {
+        "path": "backend/internal/lifecycle/manager.go",
+        "line": 422,
+        "symbol": "PrepareLaunch"
+      },
+      {
+        "path": "backend/internal/lifecycle/reactions.go",
+        "line": 106,
+        "symbol": "ApplyPRObservation"
+      },
+      {
+        "path": "frontend/src/main/browser-action-postconditions.integration.ts",
+        "line": 471,
+        "symbol": "assert.deepEqual(unmet.postcondition"
+      },
+      {
+        "path": "frontend/src/main/browser-action-postconditions.integration.ts",
+        "line": 25,
+        "symbol": "async function testCancelledTrustedClick"
+      }
+    ]
+  },
+  {
+    "name": "playwright",
+    "origin": "https://github.com/microsoft/playwright.git",
+    "revision": "fc76d166768430e7303e7580ba1dfdf9b0fb06a0",
+    "depth": 1,
+    "sparse": true,
+    "licenses": [
+      "LICENSE",
+      "NOTICE"
+    ],
+    "source": [
+      {
+        "path": "packages/playwright-core/src/client/locator.ts",
+        "line": 388,
+        "symbol": "async ariaSnapshot("
+      },
+      {
+        "path": "packages/playwright-core/src/server/dom.ts",
+        "line": 395,
+        "symbol": "async _retryPointerAction("
+      }
+    ]
+  },
+  {
+    "name": "agent-browser",
+    "origin": "https://github.com/vercel-labs/agent-browser.git",
+    "revision": "4afc37cda839e2b6c6811c8967cfea98e8193492",
+    "depth": 1,
+    "sparse": true,
+    "licenses": [
+      "LICENSE"
+    ],
+    "source": [
+      {
+        "path": "cli/src/native/snapshot.rs",
+        "line": 337,
+        "symbol": "fn disambiguate_hint_group"
+      }
+    ]
+  },
+  {
+    "name": "readability",
+    "origin": "https://github.com/mozilla/readability.git",
+    "revision": "ab4027a8b37669745016869a37a504727992b2ba",
+    "depth": 1,
+    "sparse": true,
+    "licenses": [
+      "LICENSE.md",
+      "NOTICE"
+    ],
+    "source": [
+      {
+        "path": "Readability.js",
+        "line": 2747,
+        "symbol": "parse() {"
+      }
+    ]
+  }
+]

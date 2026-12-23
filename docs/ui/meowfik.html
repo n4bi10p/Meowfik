@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meowfik · Terminal and iPhone</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,CanvasText);--faint:var(--muted-foreground,GrayText);--line:var(--border,#8885);--terminal:#14151b;--lilac:#bfafff;--mint:#77e3c1;--phone:#16171c;--text:#f5f5fa;--sub:#a5a7b6;--tile:#24252c;--stroke:#373840;--type:var(--font-sans,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif);--mono:var(--font-mono,'SFMono-Regular',Consolas,monospace)}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font-family:var(--type)}
+main{max-width:824px;margin:auto;container-type:inline-size}
+header{display:flex;align-items:center;gap:8px;margin:8px 0 12px;font-size:14px}
+header b{font-weight:650}header small{font-size:12px;color:var(--faint)}
+button{color:inherit;font:inherit;border:0;background:none;cursor:pointer;transition:transform .13s,background .15s}
+button:active{transform:scale(.97)}button:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+.toggle{margin-left:auto;display:flex;background:var(--secondary,#8882);border-radius:9px;padding:3px;gap:3px}
+.toggle button{font-size:12px;padding:6px 10px;border-radius:6px}
+.toggle [aria-pressed=true]{background:var(--card,Canvas);box-shadow:0 1px 4px #0002}
+.terminal{background:var(--terminal);border-radius:var(--radius,12px);padding:16px 0;overflow:auto}
+pre span[style*="background:rgb"]{box-shadow:0 1px 0 0 var(--tilebar,#1f212a),0 -1px 0 0 var(--tilebar,#1f212a)}pre{margin:0;white-space:pre;font:clamp(10px,1.77cqw,14px)/1.34 var(--mono);font-variant-ligatures:none;letter-spacing:0}
+.mobile{margin-top:24px}
+.pair{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
+.phone{background:var(--phone);color:var(--text);border:4px solid #34353e;border-radius:36px;padding:12px 15px 10px;min-width:0;position:relative;overflow:hidden;font-size:14px;line-height:1.42;letter-spacing:-.015em;display:flex;flex-direction:column;min-height:567px}
+.top,.line,.item,.tabs,.nav,.actions{display:flex;align-items:center;gap:9px}
+.top{padding:0 7px;justify-content:space-between;font-weight:650;font-size:12px;position:relative}
+.island{border-radius:13px;background:#060609;width:29%;height:21px;position:absolute;left:35.5%}
+.batt{width:20px;height:10px;border:1px solid #999;border-radius:3px;padding:1px;display:inline-flex}
+.batt:before{content:'';width:14px;background:var(--text);border-radius:1px}
+.line{margin-top:19px}.line strong{font-size:25px;letter-spacing:-1px}
+.end{margin-left:auto}.sub{color:var(--sub);font-size:12px}
+.search{margin:13px 0 17px;padding:9px 12px;background:var(--tile);border-radius:12px;color:var(--sub);display:flex;align-items:center;gap:8px}
+.item{padding:8px 3px;font-weight:600}.branch{padding:10px;border-radius:12px;margin:2px 0 3px 9px;font-size:13px;color:#d6d6df}
+.branch .sub{float:right;margin-left:5px}
+.active{background:#302b43;color:#eee8ff}.active .sub{color:var(--lilac)}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--mint)}
+.badge{color:#ffd08a;font-size:11px;margin-top:3px}
+.label{font-size:11px;letter-spacing:.07em;color:var(--sub);text-transform:uppercase;font-weight:600;margin:9px 0 4px}
+.bottom{margin-top:auto}.lineup{border-top:1px solid var(--stroke);padding-top:12px}.avatar{font:700 12px var(--mono);color:var(--mint)}
+.home{height:4px;border-radius:5px;background:#eee;width:36%;margin:16px auto 0}
+.nav{margin:15px 0 17px;justify-content:space-between}.center{text-align:center}
+.user{max-width:90%;background:#343044;color:#eee7ff;padding:10px 13px;border-radius:17px 17px 5px 17px;align-self:flex-end;font-size:13px}
+.response{font-size:13px;margin:5px 0 9px}.actor{font-weight:600;font-size:13px;margin:14px 0 5px}
+.review{border:1px solid #534635;padding:12px;border-radius:15px;background:#242328;margin-top:12px}
+.review b{color:#ffce86;font-size:13px}.ok .review{border-color:#345649}.ok .review b{color:var(--mint)}
+.file{display:flex;align-items:center;font-size:12px;margin:10px 0 6px;gap:6px}
+.patch{font:12px/1.8 var(--mono);margin:0 -3px}.patch div{padding:1px 8px}.minus{color:#ffa8ac;background:#3d282e}.plus{color:var(--mint);background:#1b3831}
+.actions{margin-top:13px}.actions button{background:#39383f;padding:11px 8px;border-radius:11px;flex:1;font-size:13px;font-weight:600}
+.actions .allow{background:var(--lilac);color:#211c34;flex:1.75}
+.composer{border:1px solid #40414c;background:var(--tile);padding:11px;border-radius:18px;color:var(--sub);font-size:13px;margin-top:18px}
+.tabs{margin-top:15px;color:#d6d7e2;font-size:11px}.send{margin-left:auto;padding:5px;border-radius:50%;background:#41424d}
+svg{width:18px;height:18px;vertical-align:middle;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round}
+.small{display:none}@container(max-width:605px){.wide{display:none}.small{display:inline}.pair{grid-template-columns:1fr;max-width:370px;margin:auto}.phone:first-child{display:none}header small{display:none}.toggle button{font-size:11px;padding:5px 7px}.mobile small{display:inline}.terminal{padding:10px 0}pre{font-size:min(14px,2.96cqw)}}
+@media(prefers-reduced-motion:reduce){button{transition:none}}
+</style>
+<main>
+<header><b>Terminal</b><small>Ratatui · captured run</small><div class="toggle"><button id="review" aria-pressed="true">Review</button><button id="denied">Denied</button><button id="applied" aria-pressed="false">Applied</button></div></header>
+<div class="terminal" tabindex="0" aria-label="Terminal capture, scroll horizontally on small screens">
+<pre id="before"><span class="wide">
+  <span style="color:rgb(115,226,191);">=^..^= </span><span style="color:rgb(115,226,191);font-weight:700"></span><span style="color:rgb(235,235,242);font-weight:700">meowfik</span><span style="color:rgb(157,161,180);"></span><span style="color:rgb(157,161,180);">   /   </span><span style="color:rgb(235,235,242);">Retry timeout</span>                                       <span style="color:rgb(115,226,191);">  ● LOCAL DEMO</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(191,170,255);font-weight:700">▌ You  </span><span style="color:rgb(235,235,242);"></span><span style="color:rgb(235,235,242);">Raise the timeout by 2 seconds.</span>                          <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">Session</span><span style="background:rgb(31,33,42);">              </span>
+  <span style="font-weight:700"></span><span style="color:rgb(115,226,191);font-weight:700">  Meowfik</span>                                                       <span style="background:rgb(31,33,42);">                       </span>
+  <span style="color:rgb(235,235,242);">  One setting. Here&#x27;s the exact change.</span>                         <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Workspace</span><span style="background:rgb(31,33,42);">            </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(235,235,242);background:rgb(31,33,42);">local / fixture</span><span style="background:rgb(31,33,42);">      </span>
+  <span style="color:rgb(157,161,180);">  ✓ Read virtual config.toml</span>                                    <span style="background:rgb(31,33,42);">                       </span>
+  <span style="background:rgb(31,33,42);">                                                              </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Agent</span><span style="background:rgb(31,33,42);">                </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">config.toml</span><span style="color:rgb(115,226,191);"></span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">    +1 </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">−1</span><span style="background:rgb(31,33,42);">                                        </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(235,235,242);background:rgb(31,33,42);">Scripted worker</span><span style="background:rgb(31,33,42);">      </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">- timeout_ms = 3000</span><span style="background:rgb(31,33,42);">                                         </span>  <span style="background:rgb(31,33,42);">                       </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">+ timeout_ms = 5000</span><span style="background:rgb(31,33,42);">                                         </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Run</span><span style="background:rgb(31,33,42);">                  </span>
+  <span style="background:rgb(31,33,42);">                                                              </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(191,170,255);background:rgb(31,33,42);">#6ad962cf</span><span style="background:rgb(31,33,42);">            </span>
+                                                                  <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Event  001</span><span style="background:rgb(31,33,42);">           </span>
+  <span style="color:rgb(255,201,121);">▌ </span><span style="color:rgb(255,201,121);font-weight:700">Approval needed</span><span style="color:rgb(157,161,180);"></span><span style="color:rgb(157,161,180);">   120s</span>                                        <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">                       </span>
+  <span style="color:rgb(235,235,242);">  [a] Approve once   [d] Deny   [c] Cancel</span>                      <span style="background:rgb(31,33,42);">                       </span>
+
+  <span style="color:rgb(157,161,180);">[q] Quit    [tab] Session      SQLite fixture only · No files edited                   </span></span><span class="small">
+  <span style="color:rgb(115,226,191);">=^..^= </span><span style="color:rgb(115,226,191);font-weight:700"></span><span style="color:rgb(235,235,242);font-weight:700">meowfik</span><span style="color:rgb(157,161,180);"></span><span style="color:rgb(157,161,180);">   /   </span><span style="color:rgb(235,235,242);">Retry timeout</span>  <span style="color:rgb(115,226,191);">  ● LOCAL DEMO</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(191,170,255);font-weight:700">▌ You  </span><span style="color:rgb(235,235,242);"></span><span style="color:rgb(235,235,242);">Raise the timeout by 2 seconds.</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(115,226,191);font-weight:700">  Meowfik</span>
+  <span style="color:rgb(235,235,242);">  One setting. Here&#x27;s the exact change.</span>
+
+  <span style="color:rgb(157,161,180);">  ✓ Read virtual config.toml</span>
+  <span style="background:rgb(31,33,42);">                                                  </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">config.toml</span><span style="color:rgb(115,226,191);"></span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">    +1 </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">−1</span><span style="background:rgb(31,33,42);">                            </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">- timeout_ms = 3000</span><span style="background:rgb(31,33,42);">                             </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">+ timeout_ms = 5000</span><span style="background:rgb(31,33,42);">                             </span>
+  <span style="background:rgb(31,33,42);">                                                  </span>
+
+  <span style="color:rgb(255,201,121);">▌ </span><span style="color:rgb(255,201,121);font-weight:700">Approval needed</span><span style="color:rgb(157,161,180);"></span><span style="color:rgb(157,161,180);">   120s</span>
+
+  <span style="color:rgb(235,235,242);">  [a] Approve once   [d] Deny   [c] Cancel</span>
+
+  <span style="color:rgb(157,161,180);">[q] Quit    SQLite fixture only                   </span></span></pre><pre id="after" hidden><span class="wide">
+  <span style="color:rgb(115,226,191);">=^..^= </span><span style="color:rgb(115,226,191);font-weight:700"></span><span style="color:rgb(235,235,242);font-weight:700">meowfik</span><span style="color:rgb(157,161,180);"></span><span style="color:rgb(157,161,180);">   /   </span><span style="color:rgb(235,235,242);">Retry timeout</span>                                       <span style="color:rgb(115,226,191);">  ● LOCAL DEMO</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(191,170,255);font-weight:700">▌ You  </span><span style="color:rgb(235,235,242);"></span><span style="color:rgb(235,235,242);">Raise the timeout by 2 seconds.</span>                          <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">Session</span><span style="background:rgb(31,33,42);">              </span>
+  <span style="font-weight:700"></span><span style="color:rgb(115,226,191);font-weight:700">  Meowfik</span>                                                       <span style="background:rgb(31,33,42);">                       </span>
+  <span style="color:rgb(235,235,242);">  One setting. Here&#x27;s the exact change.</span>                         <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Workspace</span><span style="background:rgb(31,33,42);">            </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(235,235,242);background:rgb(31,33,42);">local / fixture</span><span style="background:rgb(31,33,42);">      </span>
+  <span style="color:rgb(157,161,180);">  ✓ Read virtual config.toml</span>                                    <span style="background:rgb(31,33,42);">                       </span>
+  <span style="background:rgb(31,33,42);">                                                              </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Agent</span><span style="background:rgb(31,33,42);">                </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">config.toml</span><span style="color:rgb(115,226,191);"></span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">    +1 </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">−1</span><span style="background:rgb(31,33,42);">                                        </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(235,235,242);background:rgb(31,33,42);">Scripted worker</span><span style="background:rgb(31,33,42);">      </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">- timeout_ms = 3000</span><span style="background:rgb(31,33,42);">                                         </span>  <span style="background:rgb(31,33,42);">                       </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">+ timeout_ms = 5000</span><span style="background:rgb(31,33,42);">                                         </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Run</span><span style="background:rgb(31,33,42);">                  </span>
+  <span style="background:rgb(31,33,42);">                                                              </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(191,170,255);background:rgb(31,33,42);">#6ad962cf</span><span style="background:rgb(31,33,42);">            </span>
+                                                                  <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Event  004</span><span style="background:rgb(31,33,42);">           </span>
+  <span style="color:rgb(115,226,191);">▌ </span><span style="color:rgb(115,226,191);font-weight:700">Applied to fixture</span>                                            <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">                       </span>
+  <span style="color:rgb(235,235,242);">  [n] New proposal</span>                                              <span style="background:rgb(31,33,42);">                       </span>
+
+  <span style="color:rgb(157,161,180);">[q] Quit    [tab] Session      SQLite fixture only · No files edited                   </span></span><span class="small">
+  <span style="color:rgb(115,226,191);">=^..^= </span><span style="color:rgb(115,226,191);font-weight:700"></span><span style="color:rgb(235,235,242);font-weight:700">meowfik</span><span style="color:rgb(157,161,180);"></span><span style="color:rgb(157,161,180);">   /   </span><span style="color:rgb(235,235,242);">Retry timeout</span>  <span style="color:rgb(115,226,191);">  ● LOCAL DEMO</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(191,170,255);font-weight:700">▌ You  </span><span style="color:rgb(235,235,242);"></span><span style="color:rgb(235,235,242);">Raise the timeout by 2 seconds.</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(115,226,191);font-weight:700">  Meowfik</span>
+  <span style="color:rgb(235,235,242);">  One setting. Here&#x27;s the exact change.</span>
+
+  <span style="color:rgb(157,161,180);">  ✓ Read virtual config.toml</span>
+  <span style="background:rgb(31,33,42);">                                                  </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">config.toml</span><span style="color:rgb(115,226,191);"></span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">    +1 </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">−1</span><span style="background:rgb(31,33,42);">                            </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">- timeout_ms = 3000</span><span style="background:rgb(31,33,42);">                             </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">+ timeout_ms = 5000</span><span style="background:rgb(31,33,42);">                             </span>
+  <span style="background:rgb(31,33,42);">                                                  </span>
+
+  <span style="color:rgb(115,226,191);">▌ </span><span style="color:rgb(115,226,191);font-weight:700">Applied to fixture</span>
+
+  <span style="color:rgb(235,235,242);">  [n] New proposal</span>
+
+  <span style="color:rgb(157,161,180);">[q] Quit    SQLite fixture only                   </span></span></pre><pre id="declined" hidden><span class="wide">
+  <span style="color:rgb(115,226,191);">=^..^= </span><span style="color:rgb(115,226,191);font-weight:700"></span><span style="color:rgb(235,235,242);font-weight:700">meowfik</span><span style="color:rgb(157,161,180);"></span><span style="color:rgb(157,161,180);">   /   </span><span style="color:rgb(235,235,242);">Retry timeout</span>                                       <span style="color:rgb(115,226,191);">  ● LOCAL DEMO</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(191,170,255);font-weight:700">▌ You  </span><span style="color:rgb(235,235,242);"></span><span style="color:rgb(235,235,242);">Raise the timeout by 2 seconds.</span>                          <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">Session</span><span style="background:rgb(31,33,42);">              </span>
+  <span style="font-weight:700"></span><span style="color:rgb(115,226,191);font-weight:700">  Meowfik</span>                                                       <span style="background:rgb(31,33,42);">                       </span>
+  <span style="color:rgb(235,235,242);">  One setting. Here&#x27;s the exact change.</span>                         <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Workspace</span><span style="background:rgb(31,33,42);">            </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(235,235,242);background:rgb(31,33,42);">local / fixture</span><span style="background:rgb(31,33,42);">      </span>
+  <span style="color:rgb(157,161,180);">  ✓ Read virtual config.toml</span>                                    <span style="background:rgb(31,33,42);">                       </span>
+  <span style="background:rgb(31,33,42);">                                                              </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Agent</span><span style="background:rgb(31,33,42);">                </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">config.toml</span><span style="color:rgb(115,226,191);"></span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">    +1 </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">−1</span><span style="background:rgb(31,33,42);">                                        </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(235,235,242);background:rgb(31,33,42);">Scripted worker</span><span style="background:rgb(31,33,42);">      </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">- timeout_ms = 3000</span><span style="background:rgb(31,33,42);">                                         </span>  <span style="background:rgb(31,33,42);">                       </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">+ timeout_ms = 5000</span><span style="background:rgb(31,33,42);">                                         </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Run</span><span style="background:rgb(31,33,42);">                  </span>
+  <span style="background:rgb(31,33,42);">                                                              </span>  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(191,170,255);background:rgb(31,33,42);">#0e301c90</span><span style="background:rgb(31,33,42);">            </span>
+                                                                  <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(157,161,180);background:rgb(31,33,42);">Event  002</span><span style="background:rgb(31,33,42);">           </span>
+  <span style="color:rgb(255,147,157);">▌ </span><span style="color:rgb(255,147,157);font-weight:700">Denied</span>                                                        <span style="background:rgb(31,33,42);">                       </span>
+                                                                  <span style="background:rgb(31,33,42);">                       </span>
+  <span style="color:rgb(235,235,242);">  [n] New proposal</span>                                              <span style="background:rgb(31,33,42);">                       </span>
+
+  <span style="color:rgb(157,161,180);">[q] Quit    [tab] Session      SQLite fixture only · No files edited                   </span></span><span class="small">
+  <span style="color:rgb(115,226,191);">=^..^= </span><span style="color:rgb(115,226,191);font-weight:700"></span><span style="color:rgb(235,235,242);font-weight:700">meowfik</span><span style="color:rgb(157,161,180);"></span><span style="color:rgb(157,161,180);">   /   </span><span style="color:rgb(235,235,242);">Retry timeout</span>  <span style="color:rgb(115,226,191);">  ● LOCAL DEMO</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(191,170,255);font-weight:700">▌ You  </span><span style="color:rgb(235,235,242);"></span><span style="color:rgb(235,235,242);">Raise the timeout by 2 seconds.</span>
+
+  <span style="font-weight:700"></span><span style="color:rgb(115,226,191);font-weight:700">  Meowfik</span>
+  <span style="color:rgb(235,235,242);">  One setting. Here&#x27;s the exact change.</span>
+
+  <span style="color:rgb(157,161,180);">  ✓ Read virtual config.toml</span>
+  <span style="background:rgb(31,33,42);">                                                  </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="background:rgb(31,33,42);font-weight:700"></span><span style="color:rgb(235,235,242);background:rgb(31,33,42);font-weight:700">config.toml</span><span style="color:rgb(115,226,191);"></span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">    +1 </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">−1</span><span style="background:rgb(31,33,42);">                            </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(255,147,157);background:rgb(31,33,42);">- timeout_ms = 3000</span><span style="background:rgb(31,33,42);">                             </span>
+  <span style="background:rgb(31,33,42);">  </span><span style="color:rgb(115,226,191);background:rgb(31,33,42);">+ timeout_ms = 5000</span><span style="background:rgb(31,33,42);">                             </span>
+  <span style="background:rgb(31,33,42);">                                                  </span>
+
+  <span style="color:rgb(255,147,157);">▌ </span><span style="color:rgb(255,147,157);font-weight:700">Denied</span>
+
+  <span style="color:rgb(235,235,242);">  [n] New proposal</span>
+
+  <span style="color:rgb(157,161,180);">[q] Quit    SQLite fixture only                   </span></span></pre>
+</div>
+<header class="mobile"><b>iPhone</b><small>SwiftUI concept · simulated approval</small></header>
+<div class="pair">
+<section class="phone">
+<div class="top">9:41<span class="island"></span><span><svg viewBox="0 0 20 16" style="fill:currentColor;stroke:none"><path d="M1 14V11H4V14ZM6 14V8H9V14ZM11 14V5H14V14ZM16 14V2H19V14Z"/></svg> &nbsp; <i class="batt"></i></span></div>
+<div class="line"><strong>Threads</strong><span class="end" style="color:var(--lilac)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 5H5a2 2 0 0 0-2 2v12q0 2 2 2h12q2 0 2-2v-6 M9 15l1-4 10-10 3 3-10 10Z"/></svg></span></div>
+<div class="search"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M16 16l5 5 M18 10a8 8 0 1 1 -16 0a8 8 0 1 1 16 0"/></svg> Search threads</div>
+<div class="label">Projects</div>
+<div class="item"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7V5q0-1 2-1h6l2 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V7Z M2 10H22"/></svg> harness <span class="sub end">⌄</span></div>
+<div class="branch active"><span class="sub">Now</span>Retry timeout<div class="badge" id="badge">● &nbsp;Needs approval</div></div>
+<div class="branch"><span class="sub">21m</span>Restore a dropped session</div>
+<div class="branch"><span class="sub">2h</span>Scope memory by project</div>
+<div class="item"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7V5q0-1 2-1h6l2 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V7Z M2 10H22"/></svg> firmware <span class="sub end">⌄</span></div>
+<div class="branch"><span class="sub">Tue</span>Read the board temperature</div>
+<div class="branch"><span class="sub">Mon</span>Bridge RPC setup</div>
+<div class="bottom"><div class="item lineup"><span class="avatar">=^..^=</span><div>Meowfik<div class="sub">UNO Q · Tailscale</div></div><span class="dot end"></span></div><div class="home"></div></div>
+</section>
+<section class="phone">
+<div class="top">9:41<span class="island"></span><span><svg viewBox="0 0 20 16" style="fill:currentColor;stroke:none"><path d="M1 14V11H4V14ZM6 14V8H9V14ZM11 14V5H14V14ZM16 14V2H19V14Z"/></svg> &nbsp; <i class="batt"></i></span></div>
+<div class="nav"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Z M9 4v16"/></svg><div class="center"><b>Retry timeout</b><div class="sub">harness &nbsp;·&nbsp; laptop</div></div><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h1 M11 12h1 M18 12h1"/></svg></div>
+<div class="user">Raise the timeout by 2 seconds.</div>
+<div class="actor"><span class="avatar">=^..^=</span> &nbsp;Meowfik</div>
+<div class="sub">✓ &nbsp;Read config.toml</div>
+<div class="response">One setting. Here's the exact change.</div>
+<div class="review">
+<b id="state" aria-live="polite">Approval needed</b>
+<div class="file"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5Z M14 2v6h5 M8 12h8 M8 16h5"/></svg> config.toml <span class="end" style="color:var(--mint)">+1</span><span style="color:#ffa8ac">−1</span></div>
+<div class="patch"><div class="minus">− timeout_ms = 3000</div><div class="plus">+ timeout_ms = 5000</div></div>
+<div class="actions"><button id="deny">Deny</button><button class="allow" id="allow">Approve once</button></div>
+</div>
+<div class="bottom"><div class="composer">Message Meowfik<div class="tabs"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16 M12 4v16"/></svg> Scripted ⌄ &nbsp; Supervised ⌄ <span class="send"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 20V4 M5 11l7-7 7 7"/></svg></span></div></div><div class="home"></div></div>
+</section>
+</div>
+</main>
+<script>
+const el=id=>document.getElementById(id)
+function select(mode){
+const ok=mode==='applied', pending=mode==='review'
+document.body.classList.toggle('ok',ok)
+el('before').hidden=!pending
+el('declined').hidden=pending||ok
+el('denied').setAttribute('aria-pressed',String(mode==='denied'))
+el('after').hidden=!ok
+el('review').setAttribute('aria-pressed',String(pending))
+el('applied').setAttribute('aria-pressed',String(ok))
+el('state').textContent=pending?'Approval needed':ok?'✓ Applied to fixture':'Denied · no changes'
+el('badge').textContent=pending?'●  Needs approval':ok?'✓  Applied':'Denied'
+el('deny').hidden=!pending
+el('allow').textContent=pending?'Approve once':'Reset preview'
+el('allow').onclick=()=>select(pending?'applied':'review')
+}
+el('review').onclick=()=>select('review')
+el('applied').onclick=()=>select('applied')
+el('denied').onclick=el('deny').onclick=()=>select('denied')
+select('review')
+</script>
+</html>

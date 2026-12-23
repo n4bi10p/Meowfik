@@ -1,0 +1,337 @@
+use super::*;
+use futures_util::{SinkExt, StreamExt};
+use std::{io::Write, os::unix::fs::MetadataExt};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+#[derive(clap::Subcommand)]
+pub enum Action {
+    /// Start a private gateway on 127.0.0.1.
+    Serve {
+        #[arg(long, default_value_t = 7887)]
+        port: u16,
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Trusted directory containing NAME/SKILL.md instructions.
+        #[arg(long)]
+        skills: Option<PathBuf>,
+        /// Trusted stdio tool server configuration (runs on this host).
+        #[arg(long)]
+        mcp: Option<PathBuf>,
+    },
+    /// Mint a device credential locally on the gateway host.
+    Pair {
+        #[arg(long,value_parser=["worker","viewer","operator"])]
+        role: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// List local device grants.
+    Devices,
+    /// Revoke a local device grant.
+    Revoke {
+        device: String,
+    },
+    /// Share one directory until this process exits.
+    Worker {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        allow_edits: bool,
+    },
+    Workers,
+    Threads,
+    /// Read the next 128 events as JSON.
+    Log {
+        #[arg(default_value = "main")]
+        thread: String,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
+    /// Follow a thread until interrupted.
+    Attach {
+        #[arg(default_value = "main")]
+        thread: String,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
+    /// Start a turn. Supply --id for safe retries.
+    Chat {
+        #[arg(long, default_value = "main")]
+        thread: String,
+        #[arg(long)]
+        worker: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        detach: bool,
+        text: String,
+    },
+    Approve {
+        approval: String,
+    },
+    Deny {
+        approval: String,
+    },
+    Cancel {
+        run: String,
+    },
+    /// Open the live terminal client.
+    Tui {
+        #[arg(long, default_value = "main")]
+        thread: String,
+        #[arg(long)]
+        worker: Option<String>,
+    },
+}
+impl Default for Action {
+    fn default() -> Self {
+        Self::Tui {
+            thread: "main".into(),
+            worker: None,
+        }
+    }
+}
+pub type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    url: reqwest::Url,
+    token: String,
+}
+impl Client {
+    fn new(path: &Path) -> Result<Self> {
+        let meta = path
+            .symlink_metadata()
+            .context("missing token. Run meowfik serve first or set MEOWFIK_TOKEN_FILE")?;
+        ensure!(
+            meta.is_file() && meta.mode() & 0o077 == 0 && meta.len() < 1024,
+            "use a private token file (0600)"
+        );
+        let token = std::fs::read_to_string(path)?.trim().to_owned();
+        ensure!(
+            token.len() == 72 && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
+            "invalid token file"
+        );
+        let url = endpoint(
+            &std::env::var("MEOWFIK_URL").unwrap_or_else(|_| "http://127.0.0.1:7887".into()),
+        )?;
+        ensure!(url.path() == "/", "expected gateway origin");
+        Ok(Self {
+            http: http()?,
+            url,
+            token,
+        })
+    }
+    async fn request(&self, path: &str, data: Option<Value>) -> Result<Value> {
+        let url = self.url.join(&format!("/v1/{path}"))?;
+        let req = if let Some(data) = data {
+            self.http.post(url).json(&data)
+        } else {
+            self.http.get(url)
+        };
+        let response = req
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("gateway unavailable")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("gateway {status} · {}", clean(&response.text().await?))
+        }
+        Ok(response.json().await?)
+    }
+    pub async fn session(&self) -> Result<Value> {
+        self.request("session", None).await
+    }
+    pub async fn submit(&self, turn: Turn) -> Result<Value> {
+        self.request("turns", Some(json!(turn))).await
+    }
+    pub async fn decide(&self, verb: &str, id: &str) -> Result<Value> {
+        ensure!(
+            valid(id) && matches!(verb, "approve" | "deny" | "cancel"),
+            "invalid decision or id"
+        );
+        self.request(&format!("decisions/{verb}/{id}"), Some(json!({})))
+            .await
+    }
+    async fn socket(&self, path: &str) -> Result<Socket> {
+        let mut url = self.url.join(&format!("/v1/{path}"))?;
+        url.set_scheme(if self.url.scheme() == "https" {
+            "wss"
+        } else {
+            "ws"
+        })
+        .map_err(|_| anyhow::anyhow!("invalid URL"))?;
+        let mut req = url.as_str().into_client_request()?;
+        let mut header = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+            "Bearer {}",
+            self.token
+        ))?;
+        header.set_sensitive(true);
+        req.headers_mut().insert("authorization", header);
+        Ok(
+            tokio::time::timeout(Duration::from_secs(10), connect_async(req))
+                .await
+                .context("gateway handshake timed out")?
+                .context("gateway connection failed")?
+                .0,
+        )
+    }
+    pub async fn feed(&self, thread: &str, after: u64) -> Result<Socket> {
+        ensure!(valid(thread), "invalid thread");
+        self.socket(&format!("control?thread={thread}&after={after}"))
+            .await
+    }
+    async fn follow(&self, thread: &str, after: u64, run: Option<&str>) -> Result<()> {
+        let mut socket = self.feed(thread, after).await?;
+        let mut streaming = false;
+        loop {
+            let event: Event = receive(&mut socket).await?;
+            if run.is_some_and(|r| event.run != r) {
+                continue;
+            }
+            let mut stdout = std::io::stdout().lock();
+            if event.kind == "delta" {
+                write!(stdout, "{}", clean(&event.line()))?;
+                stdout.flush()?;
+                streaming = true;
+                continue;
+            }
+            if streaming && event.kind != "usage" {
+                writeln!(stdout)?;
+            }
+            if event.kind == "usage" && streaming {
+                continue;
+            }
+            if !(streaming && event.kind == "completed") && (run.is_none() || event.kind != "user")
+            {
+                writeln!(stdout, "{}", clean(&event.line()))?;
+            }
+            streaming = false;
+            if run.is_some() && event.terminal() {
+                ensure!(event.kind == "completed", "turn {}", event.kind);
+                return Ok(());
+            }
+        }
+    }
+    async fn work(&self, root: workspace::Root, edits: bool) -> Result<()> {
+        let mut socket = self.socket(&format!("worker?edits={edits}")).await?;
+        eprintln!(
+            "Worker connected · {}",
+            if edits {
+                "reviewed edits enabled"
+            } else {
+                "read only"
+            }
+        );
+        let mut root = root;
+        loop {
+            let job: Job = receive(&mut socket).await?;
+            let (returned, result) = tokio::task::spawn_blocking(move || {
+                let r = root.handle(job.op);
+                (root, r)
+            })
+            .await?;
+            root = returned;
+            let reply = Reply {
+                id: job.id,
+                result: result.map_err(|e| e.to_string()),
+            };
+            socket
+                .send(Message::Text(serde_json::to_string(&reply)?.into()))
+                .await?;
+        }
+    }
+}
+pub async fn receive<T: serde::de::DeserializeOwned>(socket: &mut Socket) -> Result<T> {
+    loop {
+        match socket.next().await.context("gateway disconnected")?? {
+            Message::Text(text) => return Ok(serde_json::from_str(&text)?),
+            Message::Ping(_) => socket.flush().await?,
+            Message::Pong(_) => (),
+            _ => bail!("gateway closed connection"),
+        }
+    }
+}
+
+#[tokio::main(worker_threads = 2)]
+pub async fn run(action: Action) -> Result<()> {
+    let home = std::env::var_os("MEOWFIK_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/meowfik")))
+        .context("set MEOWFIK_HOME")?;
+    let path = std::env::var_os("MEOWFIK_TOKEN_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("operator.token"));
+    let client = || Client::new(&path);
+    let result = match action {
+        Action::Serve {
+            port,
+            profile,
+            skills,
+            mcp,
+        } => return gateway::serve(home, port, profile, skills, mcp).await,
+        Action::Pair { role, out } => Db::open(&home)?.pair(&role, &out)?,
+        Action::Devices => Db::open(&home)?.devices()?,
+        Action::Revoke { device } => Db::open(&home)?.revoke(&device)?,
+        Action::Worker { root, allow_edits } => {
+            let client = client()?;
+            ensure!(
+                !path.canonicalize()?.starts_with(root.canonicalize()?),
+                "credential inside workspace"
+            );
+            return client
+                .work(
+                    workspace::Root::open(&root, allow_edits, &home)?,
+                    allow_edits,
+                )
+                .await;
+        }
+        Action::Workers => client()?.request("workers", None).await?,
+        Action::Threads => client()?.request("threads", None).await?,
+        Action::Log { thread, after } => {
+            ensure!(valid(&thread), "invalid thread");
+            client()?
+                .request(&format!("threads/{thread}/events?after={after}"), None)
+                .await?
+        }
+        Action::Attach { thread, after } => return client()?.follow(&thread, after, None).await,
+        Action::Chat {
+            thread,
+            worker,
+            id,
+            detach,
+            text,
+        } => {
+            let client = client()?;
+            let receipt = client
+                .submit(Turn {
+                    thread: thread.clone(),
+                    worker,
+                    id: id.unwrap_or_else(uuid),
+                    text,
+                })
+                .await?;
+            if !detach {
+                let run = receipt["run"].as_str().context("missing run")?;
+                eprintln!("Run {run}");
+                return client
+                    .follow(
+                        &thread,
+                        receipt["after"].as_u64().context("missing cursor")?,
+                        Some(run),
+                    )
+                    .await;
+            }
+            receipt
+        }
+        Action::Approve { approval } => client()?.decide("approve", &approval).await?,
+        Action::Deny { approval } => client()?.decide("deny", &approval).await?,
+        Action::Cancel { run } => client()?.decide("cancel", &run).await?,
+        Action::Tui { thread, worker } => return terminal::open(client()?, thread, worker).await,
+    };
+    crate::json(result)
+}

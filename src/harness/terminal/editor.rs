@@ -1,0 +1,166 @@
+use super::*;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Show all commands"),
+    ("/remember", "Save a fact in this thread"),
+    ("/recall", "Search thread memory"),
+    ("/forget", "Remove a saved fact by ID"),
+    ("/list", "List workspace files"),
+    ("/read", "Read a file on the worker"),
+    ("/replace", "Propose a text replacement"),
+    ("/skills", "List installed skills"),
+    ("/skill", "Run a skill with a task"),
+    ("/mcp", "Inspect or call an MCP tool"),
+];
+
+#[derive(Default)]
+pub struct Editor {
+    pub text: String,
+    cursor: usize,
+    pub selected: usize,
+    pub dismissed: bool,
+    pub history: VecDeque<String>,
+    recall: Option<usize>,
+    draft: String,
+}
+
+impl Editor {
+    pub fn choices(&self) -> Vec<(&'static str, &'static str)> {
+        if self.dismissed || !self.text.starts_with('/') || self.text.contains(char::is_whitespace)
+        {
+            return vec![];
+        }
+        COMMANDS
+            .iter()
+            .copied()
+            .filter(|(name, _)| name.starts_with(&self.text))
+            .collect()
+    }
+    pub fn set(&mut self, value: String) {
+        self.cursor = value.len();
+        self.text = value;
+        self.selected = 0;
+        self.dismissed = false;
+        self.recall = None;
+    }
+    pub fn usage(&self) -> Option<&'static str> {
+        let (command, _) = self.text.split_once(' ')?;
+        Some(match command {
+            "/remember" => "/remember <fact>",
+            "/recall" => "/recall <search terms>",
+            "/forget" => "/forget <fact ID>",
+            "/list" => "/list [directory]",
+            "/read" => "/read <relative path>",
+            "/replace" => r#"/replace {"path":"file","old":"before","new":"after"}"#,
+            "/skill" => "/skill <name> <task>",
+            "/mcp" => "/mcp [tool] [JSON arguments]",
+            _ => return None,
+        })
+    }
+    pub fn choose(&mut self) -> bool {
+        let Some(&(name, _)) = self.choices().get(self.selected) else {
+            return false;
+        };
+        self.set(format!("{name} "));
+        true
+    }
+    pub fn navigate(&mut self, up: bool) {
+        let n = self.choices().len();
+        if n > 0 {
+            self.selected = (self.selected + if up { n - 1 } else { 1 }) % n;
+            return;
+        }
+        if self.history.is_empty() {
+            return;
+        }
+        let index = match (self.recall, up) {
+            (None, false) => return,
+            (None, true) => {
+                self.draft = self.text.clone();
+                0
+            }
+            (Some(0), false) => {
+                let draft = std::mem::take(&mut self.draft);
+                self.set(draft);
+                return;
+            }
+            (Some(n), false) => n - 1,
+            (Some(n), true) => (n + 1).min(self.history.len() - 1),
+        };
+        self.set(self.history[index].clone());
+        self.recall = Some(index);
+        self.dismissed = true;
+    }
+    pub fn insert(&mut self, text: &str) {
+        if self.text.len() + text.len() > 16384 {
+            return;
+        }
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.reset_selection();
+    }
+    fn reset_selection(&mut self) {
+        self.recall = None;
+        self.dismissed = false;
+        self.selected = 0;
+    }
+    pub fn edit(&mut self, key: KeyCode) {
+        let prev = self.text[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let next = self.cursor
+            + self.text[self.cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len);
+        match key {
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Left => self.cursor = prev,
+            KeyCode::Right => self.cursor = next,
+            KeyCode::Backspace => {
+                self.text.drain(prev..self.cursor);
+                self.cursor = prev;
+                self.reset_selection();
+            }
+            KeyCode::Delete => {
+                self.text.drain(self.cursor..next);
+                self.reset_selection();
+            }
+            _ => (),
+        }
+    }
+
+    // Wrap by terminal cells, keeping wide glyphs together and the caret visible.
+    pub fn rows(&self, width: usize) -> (Vec<String>, usize, usize) {
+        let mut rows = vec![String::new()];
+        let mut col = 0;
+        let mut caret = None;
+        for (pos, g) in self.text.grapheme_indices(true) {
+            let n = g.width();
+            if g != "\n" && col + n > width {
+                rows.push(String::new());
+                col = 0
+            }
+            if pos == self.cursor {
+                caret = Some((col, rows.len() - 1))
+            }
+            if g == "\n" {
+                rows.push(String::new());
+                col = 0;
+                continue;
+            }
+            rows.last_mut().unwrap().push_str(g);
+            col += n;
+        }
+        if col >= width && self.cursor == self.text.len() {
+            rows.push(String::new());
+            col = 0
+        }
+        let (x, y) = caret.unwrap_or((col, rows.len() - 1));
+        (rows, x, y)
+    }
+}

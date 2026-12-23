@@ -1,0 +1,404 @@
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+const BIN: &str = env!("CARGO_BIN_EXE_meowfik");
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn wait(mut check: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        assert!(start.elapsed() < Duration::from_secs(8), "timed out");
+        sleep(Duration::from_millis(60));
+    }
+}
+fn command(home: &Path, url: &str) -> Command {
+    let mut c = Command::new(BIN);
+    c.env("MEOWFIK_HOME", home)
+        .env("MEOWFIK_URL", url)
+        .env_remove("MEOWFIK_TOKEN_FILE")
+        .env_remove("MEOWFIK_MODEL")
+        .env_remove("MEOWFIK_ENDPOINT");
+    c
+}
+fn launch(c: &mut Command) -> Process {
+    Process(c.stdout(Stdio::null()).spawn().unwrap())
+}
+fn output(c: &mut Command) -> Value {
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+#[test]
+fn two_operators_worker_revoke_replay_and_stale_patch() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("workspace")
+        .tempdir()
+        .unwrap();
+    let file = root.path().join("test.txt");
+    std::fs::write(&file, "before\n").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("home"), &url);
+    let serve = || launch(cli().args(["serve", "--port", &port.to_string()]));
+    let server = serve();
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    wait(ready);
+    let device = |name: &str, role: &str| {
+        let path = state.path().join(name);
+        let id = output(cli().args(["pair", "--role", role, "--out"]).arg(&path));
+        (id["device"].as_str().unwrap().to_owned(), path)
+    };
+    let (worker, token) = device("laptop", "worker");
+    let (id, other) = device("second", "operator");
+    let second = || {
+        let mut c = cli();
+        c.env("MEOWFIK_TOKEN_FILE", &other);
+        c
+    };
+    assert!(
+        !cli()
+            .env("MEOWFIK_TOKEN_FILE", &token)
+            .arg("threads")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let worker_proc = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", &token)
+            .args(["worker", "--allow-edits", "--root"])
+            .arg(root.path()),
+    );
+    wait(|| output(cli().arg("workers")).to_string().contains(&worker));
+    let start = |key: &str| {
+        let msg = format!(
+            "/replace {}",
+            json!({"path":"test.txt","old":"before","new":"after"})
+        );
+        output(cli().args(["chat", "--worker", &worker, "--id", key, "--detach", &msg]))
+    };
+    let log = || output(second().args(["log", "main"]));
+    let run = start("first");
+    assert_eq!(run, start("first"));
+    wait(|| log().to_string().contains("approval"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    let approval = |events: Value| {
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|v| v["kind"] == "approval")
+            .unwrap()["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = approval(log());
+    std::fs::write(&file, "external\n").unwrap();
+    output(second().args(["approve", &first]));
+    wait(|| log().to_string().contains("failed"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "external\n");
+    std::fs::write(&file, "before\n").unwrap();
+    start("next");
+    wait(|| approval(log()) != first);
+    let next = approval(log());
+    output(second().args(["approve", &next]));
+    assert!(
+        !cli()
+            .args(["deny", &next])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    wait(|| log().to_string().contains("completed"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+    let events = log();
+    output(cli().args(["revoke", &id]));
+    assert!(!second().arg("threads").output().unwrap().status.success());
+    drop(worker_proc);
+    drop(server);
+    let _server = serve();
+    wait(ready);
+    assert_eq!(output(cli().args(["log", "main"])), events);
+    assert_eq!(run, start("first"));
+}
+
+fn chat(c: &mut Command) -> String {
+    let o = c.output().unwrap();
+    assert!(
+        o.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_stream_tool_roundtrip_and_truncated_dispatch() {
+    use axum::{Json, Router, routing::post};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let fake=Router::new().route("/chat/completions",post(|Json(body):Json<Value>|async move{
+ let messages=body["messages"].as_array().unwrap();
+ assert_eq!(body["tools"].as_array().unwrap().len(),2);
+ assert!(messages[0]["content"].as_str().unwrap().contains("Meowfik"));
+ assert!(!body.to_string().contains("never-send"));
+ let last=messages.last().unwrap();
+ let frame=|delta:Value,finish:Value|format!("data: {}\r\n\r\n",json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]}));
+ let mut s=String::new();
+ if last["role"]=="tool"{
+ assert_eq!(last["content"],"fixture text");
+ assert_eq!(last["tool_call_id"],"abc");
+ s+=&frame(json!({"content":"Hello "}),Value::Null);
+ s+=&frame(json!({"content":"🌙"}),json!("stop"));
+ s+="data: {\"choices\":[],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":8}}\n\n";
+ }else{
+ if last["content"]=="check board"{
+ assert!(body.to_string().contains("arm64"));
+ assert!(body.to_string().contains("Focus on portability"));
+ }
+ s+=&frame(json!({"tool_calls":[{"id":"abc","index":0,"function":{"name":"read","arguments":"{\"path\":\""}}]}),Value::Null);
+ s+=&frame(json!({"tool_calls":[{"index":0,"function":{"arguments":"notes.txt\"}"}}]}),json!("tool_calls"));
+ if last["content"]=="truncated"{return s}
+ }
+ s+="data: [DONE]\n\n";s
+ }));
+    let mock = tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("workspace")
+        .tempdir()
+        .unwrap();
+    std::fs::write(root.path().join("notes.txt"), "fixture text").unwrap();
+    let skills = home.path().join("skills");
+    std::fs::create_dir_all(skills.join("review")).unwrap();
+    std::fs::write(skills.join("review/SKILL.md"), "Focus on portability").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home.path().join("state"), &url);
+    let _server = launch(
+        cli()
+            .env("MEOWFIK_MODEL", "fixture")
+            .env("MEOWFIK_API_KEY", "dummy")
+            .env("MEOWFIK_ENDPOINT", endpoint)
+            .args(["serve", "--port", &port.to_string(), "--skills"])
+            .arg(skills),
+    );
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = home.path().join("worker");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let id = grant["device"].as_str().unwrap();
+    let _worker = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", &token)
+            .args(["worker", "--root"])
+            .arg(root.path()),
+    );
+    wait(|| output(cli().arg("workers")).to_string().contains(id));
+    assert!(chat(cli().args(["chat", "/skills"])).contains("review"));
+    chat(cli().args(["chat", "/remember board arm64"]));
+    chat(cli().args(["chat", "/remember board never-send"]));
+    chat(cli().args(["chat", "/forget 2"]));
+    assert!(!chat(cli().args(["chat", "--thread", "other", "/recall board"])).contains("arm64"));
+    let reply = chat(cli().args(["chat", "--worker", id, "/skill review check board"]));
+    assert_eq!(reply.matches("Hello 🌙").count(), 1);
+    let log = output(cli().args(["log", "main"]));
+    assert!(
+        log.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "usage" && e["data"]["input"] == 90)
+    );
+    let fail = cli()
+        .args(["chat", "--thread", "broken", "--worker", id, "truncated"])
+        .output()
+        .unwrap();
+    assert!(!fail.status.success());
+    let log = output(cli().args(["log", "broken"]));
+    assert!(log.to_string().contains("before [DONE]"));
+    assert!(!log.as_array().unwrap().iter().any(|e| e["kind"] == "tool"));
+    mock.abort();
+}
+
+#[test]
+fn stdio_tool_requires_a_fresh_decision() {
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("server.sh");
+    let config = tmp.path().join("mcp.json");
+    let marker = tmp.path().join("called");
+    fs::write(&script,r#"set -eu
+test -z "${MEOWFIK_API_KEY-}"
+while read -r line; do
+case "$line" in
+ *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}';;
+ *'"method":"notifications/initialized"'*) ;;
+ *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}},{"name":"private","inputSchema":{"type":"object"}}]}}';;
+ *'"method":"tools/call"'*) echo "$line" >> "$1"; echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok"}]}}';;
+ *) exit 2;;
+esac
+done"#).unwrap();
+    fs::write(
+        &config,
+        json!({"command":"/bin/sh","args":[script,marker],"allow":["echo"]}).to_string(),
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&tmp.path().join("state"), &url);
+    let _server = launch(
+        cli()
+            .env("MEOWFIK_API_KEY", "fixture")
+            .args(["serve", "--port", &port.to_string(), "--mcp"])
+            .arg(&config),
+    );
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let tools = chat(cli().args(["chat", "/mcp"]));
+    assert!(tools.contains("echo") && !tools.contains("private"));
+    assert!(
+        !cli()
+            .args(["chat", "/mcp private {}"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let turn = || {
+        output(cli().args(["chat", "--detach", r#"/mcp echo {"value":"test"}"#]));
+        let threads = || output(cli().arg("threads"));
+        wait(|| threads()[0]["state"] == "approval");
+        threads()[0]["approval"].as_str().unwrap().to_owned()
+    };
+    let first = turn();
+    output(cli().args(["deny", &first]));
+    let second = turn();
+    assert!(!marker.exists());
+    output(cli().args(["approve", &second]));
+    wait(|| output(cli().arg("threads"))[0]["state"] == "completed");
+    let calls = fs::read_to_string(marker).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls).unwrap()["params"]["arguments"]["value"],
+        "test"
+    );
+}
+
+#[test]
+fn viewer_disconnect_cancel_and_restart_pending_review() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("workspace")
+        .tempdir()
+        .unwrap();
+    let file = root.path().join("doc");
+    std::fs::write(&file, "unchanged").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("home"), &url);
+    let serve = || launch(cli().args(["serve", "--port", &port.to_string()]));
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    let server = serve();
+    wait(ready);
+    let viewer = state.path().join("viewer");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer),
+    );
+    let mut sub = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", &viewer)
+            .args(["attach", "main"])
+            .stderr(Stdio::null()),
+    );
+    assert!(
+        !cli()
+            .env("MEOWFIK_TOKEN_FILE", &viewer)
+            .args(["chat", "--detach", "/help"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let path = state.path().join("worker");
+    let worker = output(cli().args(["pair", "--role", "worker", "--out"]).arg(&path));
+    let id = worker["device"].as_str().unwrap();
+    let worker_proc = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", path)
+            .args(["worker", "--root"])
+            .arg(root.path())
+            .arg("--allow-edits"),
+    );
+    wait(|| output(cli().arg("workers")).to_string().contains(id));
+    let start = || {
+        let r = output(cli().args([
+            "chat",
+            "--detach",
+            "--worker",
+            id,
+            r#"/replace {"path":"doc","old":"unchanged","new":"changed"}"#,
+        ]));
+        wait(|| output(cli().arg("threads"))[0]["state"] == "approval");
+        r["run"].as_str().unwrap().to_owned()
+    };
+    let run = start();
+    assert!(sub.0.try_wait().unwrap().is_none());
+    output(cli().args(["revoke", grant["device"].as_str().unwrap()]));
+    wait(|| sub.0.try_wait().unwrap().is_some());
+    output(cli().args(["cancel", &run]));
+    let _pending = start();
+    let ticket = output(cli().arg("threads"))[0]["approval"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(worker_proc);
+    drop(server);
+    let _restarted = serve();
+    wait(ready);
+    assert_eq!(output(cli().arg("threads"))[0]["state"], "failed");
+    assert!(
+        !cli()
+            .args(["approve", &ticket])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "unchanged");
+}

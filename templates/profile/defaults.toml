@@ -1,0 +1,35 @@
+# Proposed defaults for a fresh profile. Changes require owner review.
+version = 1
+
+[persona]
+voice = "unhinged"
+answer_first = true
+profanity = "uncensored"
+topic_refusals = false
+match_requested_style = true
+
+[memory]
+retrieval = "fts5"
+top_k = 5
+profile_tokens = 1000
+recall_tokens = 1200
+fact_writes = "owner_confirmed"
+embeddings = false
+
+[proactive]
+enabled = false
+allow_scheduled_browser = false
+notify = "inbox_only"
+missed_ticks = "coalesce"
+
+[browser]
+worker = "laptop"
+profile = "ephemeral"
+max_tabs = 3
+max_controllers = 1
+idle_seconds = 300
+snapshot_chars = 8000
+stream_fps = 5
+stream_frames_in_flight = 2
+external_writes = "approve_once"
+vision_export = "ask"

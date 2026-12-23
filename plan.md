@@ -1,0 +1,59 @@
+# Meowfik implementation plan
+
+**Backend first.** Complete the Rust gateway, worker, CLI, TUI and agent harness before resuming Linux desktop or SwiftUI work. Keep existing app prototypes parked. Test every capability from the terminal first.
+
+The [live implementation](docs/terminal.md) now has authenticated REST and WebSocket sessions, a streaming model adapter, thread memory, opt-in Markdown skills and stdio MCP, and a workspace worker with reviewed single-file replacements. [Process tests](tests/gateway.rs) use loopback and disposable files. The board, tailnet and a real provider remain unverified.
+
+**Next backend work** covers worker-side receipt recovery, process isolation, Git inspection, cost enforcement and board measurements. Keep shell execution out of the tool registry until the worker can isolate and cancel it.
+
+**Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
+
+## Earlier local demo
+
+[Rust types and persistence](src/lib.rs) cover `StartTurn`, `Attach`, `Approve`, `Cancel` and `WorkerResult`. [Recovery tests](tests/recovery.rs) use temporary SQLite databases, explicit timestamps and a scripted worker. They cover retries, conflicting command IDs, missing events, stale approvals, simultaneous decisions and restart after a simulated write. The journal and virtual edit share a SQLite transaction. Real filesystem edits will need separate reconciliation.
+
+The [scripted Ratatui demo](src/tui.rs) uses OpenCode's collapsible session layout and a Codex-style one-time approval. The iPhone design follows T3 Code's project sidebar, thread view and composer. Both keep the exact diff next to the decision.
+
+## System decisions
+
+| Component | Responsibility |
+|---|---|
+| [UNO Q gateway](docs/architecture.md) | Own threads, approvals, model routing, usage and schedules on 4 GB ARM64 Debian. Expose the service privately over Tailscale. |
+| [Shared protocol](docs/protocol.md) | Use authenticated HTTPS and WebSocket connections, revocable device grants, durable events and worker receipts. Pause work when the selected worker goes offline. |
+| Laptop worker | Own checkouts, Git, terminals, sandboxed commands and interactive Chromium. Recheck permissions and file versions before execution. |
+| Linux desktop | Keep the standalone GTK4 app separate from the board build. Move the local review UI onto the authenticated event stream in the final app phase. Keep the worker independent so closing the window leaves ongoing work alive. |
+| [Agent runtime](docs/runtime.md) | Stream hosted inference, validate tools, enforce budgets and distinguish provider refusals from execution failures. Support ACP for T3 Code, MCP for tools and scoped skills for instructions. |
+| [Personal memory](docs/memory.md) | Keep editable guidance in Markdown, [settings in TOML](templates/profile/defaults.toml) and scoped facts, goals and evidence in SQLite with FTS5. Require fresh evidence for current state. |
+| [Integrated browser](docs/browser.md) | Fetch public text on the board. Use Playwright on the laptop for dynamic pages, with live phone preview, exclusive takeover and verification after each action. |
+
+## Week one
+
+- [x] Day 1 — Set up Cargo, build for Linux x86-64 and ARM64 and add local diagnostics.
+- [ ] Day 1 — Verify diagnostics on the UNO Q and finalize network protocol fixtures.
+- [x] Day 2 — Implement the local ticket, versioned SQLite schema and restart recovery.
+- [x] Day 3 — Pair two CLI clients, stream events and test device revocation.
+- [x] Day 4 — Connect a separate local worker process and restrict reads to a disposable workspace.
+- [x] Day 5 — Load the default persona and test streaming, tool validation and interrupted responses with a scripted provider.
+- [ ] Day 5 — Enforce spending limits and exercise cancellation during live inference.
+- [x] Day 6 — Preview and approve one version-checked patch from the second client.
+- [ ] Day 7 — Interrupt the connection and restart mid-edit. Reconcile receipts, restore a backup and measure board resource use.
+
+## Release checklist
+
+| Stage | Exit condition |
+|---|---|
+| M0 · Foundation | Two CLI clients share a durable run and recover without duplicate actions. |
+| M1 · Coding | Fix a failing test in a sandbox and preserve unrelated edits. |
+| M1B · Memory | Correct a preference, reboot and verify that other profiles cannot retrieve it. |
+| M2 · Terminal integration | Expose authenticated sessions through ACP for T3 Code and resume from the CLI and TUI. |
+| M2B · Browser | Use the corrected preference on a dynamic page, transfer control to the local operator and verify the result without repeating a submission. |
+| M3 · Extensions | A skill calls an MCP tool through the same authorization path as a built-in tool. |
+| M4 · Long sessions | Compact, steer, switch compatible providers and resume without losing pending decisions. |
+| M5 · Background work | Isolate child worktrees, enforce parent budgets and deduplicate scheduled reviews. |
+| M6 · Personal tools | Add approved browser profiles and transfers, voice, attachments, channels and bounded hardware operations. |
+| M7 · Distribution | Restore a clean installation, revoke a lost device and pass a 24-hour board soak test. |
+| M8 · Apps last | Connect the Linux desktop and SwiftUI clients to the proven harness and test cross-device handoff. |
+
+The final app release must pass [both end-to-end journeys](README.md#two-end-to-end-tests). Track detailed pass conditions in the [delivery roadmap](docs/roadmap.md). The [acceptance scenarios](docs/fixtures/acceptance.json) describe expected behavior and still need executable tests.
+
+For implementation references, see the [source map](docs/references.md) and [pinned revisions](docs/references.lock.json).

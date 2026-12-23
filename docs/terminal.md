@@ -1,0 +1,131 @@
+# Meowfik gateway and terminal
+
+This is the current Linux implementation. The other architecture documents describe the target design. One gateway serves one trusted owner. Test it in a disposable workspace with no sensitive files.
+
+## First run
+
+Build from the project root and leave the gateway running in terminal A.
+
+```sh
+cargo build --release --locked
+./target/release/meowfik serve
+```
+
+The gateway listens on `127.0.0.1:7887`. On an empty installation it writes an operator credential to `~/.local/share/meowfik/operator.token`. Use `MEOWFIK_HOME` to choose another private directory (0700). Keep it outside all shared workspaces. The gateway stores event text, diffs, approvals, receipts and FTS5 memory in plaintext in `gateway.sqlite3`. Treat the database and its WAL as sensitive.
+
+In terminal B, from the same directory, start the TUI.
+
+```sh
+./target/release/meowfik tui
+```
+
+Try `/help`, `/remember target board is ARM64`, `/recall board` and `/forget 1` using the returned fact ID. Recall matches up to five facts from the current thread. Forget removes a fact from search. Old messages, including answers that mention a fact, remain in the journal. Only completed model conversations enter the recent conversation history. Explicit local commands stay out of that history.
+
+### Terminal controls
+
+[Start screen](ui/tui-home.png) · [Conversation](ui/tui-session.png) · [Command picker](ui/tui-menu.png) · [Approval](ui/tui-approval.png)
+
+These previews render captured tmux output. Fonts and spacing depend on your terminal.
+
+The welcome screen centers the pixel cat and composer. In a conversation the composer stays at the bottom. The banner makes room for messages as the transcript grows. A green dot means the gateway is connected. **Local · No model** means the gateway has no inference provider. The client can connect to an older gateway, but it may only learn model status after a turn.
+
+| Keys | Action |
+|---|---|
+| **/** or **Ctrl+P** in an empty draft | Open the command picker. Type to filter, use **↑** and **↓** to select and **Tab** to fill. The footer shows argument syntax. |
+| **↑** and **↓** outside the picker | Recall messages from the thread. Move down past the newest message to restore the draft. |
+| **←**, **→**, **Home**, **End**, **Backspace**, **Delete** | Edit the draft. Pasting multiple lines keeps them together in terminals with bracketed paste support. |
+| **Enter** | Submit a complete command or message. On a partial command it fills the highlighted choice. |
+| **Ctrl+U**, **Ctrl+X** | Clear the draft or cancel the current run, respectively. |
+| **PgUp**, **PgDn** | Scroll the conversation or inspect a long diff. |
+| **Esc** | Dismiss the picker. With the picker closed, exit the client. |
+
+The TUI uses an original pixel mascot with a warm accent inspired by the [Hermes banner](https://github.com/NousResearch/hermes-agent/blob/6b9936c12c3a467713029e6b27bac4dfdefe9917/hermes_cli/banner.py) and a centered prompt inspired by [OpenCode’s home view](https://github.com/anomalyco/opencode/blob/bd3006ee136168a4bca98a20f14e7a210ec3ecec/packages/tui/src/routes/home.tsx).
+
+Closing a terminal leaves submitted runs on the gateway. Reopen the same thread to replay events. A pending review takes over the transcript. Read the target and full diff or MCP arguments before pressing **Ctrl+Y** to approve once or **Ctrl+D** to deny. A review expires after 120 seconds.
+
+## Exercise a real worker locally
+
+In terminal C, create a separate credential and a temporary folder. Keep the worker running. The pairing command prints a device ID, never its secret.
+
+```sh
+bin=./target/release/meowfik
+state="${MEOWFIK_HOME:-$HOME/.local/share/meowfik}"
+"$bin" pair --role worker --out "$state/laptop.token"
+project=$(mktemp -d /tmp/meowfik-workspace-XXXXXX)
+printf 'before\n' > "$project/note.txt"
+MEOWFIK_TOKEN_FILE="$state/laptop.token" "$bin" worker --root "$project" --allow-edits
+```
+
+In another terminal, use the ID printed by `workers`. The TUI in terminal B can approve the edit on the default thread, `main`.
+
+```sh
+bin=./target/release/meowfik
+"$bin" workers
+read -r -p 'Worker device ID > ' worker
+"$bin" chat --worker "$worker" '/list'
+"$bin" chat --worker "$worker" '/read note.txt'
+"$bin" chat --worker "$worker" --id change-1 --detach '/replace {"path":"note.txt","old":"before","new":"after"}'
+"$bin" threads
+"$bin" log main
+```
+
+After approval, repeat the read to verify the content. Use `tui --worker ID --thread NAME` to request work directly in the TUI. Leave off `--allow-edits` for read-only service. Terminate the worker when finished. Use a different worker credential for each workspace and a distinct thread for each project.
+
+| CLI operation | Behaviour |
+|---|---|
+| `chat --thread NAME --id KEY 'message'` | Stream a turn. Retrying identical input with the same key and operator returns the original run. Changing the payload under that key fails. |
+| `chat --detach 'message'` | Print the run ID and starting event cursor immediately. |
+| `log NAME --after N` | Read up to 128 later events as JSON. Use the last sequence as the next cursor. |
+| `attach NAME --after N` | Replay and follow the WebSocket stream. |
+| `approve ID`, `deny ID` | Decide one approval ID. |
+| `cancel RUN` | Stop before execution. An operation already dispatched may finish. |
+| `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |
+
+## Network and trust
+
+Each device uses a separate 0600 token file. Set `MEOWFIK_TOKEN_FILE` on the client or worker. Issue credentials locally and deliver them over a protected channel outside the workspace. Operator devices can read all threads, submit work and decide approvals. Viewers can read all threads and workers can only receive jobs and return results. No per-project isolation exists between operators. The worker trusts the gateway to enforce approval. A compromised gateway can use any active worker grant.
+
+For separate computers, put a tailnet-only HTTPS reverse proxy supporting WebSockets in front of the loopback listener. Restrict access to your devices. Set `MEOWFIK_URL=https://your-board.your-tailnet.ts.net` on the laptop, using the actual certificate hostname. The worker connects outbound. No public listener, proxy, DNS entry or Tailscale configuration is created by Meowfik. Plain HTTP is limited to the client’s loopback addresses. Remote deployment and real hardware still need testing.
+
+The authenticated API provides `GET /v1/session` for the configured model name, `GET /v1/threads`, `GET /v1/workers`, `GET /v1/threads/{thread}/events?after=0`, `POST /v1/turns`, `POST /v1/decisions/{approve|deny|cancel}/{id}`, and WebSockets at `/v1/control?thread=main&after=0` and `/v1/worker?edits=false`. Use an Authorization bearer header. Only `GET /v1/health` is anonymous. A turn contains `thread`, a client-generated `id`, `text` and an optional `worker` device ID.
+
+## Model, profile and skills
+
+Offline mode needs no API key. For conversation, supply these environment variables to **serve only** through your secret manager or private environment.
+
+| Variable | Value |
+|---|---|
+| `MEOWFIK_MODEL` | A model ID with streaming Chat Completions and single function calls |
+| `MEOWFIK_ENDPOINT` | Full HTTPS Chat Completions URL, including its path |
+| `MEOWFIK_API_KEY` | Provider credential |
+
+The adapter requests usage and reads one JSON event per SSE data line, a finish reason and a final `[DONE]`. It rejects interrupted tool calls, repeated calls and multiple simultaneous functions. It limits a turn to six model requests, 2,048 requested output tokens per step and 360 seconds. Four concurrent runs are allowed, one per thread. Usage events reflect reported tokens. Set a spending limit at the provider. Automatic fallback, context compaction and currency budgets remain open.
+
+**Data leaving the gateway** includes the selected profile, skill, relevant facts, recent conversation, enabled tool definitions and requested tool results. A selected worker permits the model to read accessible files without an extra prompt. A model can request a replacement, which requires your review. Use only workspaces whose contents you are comfortable sending to that provider.
+
+The binary includes the starter IDENTITY, SOUL and AGENTS Markdown files. `serve --profile DIR` loads those three files from a trusted directory. `serve --skills DIR` loads up to 128 trusted `DIR/name/SKILL.md` files at startup, each up to 16 KiB. Use `/skills` to list and `/skill name task` to apply instructions to one turn. Skill files do not launch scripts or grant tools.
+
+## Optional MCP
+
+`serve --mcp /absolute/path/to/server.json` starts a **trusted executable on the gateway** for discovery, then starts it again for each approved call. Example configuration for an already installed server follows.
+
+```json
+{"command":"/opt/meowfik/bin/notes-server","args":[],"allow":["lookup"]}
+```
+
+Use `/mcp` to inspect definitions and `/mcp lookup {"query":"board"}` to request a call. Models see allowed functions with an `mcp_` prefix. Meowfik checks the returned definitions again before dispatch. Supported scope is one [stdio server](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports), the [2025-06-18 initialization protocol](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle), a single page of [tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) and text results. The server validates its own argument schema. Only the allowlist, object shape, size, definition stability and explicit approval are checked here.
+
+The server receives a minimal PATH and no inherited model key. **It runs with the gateway OS user's privileges, without a sandbox.** Discovery executes code before any call approval. Never use untrusted commands, project-supplied configurations or writable server binaries. Leave MCP disabled when testing untrusted projects.
+
+## Limits and recovery
+
+- Workers use directory-relative file descriptors and reject traversal, symlinks, hard-linked files, hidden components and several key extensions. Lists allow 100 visible entries and text files up to 32 KiB. These checks cannot identify every secret. Keep mounts, credentials, shared writable trees and active repositories outside the fixture.
+- Replacements require a unique match, recheck the source hash and use a same-directory rename. An external writer can still race the final check. The rename replaces the inode and may lose metadata such as ACLs. Only ordinary permission bits are copied.
+- A restart fails unfinished turns without retrying side effects. If a receipt is missing, inspect the target before issuing new work. Durable worker-side reconciliation remains open.
+- The legacy `demo`, `status`, `events` and `send` commands use a separate scripted database. The desktop prototype only understands that demo.
+
+## Local verification baseline
+
+The Linux x86-64 release gateway in offline mode used 9,096 KiB RSS after startup and 10,676 KiB after one worker edit approved from the TUI and one memory write. These are single-run readings from the gateway's Linux process status, excluding the worker and clients. The original 5 MiB target remains unmet here. The cross-built ARM64 executable was 8,297,136 bytes on disk. Measure RSS separately on the UNO Q with the intended provider and workload.
+
+Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

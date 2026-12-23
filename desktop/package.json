@@ -1,0 +1,17 @@
+{
+  "name": "meowfik-desktop-ui",
+  "private": true,
+  "scripts": {
+    "build": "esbuild ui/glass.jsx --bundle --minify --target=safari16.4 --legal-comments=inline --outfile=ui/glass.bundle.js",
+    "test": "node --test tests/*.cjs"
+  },
+  "dependencies": {
+    "glisse": "1.0.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright": "1.66.1"
+  }
+}

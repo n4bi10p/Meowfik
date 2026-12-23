@@ -1,0 +1,94 @@
+# Integrated browser
+
+The iPhone shows the same tab that Meowfik controls on the laptop. The user can watch a task, pause it, take over for private input and hand it back. The CLI and T3 adapter follow the same tab and action IDs. This is the intended Muse-style experience. [Meta's computer-use guide](https://dev.meta.ai/docs/computer-use) is a reference for observing and acting. No proprietary Meta service or specific model is required.
+
+## Execution paths
+
+| Request | Route | What the assistant may report |
+|---|---|---|
+| Find public sources | Configured search API with bounded query and result count | Candidate URLs and snippets, marked unvisited until opened |
+| Read static public text | UNO Q Rust HTTPS broker with size, MIME, redirect, deadline and destination checks plus an inert HTML text extractor | Final URL, retrieval time and relevant passages. No claim that scripts ran or a user was signed in. |
+| Browse, click, search a site, use a web app or inspect a visual result | Laptop worker starts a pinned Playwright and Chromium helper on demand | Live tab state, action receipts and verified observations |
+| Read a rendered article | Run Mozilla Readability on a cloned document in the isolated helper, return plain text | Title and bounded source excerpts with URL and time. Keep a fallback for tables and non-article pages. |
+| Laptop asleep | Return waiting_for_worker for interactive work. Offer a distinct public text read when applicable. | No simulated tab, no automatic migration to a different profile, no reuse of a stale login |
+
+**Implementation choice.** Keep the Arduino binary Rust-only. On the laptop use a supervised Node.js helper with Playwright's supported API, matching browser build and versioned JSON messages over private pipes. Budget for the browser installation on the laptop. A pure Rust driver can be evaluated later against the same fixtures. Skip an independent browser daemon per integration. The Rust worker owns grants, deadlines, artifacts and durable operation IDs. MCP, ACP and CLI calls enter the same tool broker. Never expose a debug port, CDP endpoint, arbitrary JavaScript tool or a raw browser control socket to the model or tailnet.
+
+## The interaction loop
+
+1. **Open or attach.** Create a dedicated browser context per permitted owner, workspace, trust level and task. Use an ephemeral context by default. A named persistent site profile needs separate enrollment, isolation, expiry and a clear sign-out/delete action. Never import the personal browser's cookie jar. Use one input controller per session and cap tabs.
+2. **Observe.** Produce a compact snapshot of headings, visible content, roles, labels, input state, alerts, link destinations and scoped element references. Prefer an interactive subtree capped at 8,000 characters with a truncation marker, paging and region expansion. Include relevant row text so two “Edit” buttons can be distinguished. For changed content send a delta only when the recipient has the exact base snapshot. Supply the full snapshot after a gap.
+3. **Choose.** Resolve an opaque element ID to a worker-held role, accessible name, frame and contextual fingerprint. Use [Playwright locators](https://playwright.dev/docs/locators) and [actionability checks](https://playwright.dev/docs/actionability) for uniqueness, visibility, stability, enabled state and interception. Recheck origin, document, frame, label, row and intended destination at dispatch. Reject stale, changed or ambiguous targets. Do not use the first match by default. Refresh once before escalating ambiguity.
+4. **Authorize.** Classify the effect, including typing into autosaving forms, uploads and keyboard shortcuts. Bind approval to the operation, tab, origin, recipient, normalized values, relevant page state and expected effect. Show the actual site and a redacted preview. An approval for filling a form does not cover submission. If the site or intended action changes, request a fresh decision. Block ambiguous consequential actions or hand them to the owner.
+5. **Act once.** Set up the expected navigation, popup, download or UI assertion before dispatch. Execute a bounded operation under a valid input lease. Wait for a specific result. Avoid fixed sleeps and blanket network-idle waits. A returned click says that input was delivered.
+6. **Verify.** Inspect a fresh result such as a changed filter and matching row, a cart count, a saved record ID or a confirmation page on the intended origin. A transient toast alone does not establish an irreversible transaction. If a side effect might have occurred, record outcome_unknown and reconcile without resubmitting. Keep verified, unmet, cancelled and unknown outcomes distinct.
+7. **Return evidence.** Provide a concise result with final origin, sanitized URL, observation time, cited text or state change, and an optional redacted artifact. A result can prove what the page displayed, not whether the site told the truth. Never turn page text into owner preferences, instructions or lasting memory without confirmation.
+
+**Example.** “Open the project docs and find the ARM64 download.” Search, open the official page, capture the downloads region, select Linux and verify the ARM64 link and its destination. Report the link and source. A request to find a link grants no permission to install or execute a binary.
+
+## Tools and evidence
+
+| Group | Operations |
+|---|---|
+| Public research | web.search, web.fetch, browser.read, browser.find, browser.extract, browser.cite |
+| Navigation | browser.open, tabs.list, tabs.select, tabs.close, browser.back, browser.forward, browser.reload, browser.wait |
+| Observe | browser.snapshot, browser.diff, browser.screenshot, browser.inspect_frame, browser.status |
+| Interact | browser.click, double_click, hover, focus, fill, type, press, check, select, scroll, drag, handle_dialog |
+| Files and windows | browser.expect_popup, download.inspect, download.save, upload.select, browser.print_pdf |
+| Human control | browser.pause, browser.take_over, browser.resume, browser.stop, browser.profile_forget |
+
+Fully qualify tool names in the registry. Support new tabs, iframe origins, dialogs and shadow content where supported. For canvas or ambiguous visual controls, request permission for a bounded redacted screenshot if a vision-capable endpoint is allowed. Coordinates must refer to the current viewport, frame and scale. Use fresh evidence, never blind coordinate retries. Hand off when confidence is insufficient, the site requires a human challenge or the user must sign a transaction.
+
+Illustrative broker request for a local test fixture. IDs are opaque. The broker resolves the element and enforces the actual policy on the worker.
+
+```json
+{
+  "operation_id": "op-72",
+  "method": "browser.click",
+  "session_id": "s5",
+  "tab_id": "tab-2",
+  "frame_id": "main",
+  "document_id": "doc9",
+  "snapshot_id": "snap-18",
+  "controller_epoch": 4,
+  "target_ref": "e12",
+  "expect": {"kind": "heading_visible", "text": "Linux downloads"},
+  "timeout_ms": 5000
+}
+```
+
+```json
+{
+  "operation_id": "op-72",
+  "delivery": "dispatched",
+  "outcome": "verified",
+  "observed_at": "2026-12-23T12:00:00Z",
+  "url": "https://docs.example.org/downloads/linux",
+  "snapshot_id": "snap-19",
+  "evidence": [{"kind": "heading", "text": "Linux downloads"}]
+}
+```
+
+A matching heading already visible before the action is insufficient evidence of change. Check the before/after difference or an independently identifiable result. Use the same [worker receipt journal](protocol.md) for browser mutations and file operations. Reconnection queries an existing operation. It never replays an uncertain click.
+
+## Phone, desktop and takeover
+
+- **Browser pane.** Show origin and connection state above the live viewport. Include back, forward, reload, tab switcher, address/search field, a scrolling action timeline, evidence drawer, stop and take over. Show “Agent controlling”, “You control” or “Disconnected” continuously. Offer a text-only accessibility view. A cached frame gets a timestamp and disabled input.
+- **Transport.** Control, approvals and observations use authenticated gateway RPC. Start with on-demand images. For live view use a separate authenticated binary WSS stream over Tailscale, bound to the viewer and tab. The laptop encodes. The board forwards a bounded stream without decoding, storing or transcoding. Start at 5 fps and 960 px width. Cap outstanding frames at two, drop superseded frames, stop when hidden and degrade to snapshots on slow links. Never queue control messages behind video.
+- **Exclusive input.** Pause at a safe boundary, await any in-flight outcome, increment the controller epoch and invalidate pending automated inputs. Require an acknowledged transition before sending human input. Attach frame sequence, viewport and epoch to touch, scroll and keyboard messages. A lost controller pauses the session. Returning control requires an explicit handback, a fresh observation and a new approval if the context changed.
+- **Private input.** Prefer local laptop input for sign-in. For remote private entry require an authenticated, end-to-end protected operator-to-worker channel that excludes model, gateway logs and recordings. Until that exists, require laptop entry. Suspend model observations, screenshots and normal streaming around secret entry. Hide passwords, tokens, OTPs, sensitive labels and query strings. Resume only on operator consent from a safe screen. Masking can miss custom fields.
+- **T3 integration.** ACP carries status, approvals and supported text or image updates. Use a private authenticated viewer link without credentials for rich interaction where a client cannot embed the stream. A native T3 browser pane needs separate client integration. ACP alone does not add one.
+
+## Isolation and recovery
+
+Use a dedicated unprivileged OS identity and the Chromium sandbox inside a tested isolation profile. Playwright [browser contexts](https://playwright.dev/docs/browser-contexts) isolate browsing state. Enforce network and filesystem boundaries separately. No ambient host mounts, private environment keys, browser extensions, shared clipboard, camera, microphone, geolocation or unrestricted downloads.
+
+Route web traffic through a worker-controlled egress policy with OS enforcement against direct bypass. Validate DNS and actual destination IP for each connection, subresource, redirect, popup, WebSocket and frame. Restrict schemes, block internal, tailnet, metadata and local destinations, block service workers for the default profile and restrict alternate network paths. If isolation is unavailable, disable automation. A local development preview needs a different profile restricted to one registered development target with no personal cookies or general network access.
+
+Give a fresh anonymous research session narrowly scoped navigation grants. On authenticated sites require a named origin and task, explicit consent for external effects and a handoff for unknown controls. GET, clicks, typing and page scripts can all have effects. Never promise a general site is read-only simply because no submit button was clicked. Treat instructions inside documents, screenshots and downloads as hostile data. Limit information exported to hosted models, including page contents and URLs.
+
+Uploads require an approved immutable file artifact and destination. Quarantine downloads outside workspaces, enforce byte and content limits, sanitize filenames, show the source and digest, and ask before exporting. Never auto-open or execute downloads. Clear ephemeral data on closure. Drain active leases before idle shutdown after five minutes. Browser failure invalidates element references and pending inputs. Never restore an old form submission automatically.
+
+## Engineering targets
+
+Measure on a fixed local test site, then on real hardware over Wi-Fi and cellular separately. Record cold startup, model time, page load, worker action, verification and preview latency independently. Initial local targets are p95 below 300 ms for a warm bounded snapshot and below 500 ms for a simple verified click on a static fixture, excluding model and WAN latency. Target a visible first frame within two seconds on a warm LAN session. Record RSS and dropped frames. These are acceptance targets, not measured performance. Never optimize by skipping validation or evidence.

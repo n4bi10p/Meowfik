@@ -1,0 +1,85 @@
+mod agent;
+mod client;
+mod gateway;
+mod mcp;
+mod store;
+mod terminal;
+mod workspace;
+use anyhow::{Context, Result, bail, ensure};
+pub use client::{Action, run};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use store::{Db, Event};
+use workspace::Op;
+fn uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn hash(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+fn valid(s: &str) -> bool {
+    !matches!(s, "" | "." | "..")
+        && s.len() <= 100
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if (c.is_control() && !matches!(c, '\n' | '\t'))
+                || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            {
+                '�'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Turn {
+    thread: String,
+    id: String,
+    text: String,
+    worker: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Job {
+    id: String,
+    op: Op,
+}
+#[derive(Serialize, Deserialize)]
+struct Reply {
+    id: String,
+    result: std::result::Result<String, String>,
+}
+fn endpoint(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw)?;
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "use a URL without credentials or query"
+    );
+    ensure!(
+        url.scheme() == "https"
+            || (url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))),
+        "HTTPS required outside loopback"
+    );
+    Ok(url)
+}
+fn http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(90))
+        .build()?)
+}

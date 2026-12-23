@@ -1,0 +1,221 @@
+use super::*;
+
+fn field(data: &Value, key: &str) -> String {
+    clean(data[key].as_str().unwrap_or_default()).replace(['\n', '\t'], " ")
+}
+
+fn label(icon: &'static str, title: &'static str, color: Color) -> Line<'static> {
+    Line::from(vec![icon.fg(color), "  ".into(), title.fg(color).bold()])
+}
+
+fn message(text: &str, user: bool) -> Vec<Line<'static>> {
+    let mut code = false;
+    text.split('\n')
+        .map(|s| {
+            let fence = s.trim_start().starts_with("```");
+            if fence {
+                code = !code;
+            }
+            if user {
+                Line::from(vec!["▌".fg(GOLD), "  ".into(), s.to_owned().fg(INK)]).bg(TILE)
+            } else if fence || code {
+                Line::from(format!("   {s}"))
+                    .fg(if fence { MUTED } else { INK })
+                    .bg(TILE)
+            } else {
+                Line::from(format!("   {s}")).fg(INK)
+            }
+        })
+        .collect()
+}
+
+fn help() -> Vec<Line<'static>> {
+    let mut lines = vec![label("✦", "Commands", GOLD)];
+    for (cmd, desc) in editor::COMMANDS.iter().skip(1) {
+        lines.push(Line::from(vec![
+            format!("   {cmd:<12}").fg(INK),
+            (*desc).fg(MUTED),
+        ]))
+    }
+    lines.push(Line::from("   Type / to choose a command. Tab fills it in.").fg(MUTED));
+    lines
+}
+
+fn entry(e: &Event, help_requested: bool) -> Vec<Line<'static>> {
+    let data = &e.data;
+    let body = clean(data.as_str().unwrap_or_default()).replace('\t', "    ");
+    let mut out = Vec::new();
+    match e.kind.as_str() {
+        "user" => {
+            out.push(label("›", "You", MUTED));
+            out.extend(message(&body, true));
+        }
+        "completed" if help_requested && body == agent::HELP => return help(),
+        "completed" | "delta" => {
+            out.push(label("✦", "Meowfik", GOLD));
+            out.extend(message(&body, false));
+        }
+        "tool" | "skill" => {
+            let name = field(data, "name");
+            let path = field(data, "path");
+            out.push(Line::from(vec![
+                "  ↳  ".fg(MUTED),
+                name.fg(GOLD),
+                format!("  {path}").fg(INK),
+            ]))
+        }
+        "receipt" => {
+            let path = field(data, "path");
+            let tool = field(data, "tool");
+            let target = if path.is_empty() { tool } else { path };
+            out.push(Line::from(format!("  ✓  {target}  ·  receipt recorded")).fg(MINT))
+        }
+        "failed" if body.starts_with("offline tools only.") => {
+            out.push(label("◇", "Chat model offline", GOLD));
+            out.push(
+                Line::from(
+                    "   Local commands still work. To enable chat, restart the gateway with",
+                )
+                .fg(INK),
+            );
+            out.push(
+                Line::from("   MEOWFIK_MODEL, MEOWFIK_ENDPOINT and MEOWFIK_API_KEY.").fg(MUTED),
+            );
+        }
+        "failed" => {
+            out.push(label("×", "Run failed", RED));
+            out.extend(message(&body, false));
+        }
+        "approved" => out.push(label("✓", "Approved once", MINT)),
+        "cancelled" => out.push(label("■", "Cancelled", MUTED)),
+        "denied" => out.push(label("×", "Denied", RED)),
+        "executing" => out.push(label("→", "Executing approved action", GOLD)),
+        "approval" => out.push(label("◇", "Review requested", GOLD)),
+        _ => return out,
+    }
+    out
+}
+
+impl View {
+    fn push(&mut self, lines: Vec<Line<'static>>) {
+        if lines.is_empty() {
+            return;
+        }
+        self.messages.push_back(lines);
+        // The durable journal remains complete. Bound the cost of redraws for long tool output.
+        let mut rows: usize = self.messages.iter().map(Vec::len).sum();
+        while self.messages.len() > 1 && (self.messages.len() > 120 || rows > 2048) {
+            if let Some(old) = self.messages.pop_front() {
+                rows -= old.len()
+            }
+        }
+    }
+
+    pub(super) fn accept(&mut self, e: Event) {
+        if e.terminal() {
+            self.approval = None;
+            self.run = None;
+            self.scroll = 0;
+        }
+        match e.kind.as_str() {
+            "user" => {
+                self.run = Some(e.run.clone());
+                self.notice.clear();
+                let text = clean(e.data.as_str().unwrap_or_default());
+                self.help_requested = text.trim() == "/help";
+                self.editor.history.push_front(text);
+                self.editor.history.truncate(100);
+            }
+            "approval" => {
+                self.notice.clear();
+                self.approval = Some(e.data.clone());
+                self.scroll = 0;
+            }
+            "approved" | "executing" => {
+                self.approval = None;
+                self.scroll = 0;
+            }
+            "delta" => {
+                self.partial.push_str(&clean(&e.line()));
+                return;
+            }
+            "completed" => self.partial.clear(),
+            "failed"
+                if self.legacy_gateway
+                    && e.data
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("offline tools only.")) =>
+            {
+                self.model = Some("Tools only".into());
+            }
+            "usage" => {
+                let input = e.data["input"].as_u64().unwrap_or_default();
+                let output = e.data["output"].as_u64().unwrap_or_default();
+                self.usage = Some(format!("{input} in  {output} out"));
+                return;
+            }
+            "model" if self.legacy_gateway => {
+                self.model = Some(clean(e.data.as_str().unwrap_or_default()))
+            }
+            _ => (),
+        }
+        if !self.partial.is_empty() {
+            let mut partial = vec![label("✦", "Meowfik", GOLD)];
+            partial.extend(message(&self.partial, false));
+            self.push(partial);
+            self.partial.clear();
+        }
+        self.push(entry(&e, self.help_requested))
+    }
+
+    pub(super) fn transcript(&self) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        for msg in &self.messages {
+            if !lines.is_empty() {
+                lines.push(Line::default())
+            }
+            lines.extend(msg.iter().cloned());
+        }
+        if !self.partial.is_empty() {
+            lines.push(Line::default());
+            lines.push(label("✦", "Meowfik", GOLD));
+            lines.extend(message(&self.partial, false));
+        } else if self.run.is_some() {
+            lines.push(Line::default());
+            lines.push(Line::from("✦  Working…").fg(GOLD));
+        }
+        lines
+    }
+
+    pub(super) fn review(&self) -> Vec<Line<'static>> {
+        let Some(data) = &self.approval else {
+            return vec![];
+        };
+        let mut lines = vec![
+            label("◇", "Approval required", GOLD),
+            Line::from(format!(
+                "   {}  ·  {}",
+                field(data, "path"),
+                field(data, "worker")
+            ))
+            .bold(),
+            Line::from(format!("   Request  {}", field(data, "id"))).fg(MUTED),
+            Line::default(),
+        ];
+        let diff = clean(data["diff"].as_str().unwrap_or_default());
+        for row in diff.lines() {
+            let (fg, bg) = match row.as_bytes().first() {
+                Some(b'+') => (MINT, Color::Rgb(22, 46, 36)),
+                Some(b'-') => (RED, Color::Rgb(52, 30, 34)),
+                Some(b'@') => (GOLD, TILE),
+                _ => (INK, TILE),
+            };
+            lines.push(
+                Line::from(format!("  {}", row.replace('\t', "    ")))
+                    .fg(fg)
+                    .bg(bg),
+            );
+        }
+        lines
+    }
+}

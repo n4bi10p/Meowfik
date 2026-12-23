@@ -1,0 +1,401 @@
+use super::*;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>);
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Event {
+    pub seq: u64,
+    pub run: String,
+    pub kind: String,
+    pub data: Value,
+    pub at: u64,
+}
+impl Event {
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "completed" | "failed" | "cancelled" | "denied"
+        )
+    }
+    pub fn line(&self) -> String {
+        let body = self
+            .data
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.data.to_string());
+        match self.kind.as_str() {
+            "approval" => format!(
+                "Review {} on {} · {}\n{}\n/approve {}  or  /deny {}",
+                self.data["path"],
+                self.data["worker"],
+                self.run,
+                self.data["diff"].as_str().unwrap_or_default(),
+                self.data["id"].as_str().unwrap_or_default(),
+                self.data["id"].as_str().unwrap_or_default()
+            ),
+            "user" => format!("You · {body}"),
+            "completed" => format!("Meowfik · {body}"),
+            "delta" => body,
+            _ => format!("{} · {}", self.kind, body),
+        }
+    }
+}
+
+fn emit(db: &Connection, id: &str, kind: &str, data: &Value) -> Result<()> {
+    ensure!(db.execute("INSERT INTO events SELECT thread, (SELECT coalesce(max(seq),0)+1 FROM events e WHERE e.thread=r.thread),id,?2,?3,?4 FROM runs r WHERE id=?1",params![id,kind,data.to_string(),crate::now()])?==1,"unknown run");
+    Ok(())
+}
+fn phase(db: &Connection, id: &str) -> Result<String> {
+    Ok(db.query_row("SELECT phase FROM runs WHERE id=?1", [id], |r| r.get(0))?)
+}
+fn transition(db: &Connection, id: &str, next: &str, data: Value) -> Result<()> {
+    db.execute("UPDATE runs SET phase=?2 WHERE id=?1", params![id, next])?;
+    emit(db, id, next, &data)
+}
+
+impl Db {
+    pub fn open(home: &Path) -> Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(home)?;
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            home.symlink_metadata()?.is_dir() && home.metadata()?.mode() & 0o077 == 0,
+            "use a private 0700 MEOWFIK_HOME directory"
+        );
+        let db = Connection::open(home.join("gateway.sqlite3"))?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        ensure!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? <= 1,
+            "unsupported gateway schema"
+        );
+        db.execute_batch(include_str!("schema.sql"))?;
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+    fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let db = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database unavailable"))?;
+        f(&db)
+    }
+    fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut db = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database unavailable"))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+    pub fn pair(&self, role: &str, path: &Path) -> Result<Value> {
+        let id = uuid();
+        let token = format!("{}{}", uuid(), uuid());
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        writeln!(file, "{token}")?;
+        file.sync_all()?;
+        self.write(|db| {
+            db.execute(
+                "INSERT INTO devices(id,role,digest) VALUES(?1,?2,?3)",
+                params![id, role, hash(&token)],
+            )?;
+            Ok(json!({"device":id,"role":role}))
+        })
+    }
+    pub fn revoke(&self, id: &str) -> Result<Value> {
+        self.write(|db| {
+            ensure!(
+                db.execute("UPDATE devices SET revoked=1 WHERE id=?1", [id])? == 1,
+                "unknown device"
+            );
+            Ok(json!({"revoked":id}))
+        })
+    }
+    pub fn auth(&self, digest: &str) -> Result<(String, String)> {
+        self.with(|db| {
+            Ok(db.query_row(
+                "SELECT id,role FROM devices WHERE digest=?1 AND revoked=0",
+                [digest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+    }
+    fn rows(&self, sql: &str) -> Result<Value> {
+        self.with(|db| {
+            let mut stmt = db.prepare(sql)?;
+            let vals = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .map(|v| Ok(serde_json::from_str::<Value>(&v?)?))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(json!(vals))
+        })
+    }
+    pub fn devices(&self) -> Result<Value> {
+        self.rows("SELECT json_object('device',id,'role',role,'revoked',revoked) FROM devices")
+    }
+    pub fn threads(&self) -> Result<Value> {
+        self.rows("SELECT json_object('thread',thread,'run',id,'state',phase,'worker',worker,'approval',CASE WHEN phase='approval' THEN approval END) FROM runs WHERE rowid IN (SELECT max(rowid) FROM runs GROUP BY thread) ORDER BY rowid DESC LIMIT 200")
+    }
+    pub fn recover(&self) -> Result<()> {
+        self.write(|db| {
+            let mut stmt = db.prepare(
+                "SELECT id FROM runs WHERE phase NOT IN ('failed','completed','cancelled','denied')"
+            )?;
+            let ids = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in ids {
+                let why = if phase(db, &id)? == "executing" {
+                    "gateway restarted during execution, inspect target before retrying"
+                } else {
+                    "gateway restarted, no automatic retry"
+                };
+                transition(db, &id, "failed", json!(why))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn begin(&self, device: &str, cmd: &Turn) -> Result<(Value, bool)> {
+        ensure!(
+            !cmd.text.trim().is_empty()
+                && cmd.text.len() <= 16384
+                && valid(&cmd.thread)
+                && valid(&cmd.id)
+                && cmd.worker.as_deref().is_none_or(valid),
+            "invalid turn"
+        );
+        let digest = hash(&serde_json::to_string(cmd)?);
+        self.write(|db| {
+            let old = db.query_row(
+                "SELECT id,cursor,digest FROM runs WHERE device=?1 AND request=?2",
+                params![device,cmd.id],
+                |r| Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,String>(2)?))
+            ).optional()?;
+            if let Some((id,cursor,saved)) = old {
+                ensure!(saved==digest, "id reused with different input");
+                return Ok((json!({"run":id,"after":cursor}),false))
+            }
+            let cursor = db.query_row(
+                "SELECT coalesce(max(seq),0) FROM events WHERE thread=?1",
+                [&cmd.thread], |r| r.get::<_,u64>(0)
+            )?;
+            let id = uuid();
+            let count:u64 = db.query_row(
+                "SELECT count(*) FROM runs WHERE phase NOT IN ('failed','completed','cancelled','denied')",
+                [], |r| r.get(0)
+            )?;
+            ensure!(count<4, "gateway busy");
+            db.execute(
+                "INSERT INTO runs(id,thread,device,request,digest,worker,cursor,phase)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'running')",
+                params![id,cmd.thread,device,cmd.id,digest,cmd.worker,cursor]
+            ).context("thread already busy or storage unavailable")?;
+            emit(db,&id,"user",&json!(cmd.text))?;
+            Ok((json!({"run":id,"after":cursor}),true))
+        })
+    }
+
+    pub fn events(&self, thread: &str, after: u64) -> Result<Vec<Event>> {
+        self.with(|db| {
+            let mut stmt = db.prepare(
+                "SELECT seq,run,kind,data,at FROM events WHERE thread=?1 AND seq>?2 ORDER BY seq LIMIT 128"
+            )?;
+            let mut rows = stmt.query(params![thread,after])?;
+            let mut out = vec![];
+            while let Some(row) = rows.next()? {
+                out.push(Event {
+                    seq:row.get(0)?,run:row.get(1)?,kind:row.get(2)?,
+                    data:serde_json::from_str(&row.get::<_,String>(3)?)?,at:row.get(4)?
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    // Only completed model conversations are context. Local reads and memory
+    // management commands remain in the journal and never enter this query.
+    pub fn history(&self, id: &str, thread: &str) -> Result<Vec<Value>> {
+        self.with(|db| {
+            let mut stmt = db.prepare(
+                "SELECT kind,data FROM events WHERE thread=?1 AND run!=?2
+                 AND kind IN ('user','completed') AND run IN (
+                   SELECT id FROM runs WHERE phase='completed' AND thread=?1 AND
+                   EXISTS (SELECT 1 FROM events u WHERE u.run=runs.id AND u.kind='model')
+                 ) ORDER BY seq DESC LIMIT 12",
+            )?;
+            let mut rows = stmt.query(params![thread, id])?;
+            let mut out = vec![];
+            let mut bytes = 0;
+            while let Some(row) = rows.next()? {
+                let role = if row.get::<_, String>(0)? == "user" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let value = row.get::<_, String>(1)?;
+                bytes += value.len();
+                if bytes > 49152 {
+                    break;
+                }
+                out.push(json!({"role":role,"content":serde_json::from_str::<Value>(&value)?}));
+            }
+            out.truncate(out.len() / 2 * 2);
+            out.reverse();
+            Ok(out)
+        })
+    }
+    pub fn state(&self, id: &str) -> Result<String> {
+        self.with(|db| phase(db, id))
+    }
+    pub fn event(&self, id: &str, kind: &str, data: Value) -> Result<()> {
+        self.write(|db| {
+            ensure!(phase(db, id)? == "running", "run stopped");
+            emit(db, id, kind, &data)
+        })
+    }
+    pub fn finish(&self, id: &str, ok: bool, data: Value) -> Result<()> {
+        self.write(|db| {
+            if matches!(
+                phase(db, id)?.as_str(),
+                "running" | "approval" | "approved" | "executing"
+            ) {
+                transition(db, id, if ok { "completed" } else { "failed" }, data)?
+            }
+            Ok(())
+        })
+    }
+    pub fn request(&self, id: &str, mut data: Value) -> Result<()> {
+        self.write(|db| {
+            let expiry = crate::now() + 120;
+            let approval = uuid();
+            ensure!(
+                db.execute(
+                    "UPDATE runs SET approval=?2,expiry=?3 WHERE id=?1 AND phase='running'",
+                    params![id, approval, expiry]
+                )? == 1,
+                "run stopped"
+            );
+            data["id"] = json!(approval);
+            data["expires"] = json!(expiry);
+            transition(db, id, "approval", data)
+        })
+    }
+    pub fn decide(&self, action: &str, target: &str, device: &str) -> Result<Value> {
+        self.write(|db| {
+            let (run, next) = if action == "cancel" {
+                ensure!(
+                    matches!(
+                        phase(db, target)?.as_str(),
+                        "running" | "approval" | "approved"
+                    ),
+                    "cannot cancel a finished or executing run"
+                );
+                (target.to_owned(), "cancelled")
+            } else {
+                ensure!(matches!(action, "approve" | "deny"), "invalid decision");
+                let run = db
+                    .query_row(
+                        "SELECT id FROM runs WHERE approval=?1 AND phase='approval' AND expiry>?2",
+                        params![target, crate::now()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .context("expired or decided approval")?;
+                (
+                    run,
+                    if action == "approve" {
+                        "approved"
+                    } else {
+                        "denied"
+                    },
+                )
+            };
+            transition(db, &run, next, json!({"device":device,"target":target}))?;
+            Ok(json!({"run":run,"state":next}))
+        })
+    }
+    pub fn claim(&self, id: &str) -> Result<bool> {
+        self.write(|db| {
+            let (state, expires): (String, u64) =
+                db.query_row("SELECT phase,expiry FROM runs JOIN devices ON devices.id=runs.device WHERE runs.id=?1 AND devices.revoked=0", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            ensure!(crate::now() < expires, "approval expired");
+            if state == "approval" {
+                return Ok(false);
+            }
+            ensure!(state == "approved", "run stopped");
+            transition(db, id, "executing", json!("executing reviewed operation"))?;
+            Ok(true)
+        })
+    }
+    pub fn applied(&self, id: &str, receipt: Value) -> Result<()> {
+        self.write(|db| {
+            ensure!(phase(db, id)? == "executing", "not executing");
+            emit(db, id, "receipt", &receipt)?;
+            db.execute("UPDATE runs SET phase='running' WHERE id=?1", [id])?;
+            Ok(())
+        })
+    }
+    pub fn facts(&self, thread: &str, q: &str) -> Result<Vec<Value>> {
+        let terms = q
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| s.len() > 2)
+            .take(12)
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if terms.is_empty() {
+            return Ok(vec![]);
+        }
+        self.with(|db| {
+            let mut stmt = db.prepare(
+                "SELECT rowid,fact FROM memory WHERE thread=?1 AND memory MATCH ?2 ORDER BY rank LIMIT 5"
+            )?;
+            let rows = stmt.query_map(params![thread,terms],|r| {
+                Ok(json!({"id":r.get::<_,i64>(0)?,"fact":r.get::<_,String>(1)?}))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+    pub fn remember(&self, id: &str, thread: &str, text: &str) -> Result<String> {
+        self.write(|db| {
+            ensure!(phase(db, id)? == "running", "run stopped");
+            if let Some(n) = text.strip_prefix("/forget ") {
+                ensure!(
+                    db.execute(
+                        "DELETE FROM memory WHERE thread=?1 AND rowid=?2",
+                        params![thread, n.parse::<i64>()?]
+                    )? == 1,
+                    "no such memory"
+                );
+                return Ok("Forgot fact.".into());
+            }
+            let fact = text.trim_start_matches("/remember ").trim();
+            ensure!(
+                !fact.is_empty() && fact.len() <= 1024,
+                "expected a fact up to 1024 bytes"
+            );
+            db.execute(
+                "INSERT INTO memory(thread,fact) VALUES(?1,?2)",
+                params![thread, fact],
+            )?;
+            Ok(format!("Saved fact #{}", db.last_insert_rowid()))
+        })
+    }
+}

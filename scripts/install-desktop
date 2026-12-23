@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Install a per-user launcher for this checkout. Keep the CLI's local database.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$(pwd -P)"
+apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+entry="$apps/io.meowfik.Desktop.desktop"
+if [[ -e "$entry" || -L "$entry" ]]; then
+  echo "Launcher already exists at $entry. Rebuild with cargo build --locked --release -p meowfik-desktop to update the binary." >&2
+  exit 1
+fi
+if [[ "$root" =~ [^a-zA-Z0-9_.\ /-] ]]; then
+  echo "Use a checkout path with letters, numbers, spaces, slash, dash, underscores and dots only." >&2
+  exit 1
+fi
+cargo build --locked --release -p meowfik-desktop
+mkdir -p "$apps"
+temp_dir="$(mktemp -d)"
+trap 'rm -f "$temp_dir/io.meowfik.Desktop.desktop"; rmdir "$temp_dir"' EXIT
+draft="$temp_dir/io.meowfik.Desktop.desktop"
+cat >"$draft" <<LAUNCHER
+[Desktop Entry]
+Type=Application
+Name=Meowfik
+Comment=Review local Meowfik runs
+Exec="$root/target/release/meowfik-desktop"
+Path=$root
+Icon=$root/desktop/io.meowfik.Desktop.svg
+Categories=Development;
+Terminal=false
+StartupWMClass=io.meowfik.Desktop
+LAUNCHER
+if command -v desktop-file-validate >/dev/null; then
+  desktop-file-validate "$draft"
+fi
+(set -C; cat "$draft" >"$entry")
+echo "Installed $entry"
