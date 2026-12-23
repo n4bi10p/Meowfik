@@ -5,6 +5,8 @@ use unicode_width::UnicodeWidthStr;
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show all commands"),
     ("/cost", "Show today's model usage and cost estimates"),
+    ("/goals", "List goals and checkpoint status in this thread"),
+    ("/goal", "Add, revise, complete or archive a goal"),
     ("/remember", "Save a fact in this thread"),
     ("/recall", "Search thread memory"),
     ("/memory", "List saved facts and revisions"),
@@ -68,6 +70,9 @@ impl Editor {
             "/remember" => "/remember <fact>",
             "/recall" => "/recall <search terms>",
             "/correct" => "/correct <fact ID> <revision> <replacement>",
+            "/goal" => {
+                "/goal add JSON | /goal revise ID REVISION JSON | /goal complete ID REVISION | /goal archive ID REVISION"
+            }
             "/forget" => "/forget <fact ID>",
             "/list" => "/list [directory]",
             "/search" => "/search <literal text>",

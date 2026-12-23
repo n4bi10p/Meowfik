@@ -10,23 +10,7 @@ use tokio_tungstenite::{
 #[derive(clap::Subcommand)]
 pub enum Action {
     /// Start a private gateway on 127.0.0.1.
-    Serve {
-        #[arg(long, default_value_t = 7887)]
-        port: u16,
-        #[arg(long)]
-        profile: Option<PathBuf>,
-        /// Trusted directory containing NAME/SKILL.md instructions.
-        #[arg(long)]
-        skills: Option<PathBuf>,
-        /// Trusted stdio server configuration. Repeat for multiple namespaces.
-        #[arg(long)]
-        mcp: Vec<PathBuf>,
-        /// Allow approved page reads from this HTTPS origin. Repeat to add origins.
-        #[arg(long = "web-origin")]
-        web_origins: Vec<String>,
-        #[command(flatten)]
-        inference: providers::Options,
-    },
+    Serve(gateway::ServeOptions),
     /// List built-in inference providers and their defaults.
     Providers,
     /// Show the model and limits of the connected gateway.
@@ -86,6 +70,13 @@ pub enum Action {
     },
     Workers,
     Threads,
+    /// List goals and reviewed checkpoints for a thread.
+    Goals {
+        #[arg(default_value = "main")]
+        thread: String,
+        #[arg(long)]
+        before: Option<u64>,
+    },
     /// Check the worker journal for edits from an interrupted run.
     Reconcile {
         run: String,
@@ -327,14 +318,7 @@ pub async fn run(action: Action) -> Result<()> {
         .unwrap_or_else(|| home.join("operator.token"));
     let client = || Client::new(&path);
     let result = match action {
-        Action::Serve {
-            port,
-            profile,
-            skills,
-            mcp,
-            inference,
-            web_origins,
-        } => return gateway::serve(home, port, profile, skills, mcp, inference, web_origins).await,
+        Action::Serve(config) => return gateway::serve(home, config).await,
         Action::Providers => providers::Kind::catalog(),
         Action::ModelStatus => client()?.session().await?,
         Action::Usage => client()?.request("usage", None).await?,
@@ -382,6 +366,14 @@ pub async fn run(action: Action) -> Result<()> {
         }
         Action::Workers => client()?.workers().await?,
         Action::Threads => client()?.threads().await?,
+        Action::Goals { thread, before } => {
+            ensure!(valid(&thread), "invalid thread");
+            let mut path = format!("threads/{thread}/goals");
+            if let Some(before) = before {
+                path.push_str(&format!("?before={before}"));
+            }
+            client()?.request(&path, None).await?
+        }
         Action::Reconcile { run } => {
             ensure!(valid(&run), "invalid run id");
             client()?

@@ -269,7 +269,42 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     Ok(output)
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/cost · /skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/fetch HTTPS_URL · /preview";
+fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<String> {
+    let (verb, tail) = command.trim().split_once(' ').unwrap_or((command, ""));
+    if verb == "add" {
+        return db.add_goal(run, thread, serde_json::from_str(tail.trim_start())?);
+    }
+    ensure!(
+        matches!(verb, "revise" | "complete" | "archive"),
+        "use /goal add JSON, /goal revise ID REVISION JSON, /goal complete ID REVISION, or /goal archive ID REVISION"
+    );
+    let (id, tail) = tail
+        .trim_start()
+        .split_once(' ')
+        .context("expected goal ID and revision")?;
+    let (revision, draft) = tail
+        .trim_start()
+        .split_once(' ')
+        .unwrap_or((tail.trim(), ""));
+    let id = id.parse().context("invalid goal ID")?;
+    let revision = revision.parse().context("invalid goal revision")?;
+    if verb == "revise" {
+        return db.revise_goal(
+            run,
+            thread,
+            id,
+            revision,
+            serde_json::from_str(draft.trim_start())?,
+        );
+    }
+    ensure!(
+        draft.trim().is_empty(),
+        "expected only the goal ID and revision"
+    );
+    db.close_goal(run, thread, id, revision, verb == "archive")
+}
+
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/fetch HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -282,6 +317,22 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         let tool = match verb {
             "/help" => return Ok(HELP.into()),
             "/cost" if arg.is_empty() => return Ok(pricing::summary(&s.usage()?)),
+            "/goals" => {
+                let before = (!arg.is_empty())
+                    .then(|| arg.trim().parse())
+                    .transpose()
+                    .context("use /goals or /goals BEFORE_ID")?;
+                let goals = db.goals(&cmd.thread, before)?;
+                let Some(last) = goals.last() else {
+                    return Ok("No goals on this page.".into());
+                };
+                let mut lines = goals.iter().map(store::Goal::display).collect::<Vec<_>>();
+                if goals.len() == 25 {
+                    lines.push(format!("Older goals · /goals {}", last.id));
+                }
+                return Ok(lines.join("\n\n"));
+            }
+            "/goal" => return goal_command(db, id, &cmd.thread, arg),
             "/preview" => {
                 let worker =
                     worker.context("select an online worker with browser preview enabled")?;

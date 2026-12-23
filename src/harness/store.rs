@@ -1,4 +1,6 @@
 use super::*;
+mod goals;
+pub use goals::Goal;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     fs::{self, OpenOptions},

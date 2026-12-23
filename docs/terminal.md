@@ -137,6 +137,21 @@ The [ACP v1 bridge](https://agentclientprotocol.com/protocol/v1/prompt-turn) acc
 
 ACP sessions are stored by gateway device credential, workspace and worker. T3 Code can list, load or resume sessions created through this bridge. A load replays the text transcript. Resume attaches without replay. Keep the same device token and workspace registration across bridge restarts. The underlying thread is also available from the CLI and TUI.
 
+## Goals and checkpoint reviews
+
+Use `/goals` in the TUI or `meowfik goals THREAD` for JSON. To see older entries, pass the last ID as `/goals ID` or `meowfik goals THREAD --before ID`. Goals belong to a thread and include an objective, acceptance condition and optional checkpoint. The gateway retains them in its SQLite state. Create or revise them from an operator session.
+
+```text
+/goal add {"objective":"Verify the UNO Q release","acceptance":"The board passes its offline smoke test","checkpoint":{"summary":"Collect board diagnostics","due_in_minutes":60}}
+/goal revise 1 1 {"objective":"Verify the UNO Q release","acceptance":"The board passes its offline smoke test"}
+/goal complete 1 2
+/goal archive 1 3
+```
+
+Use the ID and current revision shown by `/goals`. A revision replaces the goal details and its checkpoint. Omit `checkpoint` to clear the reminder. Completion is an explicit operator decision. Archive hides a completed or open goal from the list.
+
+Start the gateway with `serve --heartbeat-goals` to review due checkpoints every 15 seconds. On restart the first review picks up any missed due checkpoint once for its current revision. `/goals` shows a due marker after review and the JSON includes `noticed_at` in UTC epoch seconds. The review writes to SQLite without using a model, waking a worker or sending notifications.
+
 ## Back up gateway state
 
 Run the backup command on the gateway host while the gateway is running or stopped. It publishes a private, consistent [SQLite snapshot](https://www.sqlite.org/lang_vacuum.html) and refuses an existing destination.
@@ -279,6 +294,6 @@ The server receives a minimal PATH and no inherited model key. **It runs with th
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline smoke test started with 11,700 KiB RSS and peaked at 12,804 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. The ARM64 release binary was 10,938,672 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline smoke test started with 11,700 KiB RSS and peaked at 12,804 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. A separate release TUI smoke test created a goal, displayed its due checkpoint and completed it with zero model requests. The ARM64 release binary was 11,054,768 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

@@ -27,4 +27,13 @@ CREATE TABLE IF NOT EXISTS acp_sessions (
 CREATE INDEX IF NOT EXISTS acp_sessions_scope ON acp_sessions(device, workspace, worker, id);
 CREATE TABLE IF NOT EXISTS memory_versions (
  id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL DEFAULT 1);
-PRAGMA user_version=6;
+CREATE TABLE IF NOT EXISTS goals (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, owner TEXT NOT NULL,
+ revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'open',
+ objective TEXT NOT NULL, acceptance TEXT NOT NULL, checkpoint TEXT, due_at INTEGER);
+CREATE INDEX IF NOT EXISTS goals_by_thread ON goals(thread,id);
+CREATE INDEX IF NOT EXISTS due_goals ON goals(due_at) WHERE state='open' AND due_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS goal_checkpoints (
+ goal INTEGER NOT NULL, revision INTEGER NOT NULL, noticed_at INTEGER NOT NULL,
+ PRIMARY KEY(goal,revision));
+PRAGMA user_version=7;

@@ -18,6 +18,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Trusted personal files and opt-in workspace AGENTS.md are wired into prompts. Migration preserves facts from earlier gateways.
 
+**Goals and heartbeat.** Operators can save, revise and complete thread goals. An opt-in local review marks due checkpoints once per revision through restarts and performs no inference. Recurring jobs and notifications remain open.
+
 **Patch sets.** An operator can review up to four file replacements at once. The gateway preflights every base version and records one receipt per applied file.
 
 **Extensions.** The gateway can register multiple explicitly allowed stdio MCP servers, distinguish namespaced tools, and recheck the selected schema after approval.

@@ -58,6 +58,8 @@ Suggested logical tables supplement the [gateway store](protocol.md).
 
 Keep three clocks independent. Worker liveness only reports availability. Goal checkpoints produce due events. Owner-enabled reviews consume due events using the checklist. No periodic model call is needed to detect a due item.
 
+The current gateway stores thread goals, explicit operator revisions and one checkpoint notice per goal revision. `serve --heartbeat-goals` enables the local due scan and `/goals` displays the latest notice. Reopening the database preserves completed reviews. The [terminal guide](terminal.md#goals-and-checkpoint-reviews) documents the commands. The scheduler design below covers recurring work and notification delivery.
+
 Default to disabled. Enabling a job requires owner, named scope, time zone, recurrence, allowed read operations, spend ceiling, notification destination and quiet hours. Never derive these grants from prose. Coalesce missed ticks into one review, deduplicate notifications by condition and state change, avoid overlaps and stop after repeated failures. If nothing changed, make zero API calls and send no alert. A scheduled browser visit requires separate explicit authorization. Never auto-confirm a pending action.
 
 ## Owner controls and proof

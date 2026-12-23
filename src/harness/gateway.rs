@@ -96,15 +96,38 @@ fn auth(db: &Db, headers: &HeaderMap, roles: &[&str]) -> Api<Auth> {
     Ok(Auth { id, digest })
 }
 const READ: &[&str] = &["operator", "viewer"];
-pub async fn serve(
-    home: PathBuf,
+#[derive(clap::Args)]
+pub struct ServeOptions {
+    #[arg(long, default_value_t = 7887)]
     port: u16,
+    #[arg(long)]
     profile: Option<PathBuf>,
+    /// Trusted directory containing NAME/SKILL.md instructions.
+    #[arg(long)]
     skills: Option<PathBuf>,
+    /// Trusted stdio server configuration. Repeat for multiple namespaces.
+    #[arg(long)]
     mcp: Vec<PathBuf>,
-    inference: providers::Options,
+    /// Allow approved page reads from this HTTPS origin. Repeat to add origins.
+    #[arg(long = "web-origin")]
     web_origins: Vec<String>,
-) -> Result<()> {
+    /// Review due goal checkpoints locally, without making model calls.
+    #[arg(long)]
+    heartbeat_goals: bool,
+    #[command(flatten)]
+    inference: providers::Options,
+}
+
+pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
+    let ServeOptions {
+        port,
+        profile,
+        skills,
+        mcp,
+        web_origins,
+        heartbeat_goals,
+        inference,
+    } = config;
     let db = Db::open(&home)?;
     let lock = std::fs::File::create(home.join("serve.lock"))?;
     lock.try_lock_exclusive()
@@ -128,6 +151,19 @@ pub async fn serve(
         db.pair("operator", &credentials)?;
     }
     db.recover()?;
+    if heartbeat_goals {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Err(error) = db.notice_due_goals(crate::now()) {
+                    eprintln!("Goal checkpoint review failed: {error}");
+                }
+            }
+        });
+    }
     eprintln!(
         "Meowfik · http://{} · {} · state {}",
         listener.local_addr()?,
@@ -145,6 +181,7 @@ pub async fn serve(
         .route("/v1/threads", get(threads))
         .route("/v1/workers", get(workers))
         .route("/v1/threads/{thread}/events", get(events))
+        .route("/v1/threads/{thread}/goals", get(goals))
         .route("/v1/turns", post(start))
         .route("/v1/decisions/{action}/{id}", post(decision))
         .route("/v1/runs/{run}/reconcile", post(reconcile))
@@ -186,6 +223,19 @@ async fn usage(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
 async fn threads(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;
     Ok(Json(s.db.threads().map_err(bad)?))
+}
+#[derive(Deserialize)]
+struct GoalCursor {
+    before: Option<u64>,
+}
+async fn goals(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(thread): Param<String>,
+    Query(cursor): Query<GoalCursor>,
+) -> Api<Json<Vec<store::Goal>>> {
+    auth(&s.db, &h, READ)?;
+    Ok(Json(s.db.goals(&thread, cursor.before).map_err(bad)?))
 }
 async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;

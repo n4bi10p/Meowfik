@@ -46,6 +46,93 @@ fn output(c: &mut Command) -> Value {
 }
 
 #[test]
+fn opted_in_goal_reviews_report_due_checkpoints_without_model_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home.path().join("state"), &url);
+    let gateway = |heartbeat: bool| {
+        let mut command = cli();
+        command.args([
+            "serve",
+            "--provider",
+            "offline",
+            "--port",
+            &port.to_string(),
+        ]);
+        if heartbeat {
+            command.arg("--heartbeat-goals");
+        }
+        launch(&mut command)
+    };
+    let initial = gateway(false);
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    wait(ready);
+    let draft = json!({"objective":"Ship the terminal build","acceptance":"Checks pass",
+        "checkpoint":{"summary":"Run release checks","due_in_minutes":0}});
+    let added = format!("/goal add {draft}");
+    assert!(chat(cli().args(["chat", "--id", "add-goal", &added])).contains("Created goal"));
+    assert!(chat(cli().args(["chat", "--id", "add-goal", &added])).contains("Created goal"));
+    let goals = || output(cli().arg("goals"));
+    let listed = goals();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["revision"], 1);
+    assert!(listed[0]["noticed_at"].is_null());
+    assert_eq!(output(cli().args(["goals", "other"])), json!([]));
+    let id = listed[0]["id"].as_u64().unwrap();
+    assert_eq!(
+        output(cli().args(["goals", "--before", &id.to_string()])),
+        json!([])
+    );
+    let attempt = cli()
+        .args([
+            "chat",
+            "--thread",
+            "other",
+            &format!("/goal complete {id} 1"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!attempt.status.success());
+    assert_eq!(goals()[0]["state"], "open");
+
+    drop(initial);
+    let current = gateway(true);
+    wait(ready);
+    wait(|| goals()[0]["noticed_at"].is_number());
+    let noticed = goals()[0]["noticed_at"].clone();
+    assert!(chat(cli().args(["chat", "/goals"])).contains("Run release checks · Due"));
+    drop(current);
+    let _current = gateway(true);
+    wait(ready);
+    assert_eq!(goals()[0]["noticed_at"], noticed);
+    let revised = format!(
+        "/goal revise {id} 1 {}",
+        json!({"objective":"Ship the checked build", "acceptance":"Record a passing smoke test"})
+    );
+    assert!(chat(cli().args(["chat", &revised])).contains("revision 2"));
+    assert!(goals()[0]["due_at"].is_null());
+    assert!(goals()[0]["noticed_at"].is_null());
+    assert!(
+        !cli()
+            .args(["chat", &format!("/goal complete {id} 1")])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(chat(cli().args(["chat", &format!("/goal complete {id} 2")])).contains("completed"));
+    assert_eq!(goals()[0]["state"], "completed");
+    assert!(chat(cli().args(["chat", &format!("/goal archive {id} 3")])).contains("archived"));
+    assert_eq!(goals(), json!([]));
+    assert_eq!(output(cli().arg("usage"))["requests"], 0);
+}
+
+#[test]
 #[ignore = "requires Node, Chromium, installed browser dependencies, and unprivileged user namespaces"]
 fn isolated_browser_preview_checks_freshness_and_verifies_single_click() {
     let state = tempfile::tempdir().unwrap();
