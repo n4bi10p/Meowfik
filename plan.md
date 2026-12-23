@@ -10,7 +10,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Workspace checks.** Git status and per-file diffs run in a read-only Bubblewrap namespace. A worker can register a fixed test command for explicit approval with the same isolation.
 
-**Worker checks and model usage.** Running sandbox checks can be cancelled without disconnecting the worker. The gateway can enforce a daily output-token budget with reservations that survive restart.
+**Worker checks and model usage.** Running sandbox checks can be cancelled without disconnecting the worker. The gateway can enforce a daily output-token budget with reservations that survive restart and reduce the context size without splitting old message pairs or active tool calls.
 
 **Terminal integration.** The ACP v1 bridge starts scoped sessions, streams updates, and accepts cancellation. It lists, loads and resumes saved sessions within their registered workspace. It keeps approvals in the gateway so an operator can review them from the CLI or TUI.
 

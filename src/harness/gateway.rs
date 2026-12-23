@@ -155,6 +155,7 @@ async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
         "provider": s.provider.as_ref().map(|p| p.config.kind),
         "inference_profile":s.provider.as_ref().and_then(|p|p.config.profile.as_deref()),
         "max_steps": s.provider.as_ref().map(|p| p.config.max_steps),
+        "context_bytes": s.provider.as_ref().map(|p| p.config.context_bytes),
         "daily_output_tokens": s.provider.as_ref().and_then(|p| p.config.daily_output_tokens),
         "model_tools": s.provider.as_ref().is_some_and(|p| p.config.tools_enabled),
     })))

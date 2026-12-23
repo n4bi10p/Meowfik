@@ -76,6 +76,9 @@ pub struct Options {
     /// Limit generated tokens per model request.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16384))]
     max_output_tokens: Option<u32>,
+    /// Limit serialized message and tool-schema bytes per inference request.
+    #[arg(long,value_parser = clap::value_parser!(u32).range(8192..=262144))]
+    context_bytes: Option<u32>,
     /// Cap generated tokens across all gateway runs per UTC day.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000_000))]
     daily_output_tokens: Option<u32>,
@@ -108,6 +111,7 @@ struct Profile {
     max_output_tokens: Option<u32>,
     daily_output_tokens: Option<u32>,
     max_steps: Option<u8>,
+    context_bytes: Option<u32>,
     #[serde(default)]
     no_api_key: bool,
     #[serde(default)]
@@ -180,6 +184,7 @@ pub struct Config {
     pub max_steps: u8,
     pub tools_enabled: bool,
     pub max_output_tokens: u32,
+    pub context_bytes: u32,
     pub daily_output_tokens: Option<u32>,
     stream_usage: bool,
 }
@@ -230,6 +235,7 @@ impl Options {
             self.api_key_file = self.api_key_file.or(profile.key_file);
             self.max_steps = self.max_steps.or(profile.max_steps);
             self.max_output_tokens = self.max_output_tokens.or(profile.max_output_tokens);
+            self.context_bytes = self.context_bytes.or(profile.context_bytes);
             self.daily_output_tokens = self.daily_output_tokens.or(profile.daily_output_tokens);
             self.no_api_key |= profile.no_api_key;
             self.no_model_tools |= profile.no_model_tools;
@@ -290,9 +296,11 @@ impl Options {
         );
         let max_steps = self.max_steps.unwrap_or(6);
         let max_output_tokens = self.max_output_tokens.unwrap_or(2048);
+        let context_bytes = self.context_bytes.unwrap_or(128 * 1024);
         ensure!(
             (1..=12).contains(&max_steps)
                 && (1..=16384).contains(&max_output_tokens)
+                && (8192..=262144).contains(&context_bytes)
                 && self
                     .daily_output_tokens
                     .is_none_or(|tokens| (1..=1_000_000_000).contains(&tokens)),
@@ -329,6 +337,7 @@ impl Options {
             key,
             max_steps,
             max_output_tokens,
+            context_bytes,
             daily_output_tokens: self.daily_output_tokens,
             tools_enabled: !self.no_model_tools,
             stream_usage: !self.no_stream_usage,
@@ -354,7 +363,7 @@ fn private_key(path: &Path) -> Result<String> {
 }
 
 impl Config {
-    pub fn request(&self, messages: &[Value], tools: Option<Value>, output_limit: u32) -> Value {
+    pub fn request(&self, messages: &[Value], tools: Option<&Value>, output_limit: u32) -> Value {
         let mut request = json!({"model":self.model,"messages":messages,"stream":true});
         let token_field = if self.kind == Kind::Openai {
             "max_completion_tokens"
@@ -366,7 +375,7 @@ impl Config {
             request["stream_options"] = json!({"include_usage":true});
         }
         if let Some(tools) = tools.filter(|_| self.tools_enabled) {
-            request["tools"] = tools;
+            request["tools"] = tools.clone();
             if self.kind != Kind::Deepseek {
                 request["parallel_tool_calls"] = json!(false);
             }
@@ -421,7 +430,7 @@ mod tests {
             );
             let body = config.request(
                 &[],
-                Some(json!([{"type":"function"}])),
+                Some(&json!([{"type":"function"}])),
                 config.max_output_tokens,
             );
             assert_eq!(body[field], 2048);
@@ -462,7 +471,7 @@ mod tests {
         assert!(custom.key.is_none());
         let body = custom.request(
             &[],
-            Some(json!([{"type":"function"}])),
+            Some(&json!([{"type":"function"}])),
             custom.max_output_tokens,
         );
         assert!(body.get("stream_options").is_none());

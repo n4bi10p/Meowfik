@@ -318,7 +318,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         text
     };
     let mut messages = vec![json!({"role":"system","content":instructions})];
-    messages.extend(db.history(id, &cmd.thread)?);
+    let history = db.history(id, &cmd.thread)?;
+    let mut past_turns = history.len() / 2;
+    messages.extend(history);
     let facts = db.facts(&cmd.thread, text)?;
     if !facts.is_empty() {
         messages.push(
@@ -330,19 +332,22 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     if let Some(mcp) = &s.mcp {
         definitions.extend(mcp.definitions())
     }
+    let definitions =
+        (!definitions.is_empty() && provider.config.tools_enabled).then(|| json!(definitions));
+    let schemas = serde_json::to_vec(&definitions)?.len();
     let mut seen = HashSet::new();
     for step in 0..provider.config.max_steps {
-        ensure!(
-            serde_json::to_vec(&messages)?.len() <= 128 * 1024,
-            "context limit reached, start a new thread"
-        );
+        let trimmed = context::fit(
+            &mut messages,
+            &mut past_turns,
+            schemas,
+            provider.config.context_bytes as usize,
+        )?;
+        if trimmed.past_turns > 0 || trimmed.tool_outputs > 0 {
+            db.event(id, "context_trimmed", json!(trimmed))?;
+        }
         let reply = provider
-            .complete(
-                &messages,
-                (!definitions.is_empty()).then(|| json!(definitions)),
-                db,
-                id,
-            )
+            .complete(&messages, definitions.as_ref(), db, id)
             .await?;
         if reply.name.is_empty() {
             return Ok(reply.text);
@@ -401,7 +406,7 @@ impl Provider {
     async fn complete(
         &self,
         messages: &[Value],
-        tools: Option<Value>,
+        tools: Option<&Value>,
         db: &Db,
         id: &str,
     ) -> Result<Completion> {
@@ -435,9 +440,12 @@ impl Provider {
             total += chunk.len();
             ensure!(total <= 2_097_152, "oversized stream");
             buffer.extend_from_slice(&chunk);
-            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
-                let row = buffer.drain(..=pos).collect::<Vec<_>>();
-                let Some(data) = std::str::from_utf8(&row)?
+            let mut consumed = 0;
+            while let Some(pos) = buffer[consumed..].iter().position(|b| *b == b'\n') {
+                let end = consumed + pos + 1;
+                let row = &buffer[consumed..end];
+                consumed = end;
+                let Some(data) = std::str::from_utf8(row)?
                     .strip_prefix("data:")
                     .map(str::trim)
                 else {
@@ -515,6 +523,7 @@ impl Provider {
                     out.finish = reason.into();
                 }
             }
+            buffer.drain(..consumed);
         }
         bail!("provider disconnected before [DONE]")
     }
