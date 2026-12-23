@@ -273,6 +273,9 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                     Update::Event(event) => view.accept(event),
                     Update::Disconnected => {
                         view.reconnecting = true;
+                        if let Some(panel) = &mut viewport {
+                            panel.disconnect();
+                        }
                     }
                     Update::Connected => {
                         if view.reconnecting && model_selection {
@@ -283,14 +286,22 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 }
                 dirty = true;
             }
+            if let Some(panel) = &mut viewport {
+                dirty |= panel.settle(&client, &thread).await;
+            }
             if dirty {
                 term.draw(|f| match &viewport {
-                    Some(panel) => panel.draw(f, view.reconnecting),
+                    Some(panel) => panel.draw(f, view.reconnecting, view.review_visible()),
                     None => view.draw(f, &thread, worker.as_deref()),
                 })?;
                 dirty = false;
             }
             if !event::poll(Duration::ZERO)? {
+                if let Some(panel) = &mut viewport
+                    && !view.reconnecting
+                {
+                    dirty |= panel.watch(&client, &thread);
+                }
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 continue;
             }
@@ -323,7 +334,10 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                         return Ok(());
                     }
                     (KeyCode::Char('r'), KeyModifiers::NONE) if !view.reconnecting => {
-                        panel.refresh(&client, &thread).await
+                        panel.refresh(&client, &thread);
+                    }
+                    (KeyCode::Char('l'), KeyModifiers::NONE) if !view.reconnecting => {
+                        panel.toggle_live();
                     }
                     (KeyCode::Char('t' | 'h'), KeyModifiers::NONE) if !view.reconnecting => {
                         let action = if key.code == KeyCode::Char('t') {
@@ -331,7 +345,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                         } else {
                             browser::ControlCommand::Handback
                         };
-                        panel.change_control(&client, &thread, action).await
+                        panel.change_control(&client, &thread, action);
                     }
                     (KeyCode::PageUp | KeyCode::PageDown, KeyModifiers::NONE)
                         if !view.reconnecting =>
@@ -341,7 +355,7 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                         } else {
                             browser::Direction::Down
                         };
-                        panel.scroll(&client, &thread, direction).await
+                        panel.scroll(&client, &thread, direction);
                     }
                     _ => {}
                 }
@@ -524,11 +538,14 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 }
                 continue;
             }
-            if let Some((action, session)) = text
+            if let Some((action, live, session)) = text
                 .strip_prefix("/browser ")
                 .and_then(|tail| tail.split_once(' '))
                 .and_then(|(verb, session)| {
-                    browser::ControlCommand::from_text(verb).map(|action| (action, session.trim()))
+                    let live = verb == "watch";
+                    let action =
+                        browser::ControlCommand::from_text(if live { "frame" } else { verb })?;
+                    Some((action, live, session.trim()))
                 })
                 && (mode == ComposeMode::Send
                     || (mode == ComposeMode::Queue
@@ -544,14 +561,15 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                     continue;
                 };
                 if matches!(action, browser::ControlCommand::Frame) {
-                    match viewport::Panel::open(&client, &thread, target, session).await {
-                        Ok(panel) => {
-                            viewport = Some(panel);
-                            view.editor.set(String::new());
-                            view.mode = ComposeMode::Send;
-                        }
-                        Err(error) => view.notice = clean(&error.to_string()),
+                    if uuid::Uuid::parse_str(session).is_err() {
+                        view.notice = "Enter a valid browser session ID".into();
+                        continue;
                     }
+                    let mut panel = viewport::Panel::new(target, session, live);
+                    panel.refresh(&client, &thread);
+                    viewport = Some(panel);
+                    view.editor.set(String::new());
+                    view.mode = ComposeMode::Send;
                     continue;
                 }
                 match client
