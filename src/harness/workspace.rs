@@ -28,6 +28,9 @@ pub enum Op {
     Receipt {
         operation: String,
     },
+    Checkpoint {
+        operation: String,
+    },
     Apply {
         path: String,
         expected: String,

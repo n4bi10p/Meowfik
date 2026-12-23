@@ -62,6 +62,9 @@ impl Picker {
                     if row["check"] == true {
                         grants.push("checks")
                     }
+                    if row["checkpoints"] == true {
+                        grants.push("checkpoints")
+                    }
                     (Some(id.to_owned()), grants.join(" · "))
                 };
                 choices.push(Choice {

@@ -470,6 +470,15 @@ impl Db {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+    pub fn confirmed_effect(&self, thread: &str, operation: &str) -> Result<FileEffect> {
+        self.with(|db| db.query_row(
+            "SELECT f.operation,f.worker,f.path,f.sha256 FROM file_effects f JOIN runs r ON r.id=f.run
+             WHERE r.thread=?1 AND f.operation=?2 AND f.received=1",
+            params![thread,operation],|row|Ok(FileEffect{operation:row.get(0)?,worker:row.get(1)?,path:row.get(2)?,
+                sha256:row.get(3)?,received:true})
+        ).context("no confirmed edit with that operation ID in this thread"))
+    }
+
     pub fn recover_effect(&self, run: &str, effect: &FileEffect) -> Result<()> {
         self.write(|db| {
             ensure!(phase(db, run)?=="failed","reconciliation requires a failed run");

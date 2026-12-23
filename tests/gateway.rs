@@ -1019,3 +1019,110 @@ fn memory_migrates_and_requires_the_current_thread_and_revision() {
             .success()
     );
 }
+
+#[test]
+fn reviewed_undo_survives_worker_restart_and_protects_later_edits() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("undo-fixture-")
+        .tempdir()
+        .unwrap();
+    let target = root.path().join("doc");
+    let unrelated = root.path().join("local-notes");
+    std::fs::write(&target, "original").unwrap();
+    std::fs::write(&unrelated, "keep my local work").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port.to_string()]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker = grant["device"].as_str().unwrap();
+    let launch_worker = || {
+        launch(
+            cli()
+                .env("MEOWFIK_TOKEN_FILE", &token)
+                .args(["worker", "--allow-edits", "--checkpoints", "--root"])
+                .arg(root.path()),
+        )
+    };
+    let local_worker = launch_worker();
+    let connected = || output(cli().arg("workers")).to_string().contains(worker);
+    wait(connected);
+    let run = |thread: &str, text: &str| {
+        output(cli().args([
+            "chat", "--detach", "--thread", thread, "--worker", worker, text,
+        ]))
+    };
+    let approve = |run: &str| {
+        let status = || {
+            output(cli().arg("threads"))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|thread| thread["run"] == run)
+                .unwrap()
+                .clone()
+        };
+        wait(|| status()["state"] == "approval");
+        output(cli().args(["approve", status()["approval"].as_str().unwrap()]));
+        wait(|| status()["state"] == "completed");
+    };
+    let result = run(
+        "main",
+        r#"/replace {"path":"doc","old":"original","new":"edited"}"#,
+    );
+    approve(result["run"].as_str().unwrap());
+    let events = output(cli().args(["log", "main"]));
+    let receipt = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "receipt")
+        .unwrap();
+    let request = format!("/undo {}", receipt["data"]["operation"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "edited");
+    drop(local_worker);
+    wait(|| !connected());
+    let _restarted = launch_worker();
+    wait(connected);
+
+    assert!(
+        !cli()
+            .args(["chat", "--thread", "other", "--worker", worker, &request])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    std::fs::write(&target, "edited externally").unwrap();
+    assert!(
+        !cli()
+            .args(["chat", "--worker", worker, &request])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "edited externally"
+    );
+    std::fs::write(&target, "edited").unwrap();
+    let restore = run("main", &request);
+    approve(restore["run"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "original");
+    assert_eq!(
+        std::fs::read_to_string(unrelated).unwrap(),
+        "keep my local work"
+    );
+}

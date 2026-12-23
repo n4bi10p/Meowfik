@@ -10,6 +10,14 @@ fn fingerprint(root: &workspace::Root, op: &Op) -> Result<String> {
 pub struct Journal {
     db: Connection,
     scope: String,
+    checkpoints: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Checkpoint {
+    pub path: String,
+    pub before: String,
+    pub after_sha256: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -20,17 +28,26 @@ pub enum Lookup {
 }
 
 impl Journal {
-    pub fn open(home: &Path, scope: String) -> Result<Self> {
+    pub fn open(home: &Path, scope: String, checkpoints: bool) -> Result<Self> {
         let db = Connection::open(home.join("worker-receipts.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "secure_delete", true)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS edits (
                scope TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL,
                result TEXT, PRIMARY KEY(scope, operation)
+             );
+             CREATE TABLE IF NOT EXISTS checkpoints (
+               scope TEXT NOT NULL, operation TEXT NOT NULL, root TEXT NOT NULL,
+               path TEXT NOT NULL, before TEXT NOT NULL, PRIMARY KEY(scope,operation)
              );",
         )?;
-        Ok(Self { db, scope })
+        Ok(Self {
+            db,
+            scope,
+            checkpoints,
+        })
     }
 
     pub fn handle(&self, root: &workspace::Root, job: Job) -> Result<String> {
@@ -50,6 +67,27 @@ impl Journal {
                     Some(sha256) => Lookup::Applied { sha256 },
                     None => Lookup::Unknown,
                 })?)
+            }
+            Op::Checkpoint { operation } => {
+                ensure!(self.checkpoints, "worker checkpoints are disabled");
+                ensure!(valid(&operation), "invalid operation id");
+                let saved = self
+                    .db
+                    .query_row(
+                        "SELECT c.path,c.before,e.result FROM checkpoints c
+                     JOIN edits e ON e.scope=c.scope AND e.operation=c.operation
+                     WHERE c.scope=?1 AND c.operation=?2 AND c.root=?3",
+                        params![self.scope, operation, root.identity()?],
+                        |row| {
+                            Ok(Checkpoint {
+                                path: row.get(0)?,
+                                before: row.get(1)?,
+                                after_sha256: row.get(2)?,
+                            })
+                        },
+                    )
+                    .context("no checkpoint for this workspace and operation")?;
+                Ok(serde_json::to_string(&saved)?)
             }
             Op::Apply { .. } => self.apply(root, job),
             _ => root.handle(job.op),
@@ -76,13 +114,38 @@ impl Journal {
             return result
                 .context("operation outcome unknown; inspect target before issuing a new edit");
         }
+        let snapshot = if self.checkpoints
+            && let Op::Apply { path, expected, .. } = &job.op
+        {
+            let before = root.handle(Op::Read { path: path.clone() })?;
+            ensure!(hash(&before) == *expected, "file changed since review");
+            Some((path.clone(), before, root.identity()?))
+        } else {
+            None
+        };
         let sha = root.handle(job.op)?;
-        self.db
-            .execute(
-                "UPDATE edits SET result=?3 WHERE scope=?1 AND operation=?2",
-                params![self.scope, job.id, sha],
-            )
-            .context("edit applied but could not persist receipt")?;
+        let receipt = self
+            .db
+            .unchecked_transaction()
+            .context("edit applied but could not start receipt transaction")?;
+        receipt.execute(
+            "UPDATE edits SET result=?3 WHERE scope=?1 AND operation=?2",
+            params![self.scope, job.id, sha],
+        )?;
+        if let Some((path, before, root)) = snapshot {
+            receipt.execute(
+                "INSERT INTO checkpoints(scope,operation,root,path,before) VALUES (?1,?2,?3,?4,?5)",
+                params![self.scope, job.id, root, path, before],
+            )?;
+            receipt.execute(
+                "DELETE FROM checkpoints WHERE rowid IN (
+                    SELECT rowid FROM checkpoints WHERE scope=?1 ORDER BY rowid DESC LIMIT -1 OFFSET 20
+                 )",[&self.scope],
+            )?;
+        }
+        receipt
+            .commit()
+            .context("edit applied but could not commit receipt")?;
         Ok(sha)
     }
 }
@@ -108,7 +171,7 @@ mod tests {
                 contents: replacement.into(),
             },
         };
-        let journal = Journal::open(home.path(), "fixture-scope".into())?;
+        let journal = Journal::open(home.path(), "fixture-scope".into(), false)?;
         assert_eq!(
             journal.handle(&root, job("done", "edited"))?,
             hash("edited")
@@ -123,7 +186,7 @@ mod tests {
             ],
         )?;
         drop(journal);
-        let journal = Journal::open(home.path(), "fixture-scope".into())?;
+        let journal = Journal::open(home.path(), "fixture-scope".into(), false)?;
         std::fs::write(&file, "original")?;
         assert_eq!(
             journal.handle(&root, job("done", "edited"))?,

@@ -83,6 +83,12 @@ After approval, repeat the read to verify the content. Use `tui --worker ID --th
 | `cancel RUN` | Stop inference, a pending operation, or a running sandbox check. An edit already dispatched may finish. |
 | `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |
 
+## Review a rollback
+
+Start the worker with `--allow-edits --checkpoints` to keep up to 20 pre-edit text snapshots per worker credential in its private SQLite journal. These snapshots contain file contents. Keep the worker state directory private and outside the shared workspace.
+
+Copy the operation ID from a file receipt in the TUI or `meowfik log THREAD`. On the same thread with the original worker selected, submit `/undo OPERATION_ID`. Meowfik checks that the file still matches the earlier edit and shows the reverse diff for a fresh approval. A later file change, a different thread or worker, or an expired snapshot prevents the undo. The rollback changes one file and creates its own receipt.
+
 ## Git and registered checks
 
 On a worker with Bubblewrap, `worker --git-inspect` adds `/git status`, `/git diff PATH` and `/git staged PATH`. Diffs take one visible, existing UTF-8 file and support a repository with its own `.git` directory. Use the disposable checkout you have authorized the agent to inspect.

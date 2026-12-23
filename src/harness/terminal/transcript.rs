@@ -113,7 +113,10 @@ fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
             } else {
                 "receipt recorded"
             };
-            out.push(Line::from(format!("  ✓  {target}  ·  {message}")).fg(MINT))
+            out.push(Line::from(format!("  ✓  {target}  ·  {message}")).fg(MINT));
+            if let Some(operation) = data["operation"].as_str() {
+                out.push(Line::from(format!("     Operation {}", clean(operation))).fg(MUTED));
+            }
         }
         "failed" if body.starts_with("offline tools only.") => {
             out.push(label("◇", "Chat model offline", GOLD));

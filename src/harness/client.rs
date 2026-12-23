@@ -49,6 +49,9 @@ pub enum Action {
         root: PathBuf,
         #[arg(long)]
         allow_edits: bool,
+        /// Keep the last 20 pre-edit file snapshots privately on this worker.
+        #[arg(long, requires = "allow_edits")]
+        checkpoints: bool,
         /// Enable read-only Git status and diff in Bubblewrap.
         #[arg(long)]
         git_inspect: bool,
@@ -278,11 +281,12 @@ impl Client {
         journal: receipts::Journal,
         sandbox: sandbox::Sandbox,
         edits: bool,
+        checkpoints: bool,
     ) -> Result<()> {
         let workspace = workspace_scope(&root.descriptor_path().canonicalize()?);
         let mut socket = self
             .socket(&format!(
-                "worker?edits={edits}&receipts=true&git={}&check={}&workspace={workspace}",
+                "worker?edits={edits}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={checkpoints}",
                 sandbox.git(),
                 sandbox.check()
             ))
@@ -383,6 +387,7 @@ pub async fn run(action: Action) -> Result<()> {
         Action::Worker {
             root,
             allow_edits,
+            checkpoints,
             git_inspect,
             check_config,
         } => {
@@ -393,9 +398,11 @@ pub async fn run(action: Action) -> Result<()> {
             );
             store::private_state(&home)?;
             let root = workspace::Root::open(&root, allow_edits, &home)?;
-            let journal = receipts::Journal::open(&home, hash(&client.token))?;
+            let journal = receipts::Journal::open(&home, hash(&client.token), checkpoints)?;
             let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config).await?;
-            return client.work(root, journal, sandbox, allow_edits).await;
+            return client
+                .work(root, journal, sandbox, allow_edits, checkpoints)
+                .await;
         }
         Action::Workers => client()?.workers().await?,
         Action::Threads => client()?.threads().await?,

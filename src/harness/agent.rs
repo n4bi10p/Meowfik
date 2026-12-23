@@ -177,59 +177,106 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
                 "expected one distinct, non-empty match"
             );
             let contents = before.replacen(&old, &new, 1);
-            ensure!(
-                contents.len() <= workspace::LIMIT && !contents.contains('\0'),
-                "invalid or oversized result"
-            );
-            ensure!(
-                clean(&before) == before && clean(&contents) == contents && clean(&path) == path,
-                "control characters prevent safe review"
-            );
-            let diff = similar::TextDiff::configure()
-                .timeout(Duration::from_millis(100))
-                .diff_lines(&before, &contents)
-                .unified_diff()
-                .header("before", "after")
-                .to_string();
-            let expected = hash(&before);
-            let target = hash(&contents);
-            db.request(
-                id,
-                json!({"worker":w.device,"path":path,"diff":diff,"base":expected,"target":target}),
-            )?;
-            let operation = loop {
-                if let Some(operation) = db.claim(
-                    id,
-                    store::Claim::Edit {
-                        worker: &w.device,
-                        path: &path,
-                        sha256: &target,
-                    },
-                )? {
-                    break operation;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            };
-            let result = w
-                .call_named(
-                    operation.clone(),
-                    Op::Apply {
-                        path: path.clone(),
-                        expected,
-                        contents,
-                    },
-                )
-                .await?;
-            ensure!(result == target, "mismatched file receipt");
-            db.applied(
-                id,
-                Some(&operation),
-                json!({"operation":operation,"worker":w.device,"path":path,"sha256":target}),
-            )?;
-            Ok(format!("Updated {path} ({target})"))
+            review_edit(db, id, w, path, before, contents).await
         }
     }
 }
+
+async fn review_edit(
+    db: &Db,
+    id: &str,
+    worker: &Worker,
+    path: String,
+    before: String,
+    contents: String,
+) -> Result<String> {
+    ensure!(worker.edits, "worker is read-only");
+    ensure!(
+        contents != before && contents.len() <= workspace::LIMIT && !contents.contains('\0'),
+        "invalid or oversized result"
+    );
+    ensure!(
+        clean(&before) == before && clean(&contents) == contents && clean(&path) == path,
+        "control characters prevent safe review"
+    );
+    let diff = similar::TextDiff::configure()
+        .timeout(Duration::from_millis(100))
+        .diff_lines(&before, &contents)
+        .unified_diff()
+        .header("before", "after")
+        .to_string();
+    let expected = hash(&before);
+    let target = hash(&contents);
+    db.request(
+        id,
+        json!({"worker":worker.device,"path":path,"diff":diff,"base":expected,"target":target}),
+    )?;
+    let operation = loop {
+        if let Some(operation) = db.claim(
+            id,
+            store::Claim::Edit {
+                worker: &worker.device,
+                path: &path,
+                sha256: &target,
+            },
+        )? {
+            break operation;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let result = worker
+        .call_named(
+            operation.clone(),
+            Op::Apply {
+                path: path.clone(),
+                expected,
+                contents,
+            },
+        )
+        .await?;
+    ensure!(result == target, "mismatched file receipt");
+    db.applied(
+        id,
+        Some(&operation),
+        json!({"operation":operation,"worker":worker.device,"path":path,"sha256":target}),
+    )?;
+    Ok(format!("Updated {path} ({target})"))
+}
+
+async fn undo(db: &Db, id: &str, thread: &str, operation: &str, worker: &Worker) -> Result<String> {
+    ensure!(valid(operation), "expected /undo OPERATION_ID");
+    ensure!(
+        worker.checkpoints && worker.edits,
+        "worker needs --allow-edits and --checkpoints"
+    );
+    let effect = db.confirmed_effect(thread, operation)?;
+    ensure!(
+        effect.worker == worker.device,
+        "select the worker that applied the edit"
+    );
+    let snapshot: receipts::Checkpoint = serde_json::from_str(
+        &worker
+            .call(Op::Checkpoint {
+                operation: operation.to_owned(),
+            })
+            .await?,
+    )?;
+    ensure!(
+        snapshot.path == effect.path && snapshot.after_sha256 == effect.sha256,
+        "checkpoint does not match the file receipt"
+    );
+    let current = worker
+        .call(Op::Read {
+            path: effect.path.clone(),
+        })
+        .await?;
+    ensure!(
+        hash(&current) == effect.sha256,
+        "file has changed since the original edit; undo requires the original result"
+    );
+    review_edit(db, id, worker, effect.path, current, snapshot.before).await
+}
+
 async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     ensure!(worker.check, "worker has no registered check");
     let description = worker.call(Op::CheckInfo).await?;
@@ -260,7 +307,7 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     Ok(output)
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check";
+pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -273,6 +320,16 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         let tool = match verb {
             "/help" => return Ok(HELP.into()),
             "/check" if arg.is_empty() => Tool::Check {},
+            "/undo" => {
+                return undo(
+                    db,
+                    id,
+                    &cmd.thread,
+                    arg.trim(),
+                    worker.context("select the worker that applied the edit")?,
+                )
+                .await;
+            }
             "/git" => match arg.split_once(' ').unwrap_or((arg, "")) {
                 ("status", "") => Tool::GitStatus {},
                 ("diff", path) if !path.is_empty() => Tool::GitDiff { path: path.into() },
