@@ -47,6 +47,12 @@ pub enum Action {
         root: PathBuf,
         #[arg(long)]
         allow_edits: bool,
+        /// Enable read-only Git status and diff in Bubblewrap.
+        #[arg(long)]
+        git_inspect: bool,
+        /// Path to a JSON argv array for a single approval-gated check.
+        #[arg(long)]
+        check_config: Option<PathBuf>,
     },
     Workers,
     Threads,
@@ -253,10 +259,15 @@ impl Client {
         &self,
         root: workspace::Root,
         journal: receipts::Journal,
+        sandbox: sandbox::Sandbox,
         edits: bool,
     ) -> Result<()> {
         let mut socket = self
-            .socket(&format!("worker?edits={edits}&receipts=true"))
+            .socket(&format!(
+                "worker?edits={edits}&receipts=true&git={}&check={}",
+                sandbox.git(),
+                sandbox.check()
+            ))
             .await?;
         eprintln!(
             "Worker connected · {}",
@@ -269,13 +280,25 @@ impl Client {
         let mut worker = (root, journal);
         loop {
             let job: Job = receive(&mut socket).await?;
-            let (returned, reply) = tokio::task::spawn_blocking(move || {
-                let id = job.id.clone();
-                let result = worker.1.handle(&worker.0, job).map_err(|e| e.to_string());
-                (worker, Reply { id, result })
-            })
-            .await?;
-            worker = returned;
+            let reply = if matches!(
+                &job.op,
+                Op::GitStatus | Op::GitDiff { .. } | Op::CheckInfo | Op::CheckRun { .. }
+            ) {
+                let result = sandbox
+                    .handle(&worker.0, &job.op)
+                    .await
+                    .map_err(|e| e.to_string());
+                Reply { id: job.id, result }
+            } else {
+                let (returned, reply) = tokio::task::spawn_blocking(move || {
+                    let id = job.id.clone();
+                    let result = worker.1.handle(&worker.0, job).map_err(|e| e.to_string());
+                    (worker, Reply { id, result })
+                })
+                .await?;
+                worker = returned;
+                reply
+            };
             socket
                 .send(Message::Text(serde_json::to_string(&reply)?.into()))
                 .await?;
@@ -320,7 +343,12 @@ pub async fn run(action: Action) -> Result<()> {
         Action::Pair { role, out } => Db::open(&home)?.pair(&role, &out)?,
         Action::Devices => Db::open(&home)?.devices()?,
         Action::Revoke { device } => Db::open(&home)?.revoke(&device)?,
-        Action::Worker { root, allow_edits } => {
+        Action::Worker {
+            root,
+            allow_edits,
+            git_inspect,
+            check_config,
+        } => {
             let client = client()?;
             ensure!(
                 !path.canonicalize()?.starts_with(root.canonicalize()?),
@@ -329,7 +357,8 @@ pub async fn run(action: Action) -> Result<()> {
             store::private_state(&home)?;
             let root = workspace::Root::open(&root, allow_edits, &home)?;
             let journal = receipts::Journal::open(&home, hash(&client.token))?;
-            return client.work(root, journal, allow_edits).await;
+            let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config).await?;
+            return client.work(root, journal, sandbox, allow_edits).await;
         }
         Action::Workers => client()?.request("workers", None).await?,
         Action::Threads => client()?.request("threads", None).await?,

@@ -22,6 +22,8 @@ pub struct Worker {
     pub device: String,
     pub edits: bool,
     receipts: bool,
+    pub git: bool,
+    pub check: bool,
 }
 impl Worker {
     pub async fn call(&self, op: Op) -> Result<String> {
@@ -159,7 +161,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check}))
             .collect(),
     )))
 }
@@ -323,6 +325,10 @@ struct Grant {
     edits: bool,
     #[serde(default)]
     receipts: bool,
+    #[serde(default)]
+    git: bool,
+    #[serde(default)]
+    check: bool,
 }
 async fn worker(
     State(s): State<Server>,
@@ -351,6 +357,8 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 tx,
                 edits: grant.edits,
                 receipts: grant.receipts,
+                git: grant.git,
+                check: grant.check,
             },
         );
     }

@@ -8,7 +8,9 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Recovery and streaming.** Terminal subscriptions replay from a cursor, and the original worker can confirm a lost file-edit receipt without repeating the write.
 
-**Next backend work** covers process isolation, Git inspection, cost enforcement and board measurements. Keep shell execution out of the tool registry until the worker can isolate and cancel it.
+**Workspace checks.** Git status and per-file diffs run in a read-only Bubblewrap namespace. A worker can register a fixed test command for explicit approval with the same isolation.
+
+**Next backend work** covers cancellation during execution, patch sets, cost enforcement and board measurements.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
 

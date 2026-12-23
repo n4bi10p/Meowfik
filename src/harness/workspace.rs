@@ -16,6 +16,15 @@ pub enum Op {
     Read {
         path: String,
     },
+    GitStatus,
+    GitDiff {
+        path: String,
+        staged: bool,
+    },
+    CheckInfo,
+    CheckRun {
+        fingerprint: String,
+    },
     Receipt {
         operation: String,
     },
@@ -116,6 +125,37 @@ impl Root {
             edits,
         })
     }
+    pub fn descriptor_path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
+    }
+
+    pub fn reject_inside(&self, path: &Path) -> Result<()> {
+        ensure!(
+            !path.starts_with(self.descriptor_path().canonicalize()?),
+            "check configuration must be outside the workspace"
+        );
+        Ok(())
+    }
+
+    pub fn require_git_directory(&self) -> Result<()> {
+        openat(
+            &self.dir,
+            ".git",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("Git inspection requires a workspace with its own .git directory")?;
+        Ok(())
+    }
+
+    pub fn inspect_path(&self, path: &str) -> Result<()> {
+        self.handle(Op::Read {
+            path: path.to_owned(),
+        })
+        .map(|_| ())
+    }
+
     pub fn identity(&self) -> Result<String> {
         let meta = self.dir.metadata()?;
         Ok(format!("{}:{}", meta.dev(), meta.ino()))
@@ -124,7 +164,7 @@ impl Root {
     pub fn handle(&self, op: Op) -> Result<String> {
         let path = match &op {
             Op::List { path } | Op::Read { path } | Op::Apply { path, .. } => path,
-            Op::Receipt { .. } => bail!("worker receipt lookup requires the journal"),
+            _ => bail!("operation is outside the workspace file API"),
         };
         ensure!(path.len() <= 1024 && !path.starts_with('/'), "invalid path");
         if matches!(op, Op::List { .. }) {

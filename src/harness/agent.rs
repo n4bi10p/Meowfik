@@ -57,7 +57,7 @@ pub fn profile(dir: Option<PathBuf>) -> Result<String> {
 #[serde(
     tag = "name",
     content = "arguments",
-    rename_all = "lowercase",
+    rename_all = "snake_case",
     deny_unknown_fields
 )]
 enum Tool {
@@ -72,9 +72,17 @@ enum Tool {
         old: String,
         new: String,
     },
+    GitStatus {},
+    GitDiff {
+        path: String,
+    },
+    GitStaged {
+        path: String,
+    },
+    Check {},
 }
 
-fn tools(edits: bool) -> Vec<Value> {
+fn tools(worker: &Worker) -> Vec<Value> {
     let mut tools = Vec::new();
     for (name, description, fields) in [
         (
@@ -88,8 +96,34 @@ fn tools(edits: bool) -> Vec<Value> {
             "Request approval to replace one unique, exact substring in an existing file.",
             &["path", "old", "new"][..],
         ),
+        (
+            "git_status",
+            "Inspect Git status on the selected worker.",
+            &[][..],
+        ),
+        (
+            "git_diff",
+            "Read unstaged Git changes for one visible file.",
+            &["path"][..],
+        ),
+        (
+            "git_staged",
+            "Read staged Git changes for one visible file.",
+            &["path"][..],
+        ),
+        (
+            "check",
+            "Request approval to run the worker's registered sandboxed check.",
+            &[][..],
+        ),
     ] {
-        if !edits && name == "replace" {
+        let enabled = match name {
+            "replace" => worker.edits,
+            "git_status" | "git_diff" | "git_staged" => worker.git,
+            "check" => worker.check,
+            _ => true,
+        };
+        if !enabled {
             continue;
         }
         let props = fields
@@ -104,9 +138,12 @@ fn tools(edits: bool) -> Vec<Value> {
 
 async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
     let (name, path) = match &tool {
-        Tool::List { path } => ("list", path),
-        Tool::Read { path } => ("read", path),
-        Tool::Replace { path, .. } => ("replace", path),
+        Tool::List { path } => ("list", path.as_str()),
+        Tool::Read { path } => ("read", path.as_str()),
+        Tool::Replace { path, .. } => ("replace", path.as_str()),
+        Tool::GitStatus {} => ("git status", "."),
+        Tool::GitDiff { path } | Tool::GitStaged { path } => ("git diff", path.as_str()),
+        Tool::Check {} => ("check", "."),
     };
     db.event(
         id,
@@ -116,6 +153,19 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
     match tool {
         Tool::List { path } => w.call(Op::List { path }).await,
         Tool::Read { path } => w.call(Op::Read { path }).await,
+        Tool::GitStatus {} => {
+            ensure!(w.git, "worker has no Git inspection grant");
+            w.call(Op::GitStatus).await
+        }
+        Tool::GitDiff { ref path } | Tool::GitStaged { ref path } => {
+            ensure!(w.git, "worker has no Git inspection grant");
+            w.call(Op::GitDiff {
+                path: path.clone(),
+                staged: matches!(tool, Tool::GitStaged { .. }),
+            })
+            .await
+        }
+        Tool::Check {} => run_check(db, id, w).await,
         Tool::Replace { path, old, new } => {
             ensure!(w.edits, "worker is read-only");
             let before = w.call(Op::Read { path: path.clone() }).await?;
@@ -173,7 +223,37 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
         }
     }
 }
-pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember fact · /recall terms · /forget number\n/skills · /skill name task · /mcp [tool JSON]";
+async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
+    ensure!(worker.check, "worker has no registered check");
+    let description = worker.call(Op::CheckInfo).await?;
+    let check: sandbox::Check = serde_json::from_str(&description)?;
+    ensure!(
+        !check.argv.is_empty() && description.len() <= 16384,
+        "invalid worker check"
+    );
+    let fingerprint = hash(&serde_json::to_string(&check)?);
+    let review = format!(
+        "Working directory /workspace (read only)\nNetwork disabled\n{}",
+        serde_json::to_string_pretty(&check)?
+    );
+    ensure!(clean(&review) == review, "check cannot be displayed safely");
+    db.request(
+        id,
+        json!({"worker":worker.device,"path":"workspace check","diff":review}),
+    )?;
+    while db.claim(id, None)?.is_none() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let output = worker.call(Op::CheckRun { fingerprint }).await?;
+    db.applied(
+        id,
+        None,
+        json!({"worker":worker.device,"tool":"check","result_sha256":hash(&output)}),
+    )?;
+    Ok(output)
+}
+
+pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember fact · /recall terms · /forget number\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -181,6 +261,13 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     if text.starts_with('/') && verb != "/skill" {
         let tool = match verb {
             "/help" => return Ok(HELP.into()),
+            "/check" if arg.is_empty() => Tool::Check {},
+            "/git" => match arg.split_once(' ').unwrap_or((arg, "")) {
+                ("status", "") => Tool::GitStatus {},
+                ("diff", path) if !path.is_empty() => Tool::GitDiff { path: path.into() },
+                ("staged", path) if !path.is_empty() => Tool::GitStaged { path: path.into() },
+                _ => bail!("try /git status, /git diff PATH or /git staged PATH"),
+            },
             "/mcp" => {
                 let mcp = s.mcp.as_ref().context("MCP disabled")?;
                 if arg.is_empty() {
@@ -245,7 +332,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         );
     }
     messages.push(json!({"role":"user","content":text}));
-    let mut definitions = worker.map(|w| tools(w.edits)).unwrap_or_default();
+    let mut definitions = worker.map(tools).unwrap_or_default();
     if let Some(mcp) = &s.mcp {
         definitions.extend(mcp.definitions())
     }

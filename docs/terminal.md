@@ -82,6 +82,20 @@ After approval, repeat the read to verify the content. Use `tui --worker ID --th
 | `cancel RUN` | Stop before execution. An operation already dispatched may finish. |
 | `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |
 
+## Git and registered checks
+
+On a worker with Bubblewrap, `worker --git-inspect` adds `/git status`, `/git diff PATH` and `/git staged PATH`. Diffs take one visible, existing UTF-8 file and support a repository with its own `.git` directory. Use the disposable checkout you have authorized the agent to inspect.
+
+To register a repeatable test or lint command, write its literal argument vector in a trusted file outside the workspace and start `worker --check-config PATH`.
+
+```json
+["/usr/bin/python3", "-m", "unittest", "discover"]
+```
+
+Use `/check` from a thread with that worker selected. The operator reviews the command and isolation settings before each run. A failed check reports its exit status and output so the model can work from the failure. Models and project files cannot register a command or choose its arguments.
+
+Git and checks run in a Bubblewrap namespace with a read-only workspace and system tools, no host home, a cleared environment, no network, and a scratch directory limited to 64 MiB. The runner caps execution at ten seconds and captures up to 12 KiB per output stream. It uses `prlimit` for per-process CPU, virtual memory and file descriptor limits. Worker startup fails if the namespace probe fails. This is suited to short, self-contained checks with installed tooling and any needed dependencies already present. Avoid mounting private data inside the registered workspace.
+
 ## Network and trust
 
 Each device uses a separate 0600 token file. Set `MEOWFIK_TOKEN_FILE` on the client or worker. Issue credentials locally and deliver them over a protected channel outside the workspace. Operator devices can read all threads, submit work and decide approvals. Viewers can read all threads and workers can only receive jobs and return results. No per-project isolation exists between operators. The worker trusts the gateway to enforce approval. A compromised gateway can use any active worker grant.
