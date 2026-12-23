@@ -15,6 +15,7 @@ mod pricing;
 mod providers;
 mod receipts;
 mod sandbox;
+mod scheduled_check;
 mod store;
 mod terminal;
 mod web_fetch;

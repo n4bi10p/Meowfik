@@ -11,7 +11,11 @@ pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
     let mut words = text.split_whitespace();
     match words.next()? {
         "/schedule" => {
-            Some(schedule(words.collect::<Vec<_>>().as_slice(), thread).map(Command::Schedule))
+            let args = words.collect::<Vec<_>>();
+            if args.first() == Some(&"check") {
+                return None;
+            }
+            Some(schedule(&args, thread).map(Command::Schedule))
         }
         "/inbox" => Some(inbox(words.collect::<Vec<_>>().as_slice()).map(Command::Inbox)),
         _ => None,
@@ -83,21 +87,15 @@ impl Command {
                 let result = client.schedule(action).await?;
                 if list {
                     let schedules: Vec<Schedule> = serde_json::from_value(result)?;
-                    Ok(render(
-                        "Goal schedules",
-                        schedules.iter().map(schedule_line),
-                    ))
+                    let title = if schedules.iter().any(|item| item.check_worker.is_some()) {
+                        "Schedules"
+                    } else {
+                        "Goal schedules"
+                    };
+                    Ok(render(title, schedules.iter().map(schedule_line)))
                 } else if reviews {
                     let reviews: Vec<Review> = serde_json::from_value(result)?;
-                    Ok(render(
-                        "Schedule reviews",
-                        reviews.iter().map(|r| {
-                            format!(
-                                "{} UTC seconds · {} notifications · {} missed ticks coalesced",
-                                r.occurrence, r.notifications, r.coalesced
-                            )
-                        }),
-                    ))
+                    Ok(render("Schedule reviews", reviews.iter().map(review_line)))
                 } else {
                     let saved: Schedule = serde_json::from_value(result)?;
                     Ok(schedule_line(&saved))
@@ -135,18 +133,40 @@ impl Command {
 }
 
 fn schedule_line(s: &Schedule) -> String {
+    let kind = if s.check_worker.is_some() {
+        "check"
+    } else {
+        "review"
+    };
     let base = format!(
         "{} · {} · {} · every {} min",
         s.name, s.thread, s.state, s.every_minutes
     );
     if s.state == "active" {
         format!(
-            "{base} · next review in {} min",
+            "{base} · next {kind} in {} min",
             s.next_at.saturating_sub(crate::now()).div_ceil(60)
         )
     } else {
         base
     }
+}
+
+fn review_line(review: &Review) -> String {
+    if let Some(check) = &review.check {
+        let title = format!(
+            "{} UTC seconds · Check {} · {} missed ticks coalesced",
+            review.occurrence, check.state, review.coalesced
+        );
+        return match &check.output {
+            Some(output) => format!("{title}\n{}", clean(output)),
+            None => title,
+        };
+    }
+    format!(
+        "{} UTC seconds · {} notifications · {} missed ticks coalesced",
+        review.occurrence, review.notifications, review.coalesced
+    )
 }
 
 fn render(title: &str, lines: impl Iterator<Item = String>) -> String {

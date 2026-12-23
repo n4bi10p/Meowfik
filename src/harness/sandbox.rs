@@ -15,6 +15,31 @@ pub struct Check {
     pub argv: Vec<String>,
 }
 
+pub(super) struct RegisteredCheck {
+    pub fingerprint: String,
+    pub review: String,
+}
+
+pub(super) async fn registered_check(worker: &gateway::Worker) -> Result<RegisteredCheck> {
+    ensure!(worker.check, "worker has no registered check");
+    let description = worker.call(Op::CheckInfo).await?;
+    let check: Check = serde_json::from_str(&description)?;
+    ensure!(
+        !check.argv.is_empty() && description.len() <= 16384,
+        "invalid worker check"
+    );
+    let fingerprint = hash(&serde_json::to_string(&check)?);
+    let review = format!(
+        "Working directory /workspace (read only)\nNetwork disabled\n{}",
+        serde_json::to_string_pretty(&check)?,
+    );
+    ensure!(clean(&review) == review, "check cannot be displayed safely");
+    Ok(RegisteredCheck {
+        fingerprint,
+        review,
+    })
+}
+
 pub struct Sandbox {
     git: bool,
     linked: Option<worktree::LinkedGit>,

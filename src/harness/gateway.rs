@@ -101,6 +101,16 @@ pub struct Server {
     pub search: Option<Arc<web_search::Search>>,
 }
 impl Server {
+    pub(super) fn schedules_enabled(&self) -> bool {
+        self.schedules_wake.is_some()
+    }
+
+    pub(super) fn wake_schedules(&self) {
+        if let Some(wake) = &self.schedules_wake {
+            wake.notify_one();
+        }
+    }
+
     pub(super) fn find_worker(&self, name: &str) -> Option<Worker> {
         self.workers.lock().unwrap().get(name).cloned()
     }
@@ -172,7 +182,7 @@ pub struct ServeOptions {
     /// Review due goal checkpoints locally, without making model calls.
     #[arg(long)]
     heartbeat_goals: bool,
-    /// Run explicitly enrolled schedules for local goal reviews.
+    /// Run reviewed check schedules and explicitly enrolled goal reviews.
     #[arg(long)]
     run_schedules: bool,
     /// Enroll a named model profile for selection in the CLI and TUI. Repeat to add more.
@@ -241,11 +251,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         },
         home.display()
     );
-    let schedules_wake = run_schedules.then(|| {
-        let wake = Arc::new(Notify::new());
-        tokio::spawn(run_goal_schedules(db.clone(), wake.clone()));
-        wake
-    });
+    let schedules_wake = run_schedules.then(|| Arc::new(Notify::new()));
     let server = Server {
         db,
         provider,
@@ -258,6 +264,9 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         search,
         workers: Default::default(),
     };
+    if let Some(wake) = &server.schedules_wake {
+        tokio::spawn(run_schedules_loop(server.clone(), wake.clone()));
+    }
     tokio::spawn(dispatch_queue(server.clone()));
     let app = Router::new()
         .route("/v1/health", get(|| async { Json(json!({"version":1})) }))
@@ -290,7 +299,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
     Ok(())
 }
 
-async fn run_goal_schedules(db: Db, wake: Arc<Notify>) {
+async fn run_schedules_loop(server: Server, wake: Arc<Notify>) {
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -298,8 +307,11 @@ async fn run_goal_schedules(db: Db, wake: Arc<Notify>) {
             _ = timer.tick() => {},
             _ = wake.notified() => {},
         }
-        if let Err(error) = db.review_due_schedules(crate::now()) {
+        if let Err(error) = server.db.review_due_schedules(crate::now()) {
             eprintln!("Scheduled goal review failed: {error}");
+        }
+        if let Err(error) = scheduled_check::dispatch(&server) {
+            eprintln!("Could not dispatch a scheduled check: {error}");
         }
     }
 }

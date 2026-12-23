@@ -395,6 +395,12 @@ impl Db {
     }
     pub fn recover(&self) -> Result<()> {
         self.write(|db| {
+            db.execute(
+                "UPDATE scheduled_check_reviews SET state='interrupted',
+                    output='Gateway restarted before the check result was recorded.'
+                 WHERE state='running'",
+                [],
+            )?;
             let mut stmt = db.prepare(
                 "SELECT id FROM runs WHERE phase NOT IN ('failed','completed','cancelled','denied','queued')"
             )?;

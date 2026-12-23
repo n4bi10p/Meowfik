@@ -1608,6 +1608,205 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
 }
 
 #[test]
+fn scheduled_registered_checks_pin_review_and_never_replay_interrupted_occurrences() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let fixture = tempfile::Builder::new()
+        .prefix("meowfik-scheduled-check-")
+        .tempdir()
+        .unwrap();
+    let root = fixture.path().join("workspace");
+    let home = fixture.path().join("state");
+    let check = fixture.path().join("check.json");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("status.txt"), "scheduled fixture result\n").unwrap();
+    std::fs::write(&check, r#"["/usr/bin/cat","status.txt"]"#).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let base = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home, &base);
+    let serve = || {
+        launch(cli().args([
+            "serve",
+            "--provider",
+            "offline",
+            "--run-schedules",
+            "--port",
+            &port.to_string(),
+        ]))
+    };
+    let gateway = serve();
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = fixture.path().join("worker.token");
+    let worker = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker = worker["device"].as_str().unwrap();
+    let connect = || {
+        Process(
+            cli()
+                .env("MEOWFIK_TOKEN_FILE", &token)
+                .args(["worker", "--root"])
+                .arg(&root)
+                .arg("--check-config")
+                .arg(&check)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let online = || {
+        output(cli().arg("workers"))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["device"] == worker && record["check"] == true)
+    };
+    let mut peer = connect();
+    wait(|| peer.0.try_wait().unwrap().is_some() || online());
+    if peer.0.try_wait().unwrap().is_some() {
+        let mut error = String::new();
+        std::io::Read::read_to_string(&mut peer.0.stderr.take().unwrap(), &mut error).unwrap();
+        assert!(error.contains("Bubblewrap"), "{error}");
+        eprintln!("Scheduled check test requires Bubblewrap: {error}");
+        return;
+    }
+    let unix = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let request = |id: &str, text: &str| {
+        output(cli().args([
+            "chat", "--thread", "checks", "--worker", worker, "--id", id, "--detach", text,
+        ]))["run"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let event = |run: &str, kind: &str| {
+        let mut data = None;
+        wait(|| {
+            data = output(cli().args(["log", "checks"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["run"] == run && event["kind"] == kind)
+                .map(|event| event["data"].clone());
+            data.is_some()
+        });
+        data.unwrap()
+    };
+    let reviews = |name: &str| output(cli().args(["schedule", "reviews", name]));
+    let start = unix() - 125;
+    let text = format!("/schedule check status 1 {start}");
+    let enrollment = request("enroll-status", &text);
+    let approval = event(&enrollment, "approval");
+    assert_eq!(approval["worker"], worker);
+    assert!(approval["diff"].as_str().unwrap().contains("/usr/bin/cat"));
+    assert!(approval["diff"].as_str().unwrap().contains("every 1 min"));
+    assert_eq!(output(cli().args(["schedule", "list"])), json!([]));
+    output(cli().args(["approve", approval["id"].as_str().unwrap()]));
+    assert_eq!(event(&enrollment, "receipt")["operation"], approval["id"]);
+    event(&enrollment, "completed");
+    assert_eq!(request("enroll-status", &text), enrollment);
+    wait(|| reviews("status")[0]["check"]["state"] == "completed");
+    let completed = reviews("status");
+    assert_eq!(completed.as_array().unwrap().len(), 1);
+    assert_eq!(completed[0]["coalesced"], 2);
+    assert!(
+        completed[0]["check"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("scheduled fixture result")
+    );
+    assert_eq!(
+        output(cli().args(["schedule", "list"]))[0]["check_worker"],
+        worker
+    );
+    let other = fixture.path().join("other.token");
+    output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&other),
+    );
+    let private = cli()
+        .env("MEOWFIK_TOKEN_FILE", &other)
+        .args(["schedule", "reviews", "status"])
+        .output()
+        .unwrap();
+    assert!(!private.status.success());
+    assert!(!String::from_utf8_lossy(&private.stdout).contains("scheduled fixture result"));
+
+    drop(peer);
+    wait(|| !online());
+    std::fs::write(&check, r#"["/usr/bin/sleep","5"]"#).unwrap();
+    let peer = connect();
+    wait(online);
+    // Move one occurrence due in the disposable database without waiting a minute.
+    let db = rusqlite::Connection::open(home.join("gateway.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    db.execute(
+        "UPDATE goal_schedules SET next_at=?1 WHERE name='status'",
+        [unix() - 2],
+    )
+    .unwrap();
+    let slow = request("enroll-slow", "/schedule check slow 1");
+    output(cli().args(["approve", event(&slow, "approval")["id"].as_str().unwrap()]));
+    event(&slow, "completed");
+    wait(|| reviews("status")[0]["check"]["state"] == "paused");
+    assert!(
+        reviews("status")[0]["check"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("registered command changed")
+    );
+    wait(|| reviews("slow")[0]["check"]["state"] == "running");
+    let interrupted = reviews("slow")[0]["check"]["operation"].clone();
+    drop(db);
+    drop(gateway);
+    drop(peer);
+    let _restarted = serve();
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let after = reviews("slow");
+    assert_eq!(after.as_array().unwrap().len(), 1);
+    assert_eq!(after[0]["check"]["operation"], interrupted);
+    assert_eq!(after[0]["check"]["state"], "interrupted");
+    let _peer = connect();
+    wait(online);
+    assert_eq!(reviews("slow"), after);
+    assert_eq!(output(cli().arg("usage"))["requests"], 0);
+
+    let snapshot = fixture.path().join("gateway.backup");
+    output(cli().args(["backup", "--out"]).arg(&snapshot));
+    let restored = fixture.path().join("restored");
+    output(
+        command(&restored, &base)
+            .args(["restore", "--from"])
+            .arg(snapshot),
+    );
+    let copy = rusqlite::Connection::open(restored.join("gateway.sqlite3")).unwrap();
+    let status: String = copy
+        .query_row(
+            "SELECT state FROM goal_schedules WHERE name='slow'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "paused");
+    output(cli().args(["revoke", worker]));
+    assert_eq!(output(cli().args(["schedule", "list"])), json!([]));
+    assert_eq!(reviews("slow"), after);
+}
+
+#[test]
 fn scheduled_goal_review_delivers_once_to_its_owner_and_pauses_on_restore() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");

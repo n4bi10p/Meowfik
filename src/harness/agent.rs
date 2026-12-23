@@ -241,19 +241,10 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
 }
 
 async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
-    ensure!(worker.check, "worker has no registered check");
-    let description = worker.call(Op::CheckInfo).await?;
-    let check: sandbox::Check = serde_json::from_str(&description)?;
-    ensure!(
-        !check.argv.is_empty() && description.len() <= 16384,
-        "invalid worker check"
-    );
-    let fingerprint = hash(&serde_json::to_string(&check)?);
-    let review = format!(
-        "Working directory /workspace (read only)\nNetwork disabled\n{}",
-        serde_json::to_string_pretty(&check)?
-    );
-    ensure!(clean(&review) == review, "check cannot be displayed safely");
+    let sandbox::RegisteredCheck {
+        fingerprint,
+        review,
+    } = sandbox::registered_check(worker).await?;
     db.request(
         id,
         json!({"worker":worker.device,"path":"workspace check","diff":review}),
@@ -328,6 +319,16 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         let tool = match verb {
             "/help" => return Ok(HELP.into()),
             "/cost" if arg.is_empty() => return Ok(pricing::summary(&s.usage()?)),
+            "/schedule" => {
+                return scheduled_check::enroll(
+                    s,
+                    id,
+                    &cmd.thread,
+                    worker.context("select an online worker with a registered check")?,
+                    arg,
+                )
+                .await;
+            }
             "/compare" => return comparison::run(s, id, arg).await,
             "/goals" => {
                 let before = (!arg.is_empty())

@@ -116,4 +116,6 @@ An operator can create a separate Git checkout locally or from the terminal thro
 | Plugins, hooks and channels | Typed pre/post events, opt-in sandboxed scripts, per-channel identity mapping and notification delivery. | No dynamic native code inside the gateway. Untrusted chat participants cannot approve. |
 | IDE and multimodal tools | Diagnostics via local language servers, approved screenshots, attachments, web research, isolated browser on laptop, voice transcription on iOS. | Filter credentials and sensitive content. No ambient browser session or continuous microphone. |
 
+Registered check schedules use a one-time approval for the cadence, worker, workspace and command fingerprint. Each occurrence is claimed in SQLite before the worker call. An unfinished claim is marked interrupted on restart, and a changed grant or command ends the active enrollment's automatic execution. Results stay in private schedule history. A fixed schedule binding follows the same isolation principle as a pinned background-job route. [Hermes scheduler](https://github.com/nousresearch/hermes-agent/blob/6b9936c12c3a467713029e6b27bac4dfdefe9917/cron/scheduler.py).
+
 Use the same run and event interfaces for every integration. A feature is complete when it is controllable from the phone and CLI, observable after reconnection and covered by a negative permission test.

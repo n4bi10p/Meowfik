@@ -12,7 +12,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/fork", "Start a branch from a completed exchange"),
     ("/goals", "List goals and checkpoint status in this thread"),
-    ("/schedule", "Manage scheduled goal reviews"),
+    ("/schedule", "Manage goal reviews and registered checks"),
     ("/inbox", "Read your private review notifications"),
     ("/goal", "Add, revise, complete or archive a goal"),
     ("/remember", "Save a fact in this thread"),
@@ -90,7 +90,7 @@ impl Editor {
             "/model" => "/model list | /model use PROFILE | /model reset",
             "/compare" => "/compare LEFT RIGHT text|tool",
             "/schedule" => {
-                "/schedule add NAME MINUTES [START_AT] | list | pause NAME | resume NAME | cancel NAME | reviews NAME"
+                "/schedule add|check NAME MINUTES [START_AT] | list | pause NAME | resume NAME | cancel NAME | reviews NAME"
             }
             "/inbox" => "/inbox [unread | before ID | read ID]",
             "/fork" => "/fork <new thread> [completed source run ID]",

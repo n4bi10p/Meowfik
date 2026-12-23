@@ -1,5 +1,8 @@
 use super::*;
 
+mod checks;
+pub(in crate::harness) use checks::CheckOccurrence;
+
 const REVIEW_BATCH: u32 = 16;
 const PAGE: u32 = 25;
 
@@ -10,6 +13,19 @@ pub struct Draft {
     pub thread: String,
     pub every_minutes: u32,
     pub starts_at: Option<u64>,
+}
+
+impl Draft {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            valid(&self.name)
+                && valid(&self.thread)
+                && (1..=525_600).contains(&self.every_minutes)
+                && self.starts_at.is_none_or(|at| at <= 253_402_300_799),
+            "use a valid name and thread, an interval of 1–525600 minutes, and a UTC timestamp"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, clap::ValueEnum)]
@@ -28,6 +44,8 @@ pub struct Schedule {
     starts_at: Option<u64>,
     pub next_at: u64,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_worker: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -36,6 +54,15 @@ pub struct Review {
     pub reviewed_at: u64,
     pub coalesced: u64,
     pub notifications: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckReport>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct CheckReport {
+    pub operation: String,
+    pub state: String,
+    pub output: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -58,22 +85,51 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         starts_at: row.get(3)?,
         next_at: row.get(4)?,
         state: row.get(5)?,
+        check_worker: row.get(6)?,
     })
 }
 
 fn read_schedule(db: &Connection, owner: &str, name: &str) -> Result<Option<Schedule>> {
-    Ok(db.query_row(
-        "SELECT name,thread,every_minutes,requested_start,next_at,state FROM goal_schedules WHERE owner=?1 AND name=?2",
-        params![owner,name], schedule_row,
-    ).optional()?)
+    Ok(db
+        .query_row(
+            "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker
+         FROM goal_schedules s LEFT JOIN scheduled_check_bindings c USING (owner,name)
+         WHERE s.owner=?1 AND s.name=?2",
+            params![owner, name],
+            schedule_row,
+        )
+        .optional()?)
 }
 
 pub(super) fn retire_device(db: &Connection, owner: &str) -> Result<()> {
     db.execute(
-        "UPDATE goal_schedules SET state='cancelled' WHERE owner=?1 AND state!='cancelled'",
+        "UPDATE goal_schedules SET state='cancelled' WHERE state!='cancelled'
+          AND (owner=?1 OR EXISTS(SELECT 1 FROM scheduled_check_bindings c
+            WHERE c.owner=goal_schedules.owner AND c.name=goal_schedules.name AND c.worker=?1))",
         [owner],
     )?;
     Ok(())
+}
+
+fn insert_schedule(db: &Connection, owner: &str, draft: &Draft, now: u64) -> Result<()> {
+    let count: u32 = db.query_row(
+        "SELECT count(*) FROM goal_schedules WHERE state!='cancelled'",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(count < 64, "gateway schedule limit reached");
+    db.execute(
+        "INSERT INTO goal_schedules(owner,name,thread,every_minutes,requested_start,next_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![owner,draft.name,draft.thread,draft.every_minutes,draft.starts_at,draft.starts_at.unwrap_or(now)],
+    )?;
+    Ok(())
+}
+
+fn occurrence(next_at: u64, minutes: u64, now: u64) -> (u64, u64, u64) {
+    let interval = minutes * 60;
+    let missed = (now - next_at) / interval;
+    let current = next_at + missed * interval;
+    (current, current + interval, missed)
 }
 
 pub fn pause_restored(db: &Connection) -> Result<()> {
@@ -86,35 +142,30 @@ pub fn pause_restored(db: &Connection) -> Result<()> {
 
 impl Db {
     pub fn add_schedule(&self, owner: &str, draft: Draft, now: u64) -> Result<Schedule> {
-        ensure!(
-            valid(&draft.name)
-                && valid(&draft.thread)
-                && (1..=525_600).contains(&draft.every_minutes)
-                && draft.starts_at.is_none_or(|at| at <= 253_402_300_799),
-            "use a valid name and thread, an interval of 1–525600 minutes, and a UTC timestamp"
-        );
+        draft.validate()?;
         self.write(|db| {
-            ensure!(operator_active(db,owner)?, "operator grant is unavailable");
-            if let Some(existing) = read_schedule(db,owner,&draft.name)? {
-                ensure!(existing.thread==draft.thread && existing.every_minutes==draft.every_minutes
-                    && existing.starts_at==draft.starts_at, "a different schedule already uses that name");
+            ensure!(operator_active(db, owner)?, "operator grant is unavailable");
+            if let Some(existing) = read_schedule(db, owner, &draft.name)? {
+                ensure!(
+                    existing.check_worker.is_none()
+                        && existing.thread == draft.thread
+                        && existing.every_minutes == draft.every_minutes
+                        && existing.starts_at == draft.starts_at,
+                    "a different schedule already uses that name"
+                );
                 return Ok(existing);
             }
-            let count: u32 = db.query_row("SELECT count(*) FROM goal_schedules WHERE state!='cancelled'", [], |row| row.get(0))?;
-            ensure!(count<64, "gateway schedule limit reached");
-            db.execute(
-                "INSERT INTO goal_schedules(owner,name,thread,every_minutes,requested_start,next_at) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![owner,draft.name,draft.thread,draft.every_minutes,draft.starts_at,draft.starts_at.unwrap_or(now)],
-            )?;
-            read_schedule(db,owner,&draft.name)?.context("schedule was not saved")
+            insert_schedule(db, owner, &draft, now)?;
+            read_schedule(db, owner, &draft.name)?.context("schedule was not saved")
         })
     }
 
     pub fn schedules(&self, owner: &str) -> Result<Vec<Schedule>> {
         self.with(|db| {
             let mut stmt = db.prepare_cached(
-                "SELECT name,thread,every_minutes,requested_start,next_at,state FROM goal_schedules
-                 WHERE owner=?1 AND state!='cancelled' ORDER BY name LIMIT 64",
+                "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker
+                 FROM goal_schedules s LEFT JOIN scheduled_check_bindings c USING (owner,name)
+                 WHERE s.owner=?1 AND s.state!='cancelled' ORDER BY s.name LIMIT 64",
             )?;
             Ok(stmt
                 .query_map([owner], schedule_row)?
@@ -172,12 +223,18 @@ impl Db {
         self.with(|db| {
             ensure!(read_schedule(db, owner, name)?.is_some(), "no schedule with that name for this device");
             let mut stmt = db.prepare_cached(
-                "SELECT occurrence,reviewed_at,coalesced,notifications FROM schedule_reviews
-                 WHERE owner=?1 AND name=?2 AND (?3 IS NULL OR occurrence<?3) ORDER BY occurrence DESC LIMIT ?4",
+                "SELECT r.occurrence,r.reviewed_at,r.coalesced,r.notifications,c.operation,c.state,c.output
+                 FROM schedule_reviews r LEFT JOIN scheduled_check_reviews c USING (owner,name,occurrence)
+                 WHERE r.owner=?1 AND r.name=?2 AND (?3 IS NULL OR r.occurrence<?3) ORDER BY r.occurrence DESC LIMIT ?4",
             )?;
-            Ok(stmt.query_map(params![owner,name,before,PAGE], |row| Ok(Review {
+            Ok(stmt.query_map(params![owner,name,before,PAGE], |row| {
+                let check = if let Some(operation) = row.get::<_, Option<String>>(4)? {
+                    Some(CheckReport { operation, state: row.get(5)?, output: row.get(6)? })
+                } else { None };
+                Ok(Review {
                 occurrence:row.get(0)?, reviewed_at:row.get(1)?, coalesced:row.get(2)?, notifications:row.get(3)?,
-            }))?.collect::<rusqlite::Result<_>>()?)
+                check,
+            })})?.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -186,22 +243,21 @@ impl Db {
             let mut stmt = db.prepare_cached(
                 "SELECT s.owner,s.name,s.thread,s.every_minutes,s.next_at FROM goal_schedules s
                  JOIN devices d ON d.id=s.owner WHERE s.state='active' AND s.next_at<=?1 AND d.revoked=0 AND d.role='operator'
+                   AND NOT EXISTS(SELECT 1 FROM scheduled_check_bindings c WHERE c.owner=s.owner AND c.name=s.name)
                  ORDER BY s.next_at,s.owner,s.name LIMIT ?2",
             )?;
             let due = stmt.query_map(params![now,REVIEW_BATCH], |row| Ok((
                 row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,u64>(3)?,row.get::<_,u64>(4)?,
             )))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for (owner, name, thread, minutes, next_at) in &due {
-                let interval = minutes * 60;
-                let missed = (now - next_at) / interval;
-                let occurrence = next_at + missed * interval;
+                let (occurrence, next, missed) = occurrence(*next_at, *minutes, now);
                 let added = notice_due(db, owner, name, thread, now)?;
                 db.execute(
                     "INSERT INTO schedule_reviews(owner,name,occurrence,reviewed_at,coalesced,notifications)
                      VALUES(?1,?2,?3,?4,?5,?6)",params![owner,name,occurrence,now,missed,added],
                 )?;
                 db.execute("UPDATE goal_schedules SET next_at=?3 WHERE owner=?1 AND name=?2",
-                    params![owner,name,occurrence+interval])?;
+                    params![owner,name,next])?;
                 db.execute(
                     "DELETE FROM schedule_reviews WHERE owner=?1 AND name=?2 AND occurrence<= (
                          SELECT occurrence FROM schedule_reviews WHERE owner=?1 AND name=?2 ORDER BY occurrence DESC LIMIT 1 OFFSET 128)",

@@ -63,9 +63,15 @@ CREATE INDEX IF NOT EXISTS next_goal_schedule ON goal_schedules(next_at) WHERE s
 CREATE TABLE IF NOT EXISTS schedule_reviews (
  owner TEXT NOT NULL, name TEXT NOT NULL, occurrence INTEGER NOT NULL, reviewed_at INTEGER NOT NULL,
  coalesced INTEGER NOT NULL, notifications INTEGER NOT NULL, PRIMARY KEY(owner,name,occurrence));
+CREATE TABLE IF NOT EXISTS scheduled_check_bindings (
+ owner TEXT NOT NULL, name TEXT NOT NULL, worker TEXT NOT NULL, workspace TEXT NOT NULL,
+ fingerprint TEXT NOT NULL, PRIMARY KEY(owner,name));
+CREATE TABLE IF NOT EXISTS scheduled_check_reviews (
+ owner TEXT NOT NULL, name TEXT NOT NULL, occurrence INTEGER NOT NULL, operation TEXT NOT NULL UNIQUE,
+ state TEXT NOT NULL, output TEXT, PRIMARY KEY(owner,name,occurrence));
 CREATE TABLE IF NOT EXISTS inbox_notices (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, thread TEXT NOT NULL,
  schedule TEXT NOT NULL, goal INTEGER NOT NULL, revision INTEGER NOT NULL,
  created_at INTEGER NOT NULL, read_at INTEGER, UNIQUE(owner,goal,revision));
 CREATE INDEX IF NOT EXISTS inbox_by_owner ON inbox_notices(owner,id);
-PRAGMA user_version=14;
+PRAGMA user_version=15;

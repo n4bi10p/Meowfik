@@ -238,6 +238,18 @@ An overdue schedule combines missed intervals into one review. Each review check
 
 Operators can poll `GET /v1/inbox?after=ID` in ascending ID order, or use `before=ID` for older items. Use `unread=true` to filter and `POST /v1/inbox/{id}/read` to acknowledge an item. `GET` and `POST /v1/schedules` list or create schedules. `GET /v1/schedules/{name}/reviews` lists occurrences. `POST /v1/schedules/{name}/state` accepts a JSON string of `pause`, `resume` or `cancel`. Inbox delivery is scoped to the authenticated device.
 
+### Schedule a registered check
+
+With `serve --run-schedules` and a worker enrolled with `--check-config`, select the worker and enter `/schedule check build 60` in the TUI. The initial review shows the exact command, worker, cadence and first run. Approve once to enroll that recurring sandboxed check. The first run is due on approval. Supply a UTC Unix timestamp as the last argument to set a different start.
+
+```sh
+meowfik chat --thread project --worker WORKER_ID '/schedule check build 60'
+meowfik schedule reviews build
+meowfik schedule pause build
+```
+
+Use `/schedule reviews build` in the TUI to see the check's exit status and bounded output. Review history is private to the schedule owner. The gateway coalesces missed ticks and runs one scheduled check at a time with zero model calls. An offline worker skips the occurrence. A changed workspace or registered command pauses the schedule and requires a new enrollment review. Revoking the owner or bound worker cancels the schedule. A restart marks an unfinished occurrence interrupted before dispatching any later occurrences. Restoring a backup pauses the copied schedule.
+
 ## Back up gateway state
 
 Run the backup command on the gateway host while the gateway is running or stopped. It publishes a private, consistent [SQLite snapshot](https://www.sqlite.org/lang_vacuum.html) and refuses an existing destination.
