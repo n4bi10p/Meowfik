@@ -2,6 +2,7 @@ mod agent;
 mod client;
 mod gateway;
 mod mcp;
+mod providers;
 mod store;
 mod terminal;
 mod workspace;

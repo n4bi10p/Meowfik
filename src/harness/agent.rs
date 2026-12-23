@@ -212,7 +212,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     let provider = s
         .provider
         .as_ref()
-        .context("offline tools only. Configure MEOWFIK_MODEL or use /help")?;
+        .context("offline tools only. Run meowfik serve --provider openrouter or use /help")?;
     let mut instructions = s.profile.to_string();
     let text = if verb == "/skill" {
         let (name, task) = arg.split_once(' ').context("expected /skill name task")?;
@@ -240,7 +240,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         definitions.extend(mcp.definitions())
     }
     let mut seen = HashSet::new();
-    for step in 0..6 {
+    for step in 0..provider.config.max_steps {
         ensure!(
             serde_json::to_vec(&messages)?.len() <= 128 * 1024,
             "context limit reached, start a new thread"
@@ -256,7 +256,11 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         if reply.name.is_empty() {
             return Ok(reply.text);
         }
-        ensure!(step < 5, "model step limit reached before tool dispatch");
+        ensure!(provider.config.tools_enabled, "model tools disabled");
+        ensure!(
+            step + 1 < provider.config.max_steps,
+            "model step limit reached before tool dispatch"
+        );
         let args: Value = serde_json::from_str(&reply.args)?;
         ensure!(
             seen.insert((reply.name.clone(), args.to_string())),
@@ -284,12 +288,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     bail!("model step limit reached")
 }
 
-#[derive(Clone)]
 pub struct Provider {
     client: reqwest::Client,
-    url: reqwest::Url,
-    key: String,
-    pub(super) model: String,
+    pub(super) config: providers::Config,
 }
 #[derive(Default)]
 struct Completion {
@@ -300,22 +301,11 @@ struct Completion {
     finish: String,
 }
 impl Provider {
-    pub fn load() -> Result<Option<Self>> {
-        let Ok(model) = std::env::var("MEOWFIK_MODEL") else {
-            return Ok(None);
-        };
-        let url = endpoint(&std::env::var("MEOWFIK_ENDPOINT")?)?;
-        let key = std::env::var("MEOWFIK_API_KEY").context("missing MEOWFIK_API_KEY")?;
-        ensure!(
-            !key.trim().is_empty() && !model.trim().is_empty(),
-            "empty key or model"
-        );
-        Ok(Some(Self {
+    pub fn new(config: providers::Config) -> Result<Self> {
+        Ok(Self {
             client: http()?,
-            url,
-            key,
-            model,
-        }))
+            config,
+        })
     }
     async fn complete(
         &self,
@@ -324,17 +314,13 @@ impl Provider {
         db: &Db,
         id: &str,
     ) -> Result<Completion> {
-        let mut request = json!({"model":self.model,"messages":messages,"max_tokens":2048,"stream":true,"stream_options":{"include_usage":true}});
-        if let Some(tools) = tools {
-            request["tools"] = tools;
-            request["parallel_tool_calls"] = json!(false);
+        let request = self.config.request(messages, tools);
+        db.event(id, "model", json!(self.config.model))?;
+        let mut request_builder = self.client.post(self.config.url.clone()).json(&request);
+        if let Some(key) = &self.config.key {
+            request_builder = request_builder.bearer_auth(key);
         }
-        db.event(id, "model", json!(self.model))?;
-        let mut response = self
-            .client
-            .post(self.url.clone())
-            .bearer_auth(&self.key)
-            .json(&request)
+        let mut response = request_builder
             .send()
             .await
             .context("model connection failed")?;

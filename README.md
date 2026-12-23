@@ -17,7 +17,7 @@ cargo build --release --locked
 ./target/release/meowfik serve
 ```
 
-In a second terminal, run `./target/release/meowfik tui` and type `/help`. Try `/remember target board is ARM64` and `/recall board`. The gateway starts on loopback and works offline. Conversation requires a configured model.
+In a second terminal, run `./target/release/meowfik tui` and type `/help`. Try `/remember target board is ARM64` and `/recall board`. The gateway starts on loopback and works offline. For chat, start it with `./target/release/meowfik serve --provider openrouter` and enter an API key. Run `meowfik providers` to see the presets.
 
 The [terminal and gateway guide](docs/terminal.md) covers the real file worker, review flow, pairing, streaming provider, skill selection, optional MCP server, trust boundaries and current limits. The [integration tests](tests/gateway.rs) run with `cargo test --locked` using disposable workspaces and local fixtures.
 

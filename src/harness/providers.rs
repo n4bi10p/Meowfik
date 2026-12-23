@@ -1,0 +1,359 @@
+use super::*;
+use std::{
+    fs::OpenOptions,
+    io::{IsTerminal, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Openrouter,
+    Openai,
+    Deepseek,
+    Custom,
+    Offline,
+}
+
+impl Kind {
+    fn preset(self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Self::Openrouter => Some((
+                "https://openrouter.ai/api/v1/chat/completions",
+                "openrouter/auto",
+                "OPENROUTER_API_KEY",
+            )),
+            Self::Openai => Some((
+                "https://api.openai.com/v1/chat/completions",
+                "gpt-5.4-mini",
+                "OPENAI_API_KEY",
+            )),
+            Self::Deepseek => Some((
+                "https://api.deepseek.com/chat/completions",
+                "deepseek-flash",
+                "DEEPSEEK_API_KEY",
+            )),
+            Self::Custom | Self::Offline => None,
+        }
+    }
+
+    pub fn catalog() -> Value {
+        json!(
+            [Self::Openrouter, Self::Openai, Self::Deepseek].map(|kind| {
+                let (endpoint, model, key_env) = kind.preset().expect("built-in provider");
+                json!({"provider":kind,"endpoint":endpoint,"default_model":model,"key_env":key_env})
+            })
+        )
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Options {
+    /// Inference service. Defaults to custom if an endpoint is set.
+    #[arg(long, value_enum)]
+    provider: Option<Kind>,
+    /// Override the provider's model ID.
+    #[arg(long)]
+    model: Option<String>,
+    /// Full Chat Completions URL for the custom provider.
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Prompt for an API key without echoing or storing it.
+    #[arg(long, conflicts_with_all = ["no_api_key", "api_key_file"])]
+    prompt_key: bool,
+    /// Read an API key from a private regular file.
+    #[arg(long, conflicts_with = "no_api_key")]
+    api_key_file: Option<PathBuf>,
+    /// Send requests without Authorization, for a custom provider.
+    #[arg(long)]
+    no_api_key: bool,
+    /// Limit generated tokens per model request.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16384), default_value_t = 2048)]
+    max_output_tokens: u32,
+    /// Allow up to this many inference requests per turn.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=12), default_value_t = 6)]
+    max_steps: u8,
+    /// Disable model tool calls. Explicit CLI tools are still available.
+    #[arg(long)]
+    no_model_tools: bool,
+    /// Omit stream_options for endpoints that do not support it.
+    #[arg(long)]
+    no_stream_usage: bool,
+}
+
+pub struct Config {
+    pub kind: Kind,
+    pub model: String,
+    pub url: reqwest::Url,
+    pub key: Option<String>,
+    pub max_steps: u8,
+    pub tools_enabled: bool,
+    max_output_tokens: u32,
+    stream_usage: bool,
+}
+
+impl Options {
+    pub fn load(self) -> Result<Option<Config>> {
+        self.resolve(
+            |name| std::env::var(name).ok(),
+            |prompt| {
+                ensure!(
+                    std::io::stdin().is_terminal(),
+                    "provide a key with --api-key-file or the provider's key variable"
+                );
+                Ok(rpassword::prompt_password(prompt)?)
+            },
+        )
+    }
+
+    fn resolve(
+        self,
+        env: impl Fn(&str) -> Option<String>,
+        read_key: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<Option<Config>> {
+        let provider = match self.provider {
+            Some(provider) => Some(provider),
+            None => env("MEOWFIK_PROVIDER")
+                .map(|name| clap::ValueEnum::from_str(&name, true).map_err(anyhow::Error::msg))
+                .transpose()?,
+        };
+        if provider == Some(Kind::Offline) {
+            return Ok(None);
+        }
+        let custom_url = self.endpoint.or_else(|| env("MEOWFIK_ENDPOINT"));
+        let override_model = self.model.or_else(|| env("MEOWFIK_MODEL"));
+        let generic_key = env("MEOWFIK_API_KEY");
+        let kind = match provider {
+            Some(kind) => kind,
+            None if custom_url.is_some() => Kind::Custom,
+            None if self.prompt_key || self.api_key_file.is_some() => Kind::Openrouter,
+            None if override_model.is_some() || self.no_api_key => {
+                bail!("select --provider or set MEOWFIK_ENDPOINT for the configured model")
+            }
+            None => return Ok(None),
+        };
+        let preset = kind.preset();
+        let (url, model, key_env) = if let Some((url, model, key_env)) = preset {
+            ensure!(
+                custom_url.is_none(),
+                "use --provider custom with an endpoint override"
+            );
+            ensure!(
+                !self.no_api_key,
+                "--no-api-key requires the custom provider"
+            );
+            (
+                url.to_owned(),
+                override_model.unwrap_or_else(|| model.into()),
+                key_env,
+            )
+        } else {
+            (
+                custom_url.context("custom provider requires --endpoint or MEOWFIK_ENDPOINT")?,
+                override_model.context("custom provider requires --model or MEOWFIK_MODEL")?,
+                "MEOWFIK_API_KEY",
+            )
+        };
+        let url = endpoint(&url)?;
+        ensure!(
+            !model.trim().is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
+            "invalid model ID"
+        );
+        let automatic_key = env(key_env).or(generic_key);
+        let key = if self.no_api_key {
+            None
+        } else {
+            let key = if self.prompt_key {
+                read_key(&format!("{key_env} (hidden): "))?
+            } else if let Some(path) = self.api_key_file {
+                private_key(&path)?
+            } else if let Some(key) = automatic_key {
+                key
+            } else {
+                read_key(&format!(
+                    "{key_env} (hidden, set {key_env} for unattended use): "
+                ))?
+            };
+            let key = key.trim();
+            ensure!(
+                !key.is_empty() && key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic()),
+                "invalid API key"
+            );
+            Some(key.to_owned())
+        };
+        Ok(Some(Config {
+            kind,
+            model,
+            url,
+            key,
+            max_steps: self.max_steps,
+            max_output_tokens: self.max_output_tokens,
+            tools_enabled: !self.no_model_tools,
+            stream_usage: !self.no_stream_usage,
+        }))
+    }
+}
+
+fn private_key(path: &Path) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .context("open API key file")?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.mode() & 0o077 == 0 && meta.len() <= 4096,
+        "API key file must be a small private regular file (0600)"
+    );
+    let mut key = String::new();
+    file.take(4097).read_to_string(&mut key)?;
+    ensure!(key.len() <= 4096, "API key is too large");
+    Ok(key)
+}
+
+impl Config {
+    pub fn request(&self, messages: &[Value], tools: Option<Value>) -> Value {
+        let mut request = json!({"model":self.model,"messages":messages,"stream":true});
+        let token_field = if self.kind == Kind::Openai {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        request[token_field] = json!(self.max_output_tokens);
+        if self.stream_usage {
+            request["stream_options"] = json!({"include_usage":true});
+        }
+        if let Some(tools) = tools.filter(|_| self.tools_enabled) {
+            request["tools"] = tools;
+            if self.kind != Kind::Deepseek {
+                request["parallel_tool_calls"] = json!(false);
+            }
+        }
+        if self.kind == Kind::Deepseek {
+            request["thinking"] = json!({"type":"disabled"});
+        }
+        request
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        options: Options,
+    }
+
+    fn options(args: &[&str]) -> Options {
+        Cli::try_parse_from(std::iter::once("serve").chain(args.iter().copied()))
+            .unwrap()
+            .options
+    }
+
+    #[test]
+    fn providers_resolve_defaults_and_wire_formats() {
+        for (name, key_env, field) in [
+            ("openrouter", "OPENROUTER_API_KEY", "max_tokens"),
+            ("openai", "OPENAI_API_KEY", "max_completion_tokens"),
+            ("deepseek", "DEEPSEEK_API_KEY", "max_tokens"),
+        ] {
+            let config = options(&["--provider", name])
+                .resolve(
+                    |key| (key == key_env).then(|| "fixture".into()),
+                    |_| panic!("unexpected prompt"),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(config.key.as_deref(), Some("fixture"));
+            assert_eq!(
+                config.model,
+                Kind::catalog()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|preset| preset["provider"] == name)
+                    .unwrap()["default_model"]
+            );
+            let body = config.request(&[], Some(json!([{"type":"function"}])));
+            assert_eq!(body[field], 2048);
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            if name == "deepseek" {
+                assert_eq!(body["thinking"]["type"], "disabled");
+                assert!(body.get("parallel_tool_calls").is_none());
+            } else {
+                assert_eq!(body["parallel_tool_calls"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn endpoint_and_credential_require_an_explicit_destination() {
+        let env = |name: &str| match name {
+            "MEOWFIK_ENDPOINT" => Some("https://fixture.invalid/v1/chat/completions".into()),
+            "MEOWFIK_MODEL" => Some("fixture-model".into()),
+            "OPENAI_API_KEY" => Some("never-send".into()),
+            _ => None,
+        };
+        assert!(
+            options(&["--provider", "openai"])
+                .resolve(env, |_| panic!("unexpected prompt"))
+                .is_err()
+        );
+        let custom = options(&[
+            "--model",
+            "picked",
+            "--no-api-key",
+            "--no-model-tools",
+            "--no-stream-usage",
+        ])
+        .resolve(env, |_| panic!("unexpected prompt"))
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.model, "picked");
+        assert!(custom.key.is_none());
+        let body = custom.request(&[], Some(json!([{"type":"function"}])));
+        assert!(body.get("stream_options").is_none());
+        assert!(body.get("tools").is_none());
+        assert!(
+            options(&[])
+                .resolve(
+                    |name| (name == "MEOWFIK_API_KEY").then(|| "orphan".into()),
+                    |_| panic!("unexpected prompt")
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            options(&["--provider", "offline"])
+                .resolve(env, |_| panic!("unexpected prompt"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn key_prompt_defaults_openrouter_and_honors_model_override() {
+        let config = options(&[
+            "--prompt-key",
+            "--model",
+            "vendor/model",
+            "--max-steps",
+            "3",
+        ])
+        .resolve(
+            |_| None,
+            |prompt| {
+                assert!(prompt.contains("OPENROUTER_API_KEY"));
+                Ok("fixture".into())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.url.host_str(), Some("openrouter.ai"));
+        assert_eq!(config.model, "vendor/model");
+        assert_eq!(config.max_steps, 3);
+    }
+}

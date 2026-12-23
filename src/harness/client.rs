@@ -20,7 +20,13 @@ pub enum Action {
         /// Trusted stdio tool server configuration (runs on this host).
         #[arg(long)]
         mcp: Option<PathBuf>,
+        #[command(flatten)]
+        inference: providers::Options,
     },
+    /// List built-in inference providers and their defaults.
+    Providers,
+    /// Show the model and limits of the connected gateway.
+    ModelStatus,
     /// Mint a device credential locally on the gateway host.
     Pair {
         #[arg(long,value_parser=["worker","viewer","operator"])]
@@ -273,7 +279,10 @@ pub async fn run(action: Action) -> Result<()> {
             profile,
             skills,
             mcp,
-        } => return gateway::serve(home, port, profile, skills, mcp).await,
+            inference,
+        } => return gateway::serve(home, port, profile, skills, mcp, inference).await,
+        Action::Providers => providers::Kind::catalog(),
+        Action::ModelStatus => client()?.session().await?,
         Action::Pair { role, out } => Db::open(&home)?.pair(&role, &out)?,
         Action::Devices => Db::open(&home)?.devices()?,
         Action::Revoke { device } => Db::open(&home)?.revoke(&device)?,

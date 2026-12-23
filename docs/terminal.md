@@ -91,15 +91,32 @@ The authenticated API provides `GET /v1/session` for the configured model name, 
 
 ## Model, profile and skills
 
-Offline mode needs no API key. For conversation, supply these environment variables to **serve only** through your secret manager or private environment.
+Start the gateway with a built-in provider and enter its API key when prompted. For unattended use, supply the provider's key environment variable or use `--api-key-file` with a 0600 file. Bare `serve` still starts offline when no provider is configured.
 
-| Variable | Value |
-|---|---|
-| `MEOWFIK_MODEL` | A model ID with streaming Chat Completions and single function calls |
-| `MEOWFIK_ENDPOINT` | Full HTTPS Chat Completions URL, including its path |
-| `MEOWFIK_API_KEY` | Provider credential |
+```sh
+meowfik providers
+meowfik serve --provider openrouter
+# In another terminal
+meowfik model-status
+meowfik tui
+```
 
-The adapter requests usage and reads one JSON event per SSE data line, a finish reason and a final `[DONE]`. It rejects interrupted tool calls, repeated calls and multiple simultaneous functions. It limits a turn to six model requests, 2,048 requested output tokens per step and 360 seconds. Four concurrent runs are allowed, one per thread. Usage events reflect reported tokens. Set a spending limit at the provider. Automatic fallback, context compaction and currency budgets remain open.
+| Preset | Default model | Key variable |
+|---|---|---|
+| [OpenRouter](https://openrouter.ai/docs/quickstart) | `openrouter/auto` | `OPENROUTER_API_KEY` |
+| [OpenAI](https://developers.openai.com/api/docs/models/gpt-5.4-mini) | `gpt-5.4-mini` | `OPENAI_API_KEY` |
+| [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/) | `deepseek-flash` | `DEEPSEEK_API_KEY` |
+
+Choose a specific model with `--model ID`. Select a service in a process manager with `MEOWFIK_PROVIDER` and override the model with `MEOWFIK_MODEL`. `--prompt-key` explicitly requests a new key and defaults to OpenRouter. `--provider offline` disables inference.
+
+For a custom gateway, use a full Chat Completions URL and model ID. HTTPS is required for non-loopback destinations. `MEOWFIK_ENDPOINT`, `MEOWFIK_MODEL` and `MEOWFIK_API_KEY` still configure a custom gateway when no provider is selected.
+
+```sh
+meowfik serve --provider custom --endpoint http://127.0.0.1:8080/v1/chat/completions \
+  --model local-model --no-api-key
+```
+
+The adapter reads SSE data lines and requires a finish reason and `[DONE]`. It rejects interrupted, repeated or parallel tool calls. `--no-stream-usage` omits the usage request field if the endpoint rejects it. `--no-model-tools` prevents inference from using workers or MCP. Use `--max-steps` and `--max-output-tokens` to change the defaults of six requests per turn and 2,048 generated tokens per request. The run deadline is 360 seconds. Four concurrent runs are allowed, one per thread. Usage events reflect provider-reported tokens. Set a currency limit with your provider.
 
 **Data leaving the gateway** includes the selected profile, skill, relevant facts, recent conversation, enabled tool definitions and requested tool results. A selected worker permits the model to read accessible files without an extra prompt. A model can request a replacement, which requires your review. Use only workspaces whose contents you are comfortable sending to that provider.
 

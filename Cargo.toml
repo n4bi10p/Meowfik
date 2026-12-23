@@ -24,6 +24,7 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 fs2 = "0.4"
 rustix = { version = "1", features = ["fs"] }
+rpassword = "7"
 
 [dev-dependencies]
 tempfile = "3"

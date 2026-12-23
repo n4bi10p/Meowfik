@@ -74,13 +74,11 @@ fn entry(e: &Event, help_requested: bool) -> Vec<Line<'static>> {
             out.push(label("◇", "Chat model offline", GOLD));
             out.push(
                 Line::from(
-                    "   Local commands still work. To enable chat, restart the gateway with",
+                    "   Local commands still work. Start the gateway with a provider to chat.",
                 )
                 .fg(INK),
             );
-            out.push(
-                Line::from("   MEOWFIK_MODEL, MEOWFIK_ENDPOINT and MEOWFIK_API_KEY.").fg(MUTED),
-            );
+            out.push(Line::from("   Setup: meowfik serve --provider openrouter").fg(MUTED));
         }
         "failed" => {
             out.push(label("×", "Run failed", RED));

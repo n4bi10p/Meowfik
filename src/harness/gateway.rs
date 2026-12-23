@@ -41,7 +41,7 @@ impl Worker {
 pub struct Server {
     pub db: Db,
     workers: Arc<Mutex<HashMap<String, Worker>>>,
-    pub provider: Option<agent::Provider>,
+    pub provider: Option<Arc<agent::Provider>>,
     pub profile: Arc<String>,
     pub skills: Arc<agent::Skills>,
     pub mcp: Option<Arc<mcp::Mcp>>,
@@ -80,13 +80,18 @@ pub async fn serve(
     profile: Option<PathBuf>,
     skills: Option<PathBuf>,
     mcp: Option<PathBuf>,
+    inference: providers::Options,
 ) -> Result<()> {
     let db = Db::open(&home)?;
     let lock = std::fs::File::create(home.join("serve.lock"))?;
     lock.try_lock_exclusive()
         .context("gateway already running")?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let provider = agent::Provider::load()?;
+    let provider = inference
+        .load()?
+        .map(agent::Provider::new)
+        .transpose()?
+        .map(Arc::new);
     let profile = Arc::new(agent::profile(profile)?);
     let skills = Arc::new(agent::load_skills(skills)?);
     let mcp = match mcp {
@@ -133,7 +138,10 @@ pub async fn serve(
 async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;
     Ok(Json(json!({
-        "model": s.provider.as_ref().map(|p| &p.model),
+        "model": s.provider.as_ref().map(|p| &p.config.model),
+        "provider": s.provider.as_ref().map(|p| p.config.kind),
+        "max_steps": s.provider.as_ref().map(|p| p.config.max_steps),
+        "model_tools": s.provider.as_ref().is_some_and(|p| p.config.tools_enabled),
     })))
 }
 async fn threads(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
