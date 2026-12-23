@@ -150,6 +150,26 @@ meowfik serve --provider custom --endpoint http://127.0.0.1:8080/v1/chat/complet
   --model local-model --no-api-key
 ```
 
+For repeatable setup, use a trusted TOML file. Each profile specifies its own provider, model, optional limits and credential source. Keep keys in the named environment variable or a private file. Relative `key_file` paths resolve beside the TOML file.
+
+```toml
+default_profile = "work"
+
+[profiles.work]
+provider = "openrouter"
+key_env = "OPENROUTER_API_KEY"
+daily_output_tokens = 100000
+
+[profiles.local]
+provider = "custom"
+endpoint = "http://127.0.0.1:8080/v1/chat/completions"
+model = "local-model"
+no_api_key = true
+no_stream_usage = true
+```
+
+Run `meowfik serve --inference-config providers.toml` or select another profile with `--inference-profile local`. The same selectors are available through `MEOWFIK_INFERENCE_CONFIG` and `MEOWFIK_INFERENCE_PROFILE`. A selected file profile owns its endpoint and credential source. Legacy provider and endpoint variables do not override it. Explicit model and limit flags can override its ordinary settings. `meowfik model-status` identifies the active profile.
+
 The adapter reads SSE data lines and requires a finish reason and `[DONE]`. It rejects interrupted, repeated or parallel tool calls. `--no-stream-usage` omits the usage request field if the endpoint rejects it. `--no-model-tools` prevents inference from using workers or MCP. Use `--max-steps` and `--max-output-tokens` to change the defaults of six requests per turn and 2,048 generated tokens per request. The run deadline is 360 seconds. Four concurrent runs are allowed, one per thread. Set `--daily-output-tokens N` to cap generated tokens across all turns for the UTC day. The gateway reserves the request's allowance before calling the provider and releases unused capacity when a complete stream reports usage. A disconnected or unmetered request retains its reservation through restart. `meowfik usage` shows reported input and output, held reservations and remaining capacity. The limit covers output tokens. Use the provider's own limit for currency and charges for inputs or external tools.
 
 **Data leaving the gateway** includes the selected profile, skill, relevant facts, recent conversation, enabled tool definitions and requested tool results. A selected worker permits the model to read accessible files without an extra prompt. A model can request a replacement, which requires your review. Use only workspaces whose contents you are comfortable sending to that provider.

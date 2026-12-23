@@ -4,7 +4,7 @@
 
 The [live implementation](docs/terminal.md) now has authenticated REST and WebSocket sessions, a streaming model adapter, thread memory, opt-in Markdown skills and stdio MCP, and a workspace worker with reviewed single-file replacements. [Process tests](tests/gateway.rs) use loopback and disposable files. The board, tailnet and a real provider remain unverified.
 
-**Inference setup.** Built-in OpenRouter, OpenAI and DeepSeek presets accept a hidden key prompt or an existing credential. The custom adapter retains its environment configuration and accepts a full endpoint, model and request limits through CLI options. See the [setup guide](docs/terminal.md#model-profile-and-skills).
+**Inference setup.** Built-in OpenRouter, OpenAI and DeepSeek presets accept a hidden key prompt or an existing credential. The custom adapter retains its environment configuration and accepts a full endpoint, model and request limits through CLI options. Named TOML profiles keep provider endpoints and credential sources together. See the [setup guide](docs/terminal.md#model-profile-and-skills).
 
 **Recovery and streaming.** Terminal subscriptions replay from a cursor, and the original worker can confirm a lost file-edit receipt without repeating the write.
 

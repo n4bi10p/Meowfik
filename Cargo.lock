@@ -1396,6 +1396,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "toml",
  "unicode-segmentation",
  "unicode-width",
  "uuid",

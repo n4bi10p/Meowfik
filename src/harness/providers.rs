@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Openrouter,
@@ -49,6 +49,12 @@ impl Kind {
 
 #[derive(clap::Args)]
 pub struct Options {
+    /// Read named inference settings from a trusted TOML file.
+    #[arg(long, conflicts_with = "endpoint")]
+    inference_config: Option<PathBuf>,
+    /// Select a profile from the inference configuration.
+    #[arg(long)]
+    inference_profile: Option<String>,
     /// Inference service. Defaults to custom if an endpoint is set.
     #[arg(long, value_enum)]
     provider: Option<Kind>,
@@ -68,14 +74,14 @@ pub struct Options {
     #[arg(long)]
     no_api_key: bool,
     /// Limit generated tokens per model request.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16384), default_value_t = 2048)]
-    max_output_tokens: u32,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16384))]
+    max_output_tokens: Option<u32>,
     /// Cap generated tokens across all gateway runs per UTC day.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000_000))]
     daily_output_tokens: Option<u32>,
     /// Allow up to this many inference requests per turn.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=12), default_value_t = 6)]
-    max_steps: u8,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=12))]
+    max_steps: Option<u8>,
     /// Disable model tool calls. Explicit CLI tools are still available.
     #[arg(long)]
     no_model_tools: bool,
@@ -84,8 +90,90 @@ pub struct Options {
     no_stream_usage: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profiles {
+    default_profile: Option<String>,
+    profiles: std::collections::BTreeMap<String, Profile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    provider: Kind,
+    model: Option<String>,
+    endpoint: Option<String>,
+    key_env: Option<String>,
+    key_file: Option<PathBuf>,
+    max_output_tokens: Option<u32>,
+    daily_output_tokens: Option<u32>,
+    max_steps: Option<u8>,
+    #[serde(default)]
+    no_api_key: bool,
+    #[serde(default)]
+    no_model_tools: bool,
+    #[serde(default)]
+    no_stream_usage: bool,
+}
+
+fn read_profile(path: &Path, name: Option<String>) -> Result<(String, Profile)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+        .context("open inference configuration")?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 65536,
+        "inference configuration must be a regular file of at most 64 KiB"
+    );
+    let mut text = String::new();
+    file.take(65537).read_to_string(&mut text)?;
+    ensure!(
+        text.len() <= 65536,
+        "inference configuration exceeds 64 KiB"
+    );
+    // Don't echo a config line to stderr. It might contain a misplaced key.
+    let mut config: Profiles = toml::from_str(&text).map_err(|_| {
+        anyhow::anyhow!("invalid inference configuration; expected a [profiles.NAME] table")
+    })?;
+    let name = name
+        .or(config.default_profile)
+        .unwrap_or_else(|| "default".into());
+    ensure!(valid(&name), "invalid inference profile name");
+    let mut profile = config
+        .profiles
+        .remove(&name)
+        .context("inference profile does not exist")?;
+    ensure!(
+        !profile.no_api_key || profile.key_env.is_none() && profile.key_file.is_none(),
+        "an unauthenticated profile cannot configure a key file or variable"
+    );
+    ensure!(
+        profile.key_env.is_none() || profile.key_file.is_none(),
+        "choose one key source per inference profile"
+    );
+    if let Some(var) = &profile.key_env {
+        ensure!(
+            !var.is_empty()
+                && var.len() <= 128
+                && var
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+            "key_env must name an uppercase environment variable"
+        );
+    }
+    if let Some(file) = &mut profile.key_file
+        && file.is_relative()
+    {
+        *file = path.parent().unwrap_or(Path::new(".")).join(&*file);
+    }
+    Ok((name, profile))
+}
+
 pub struct Config {
     pub kind: Kind,
+    pub profile: Option<String>,
     pub model: String,
     pub url: reqwest::Url,
     pub key: Option<String>,
@@ -111,10 +199,47 @@ impl Options {
     }
 
     fn resolve(
-        self,
+        mut self,
         env: impl Fn(&str) -> Option<String>,
         read_key: impl FnOnce(&str) -> Result<String>,
     ) -> Result<Option<Config>> {
+        let file = self
+            .inference_config
+            .take()
+            .or_else(|| env("MEOWFIK_INFERENCE_CONFIG").map(PathBuf::from));
+        let profile_name = self
+            .inference_profile
+            .take()
+            .or_else(|| env("MEOWFIK_INFERENCE_PROFILE"));
+        let mut named = None;
+        let mut named_key_env = None;
+        if let Some(file) = file {
+            if self.provider == Some(Kind::Offline) {
+                return Ok(None);
+            }
+            ensure!(
+                self.provider.is_none() && self.endpoint.is_none(),
+                "select a named profile or set a provider and endpoint directly"
+            );
+            let (name, profile) = read_profile(&file, profile_name)?;
+            named = Some(name);
+            named_key_env = profile.key_env;
+            self.provider = Some(profile.provider);
+            self.endpoint = profile.endpoint;
+            self.model = self.model.or(profile.model);
+            self.api_key_file = self.api_key_file.or(profile.key_file);
+            self.max_steps = self.max_steps.or(profile.max_steps);
+            self.max_output_tokens = self.max_output_tokens.or(profile.max_output_tokens);
+            self.daily_output_tokens = self.daily_output_tokens.or(profile.daily_output_tokens);
+            self.no_api_key |= profile.no_api_key;
+            self.no_model_tools |= profile.no_model_tools;
+            self.no_stream_usage |= profile.no_stream_usage;
+        } else {
+            ensure!(
+                profile_name.is_none(),
+                "select --inference-config before choosing an inference profile"
+            );
+        }
         let provider = match self.provider {
             Some(provider) => Some(provider),
             None => env("MEOWFIK_PROVIDER")
@@ -124,9 +249,9 @@ impl Options {
         if provider == Some(Kind::Offline) {
             return Ok(None);
         }
-        let custom_url = self.endpoint.or_else(|| env("MEOWFIK_ENDPOINT"));
-        let override_model = self.model.or_else(|| env("MEOWFIK_MODEL"));
-        let generic_key = env("MEOWFIK_API_KEY");
+        let legacy = |name| if named.is_none() { env(name) } else { None };
+        let custom_url = self.endpoint.or_else(|| legacy("MEOWFIK_ENDPOINT"));
+        let override_model = self.model.or_else(|| legacy("MEOWFIK_MODEL"));
         let kind = match provider {
             Some(kind) => kind,
             None if custom_url.is_some() => Kind::Custom,
@@ -163,7 +288,18 @@ impl Options {
             !model.trim().is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
             "invalid model ID"
         );
-        let automatic_key = env(key_env).or(generic_key);
+        let max_steps = self.max_steps.unwrap_or(6);
+        let max_output_tokens = self.max_output_tokens.unwrap_or(2048);
+        ensure!(
+            (1..=12).contains(&max_steps)
+                && (1..=16384).contains(&max_output_tokens)
+                && self
+                    .daily_output_tokens
+                    .is_none_or(|tokens| (1..=1_000_000_000).contains(&tokens)),
+            "inference profile limits are out of range"
+        );
+        let key_env = named_key_env.as_deref().unwrap_or(key_env);
+        let automatic_key = env(key_env).or_else(|| legacy("MEOWFIK_API_KEY"));
         let key = if self.no_api_key {
             None
         } else {
@@ -187,11 +323,12 @@ impl Options {
         };
         Ok(Some(Config {
             kind,
+            profile: named,
             model,
             url,
             key,
-            max_steps: self.max_steps,
-            max_output_tokens: self.max_output_tokens,
+            max_steps,
+            max_output_tokens,
             daily_output_tokens: self.daily_output_tokens,
             tools_enabled: !self.no_model_tools,
             stream_usage: !self.no_stream_usage,
@@ -368,5 +505,71 @@ mod tests {
         assert_eq!(config.url.host_str(), Some("openrouter.ai"));
         assert_eq!(config.model, "vendor/model");
         assert_eq!(config.max_steps, 3);
+    }
+    #[test]
+    fn named_profiles_select_their_own_endpoint_and_key_source() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("providers.toml");
+        fs::write(
+            &file,
+            r#"
+default_profile = "personal"
+
+[profiles.personal]
+provider = "openrouter"
+model = "openrouter/auto"
+key_env = "PERSONAL_MODEL_API_KEY"
+daily_output_tokens = 100
+max_steps = 4
+
+[profiles.lab]
+provider = "custom"
+endpoint = "http://127.0.0.1:8090/v1/chat/completions"
+model = "fixture-model"
+key_file = "fixture.token"
+no_model_tools = true
+no_stream_usage = true
+"#,
+        )?;
+        let fixture = dir.path().join("fixture.token");
+        fs::write(&fixture, "fixture-key\n")?;
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o600))?;
+        let filename = file.to_str().context("fixture file name")?;
+        let env = |name: &str| match name {
+            "PERSONAL_MODEL_API_KEY" => Some("personal-key".into()),
+            "MEOWFIK_ENDPOINT" => Some("https://fixture.invalid/session".into()),
+            "MEOWFIK_PROVIDER" => Some("custom".into()),
+            "MEOWFIK_MODEL" => Some("stale".into()),
+            "MEOWFIK_API_KEY" => Some("stale-key".into()),
+            _ => None,
+        };
+        let personal = options(&["--inference-config", filename, "--max-steps", "3"])
+            .resolve(env, |_| panic!("unexpected key prompt"))?
+            .context("personal config")?;
+        assert_eq!(personal.profile.as_deref(), Some("personal"));
+        assert_eq!(personal.url.host_str(), Some("openrouter.ai"));
+        assert_eq!(personal.key.as_deref(), Some("personal-key"));
+        assert_eq!(personal.daily_output_tokens, Some(100));
+        assert_eq!(personal.max_steps, 3);
+
+        let lab = options(&["--inference-config", filename, "--inference-profile", "lab"])
+            .resolve(env, |_| panic!("unexpected key prompt"))?
+            .context("lab config")?;
+        assert_eq!(lab.key.as_deref(), Some("fixture-key"));
+        assert_eq!(lab.model, "fixture-model");
+        assert!(!lab.tools_enabled && !lab.stream_usage);
+        assert!(
+            options(&["--inference-config", filename, "--provider", "offline"])
+                .resolve(env, |_| panic!("unexpected key prompt"))?
+                .is_none()
+        );
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o644))?;
+        assert!(
+            options(&["--inference-config", filename, "--inference-profile", "lab"])
+                .resolve(env, |_| panic!("unexpected key prompt"))
+                .is_err()
+        );
+        Ok(())
     }
 }

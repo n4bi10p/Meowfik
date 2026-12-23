@@ -26,6 +26,8 @@ fn command(home: &Path, url: &str) -> Command {
         .env("MEOWFIK_URL", url)
         .env_remove("MEOWFIK_TOKEN_FILE")
         .env_remove("MEOWFIK_PROVIDER")
+        .env_remove("MEOWFIK_INFERENCE_CONFIG")
+        .env_remove("MEOWFIK_INFERENCE_PROFILE")
         .env_remove("MEOWFIK_API_KEY")
         .env_remove("OPENROUTER_API_KEY")
         .env_remove("OPENAI_API_KEY")
