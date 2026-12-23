@@ -19,16 +19,87 @@ pub(super) fn register(
     worker: Option<&str>,
     workspace: Option<&str>,
 ) -> Result<()> {
-    let scope = match (worker, workspace) {
-        (None, _) => "thread".into(),
-        (Some(worker), Some(workspace)) => format!("workspace:{worker}:{workspace}"),
-        (Some(_), None) => return Ok(()),
-    };
-    db.execute(
-        "INSERT INTO run_contexts(run,scope) VALUES(?1,?2)",
-        params![run, scope],
-    )?;
+    if let Some(scope) = scope_key(worker, workspace) {
+        db.execute(
+            "INSERT INTO run_contexts(run,scope) VALUES(?1,?2)",
+            params![run, scope],
+        )?;
+    }
     Ok(())
+}
+
+pub(super) fn scope_key(worker: Option<&str>, workspace: Option<&str>) -> Option<String> {
+    match worker {
+        None => Some("thread".into()),
+        Some(worker) => workspace.map(|scope| format!("workspace:{worker}:{scope}")),
+    }
+}
+
+pub(super) struct Exchange {
+    pub run: String,
+    user: String,
+    answer: String,
+}
+
+pub(super) fn recent_context(
+    db: &Connection,
+    thread: &str,
+    scope: &str,
+    through: Option<u64>,
+) -> Result<Vec<Exchange>> {
+    const MAX_TURNS: usize = 6;
+    let mut local = db.prepare_cached(
+        "SELECT e.run FROM events e JOIN runs r ON r.id=e.run JOIN run_contexts c ON c.run=r.id
+         WHERE e.thread=?1 AND e.seq<=?2 AND e.kind='completed' AND r.phase='completed' AND c.scope=?3
+           AND EXISTS(SELECT 1 FROM events u WHERE u.run=e.run AND u.kind='model')
+         ORDER BY e.seq DESC LIMIT ?4",
+    )?;
+    let mut runs = local
+        .query_map(
+            params![thread, through.unwrap_or(i64::MAX as u64), scope, MAX_TURNS],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if runs.len() < MAX_TURNS {
+        let mut origins = db.prepare_cached(
+            "SELECT p.run FROM fork_turns p JOIN thread_forks f USING (thread)
+             WHERE f.thread=?1 AND f.scope=?2 ORDER BY p.position LIMIT ?3",
+        )?;
+        let inherited = origins
+            .query_map(params![thread, scope, MAX_TURNS - runs.len()], |row| {
+                row.get::<_, String>(0)
+            })?;
+        runs.extend(inherited.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+
+    let mut pair = db.prepare_cached(
+        "SELECT u.data,a.data FROM runs r JOIN run_contexts c ON c.run=r.id
+         JOIN events u ON u.run=r.id AND u.kind='user'
+         JOIN events a ON a.run=r.id AND a.kind='completed'
+         WHERE r.id=?1 AND c.scope=?2 AND r.phase='completed'",
+    )?;
+    let mut bytes = 0;
+    let mut exchanges = Vec::new();
+    for run in runs {
+        let contents = pair
+            .query_row(params![run, scope], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        let Some((user, answer)) = contents else {
+            continue;
+        };
+        bytes += user.len() + answer.len();
+        if bytes > 49152 {
+            break;
+        }
+        exchanges.push(Exchange {
+            run,
+            user: serde_json::from_str(&user)?,
+            answer: serde_json::from_str(&answer)?,
+        });
+    }
+    Ok(exchanges)
 }
 
 pub(super) fn migrate(db: &Connection) -> Result<()> {
@@ -68,35 +139,21 @@ impl Db {
         })
     }
 
-    pub fn history(&self, run: &str, ctx: &TurnContext) -> Result<Vec<Value>> {
+    pub fn history(&self, ctx: &TurnContext) -> Result<Vec<Value>> {
         let Some(scope) = ctx.scope.as_deref() else {
             return Ok(Vec::new());
         };
         self.with(|db| {
-            let mut stmt = db.prepare_cached(
-                "SELECT kind,data FROM events WHERE thread=?1 AND run!=?2
-                 AND kind IN ('user','completed') AND run IN (
-                   SELECT r.id FROM runs r JOIN run_contexts c ON c.run=r.id
-                   WHERE r.phase='completed' AND r.thread=?1 AND c.scope=?3 AND
-                   EXISTS (SELECT 1 FROM events u WHERE u.run=r.id AND u.kind='model')
-                 ) ORDER BY seq DESC LIMIT 12",
-            )?;
-            let mut rows = stmt.query(params![ctx.thread, run, scope])?;
-            let mut history = Vec::new();
-            let mut bytes = 0;
-            while let Some(row) = rows.next()? {
-                let kind: String = row.get(0)?;
-                let role = if kind == "user" { "user" } else { "assistant" };
-                let text: String = row.get(1)?;
-                bytes += text.len();
-                if bytes > 49152 {
-                    break;
-                }
-                history.push(json!({"role":role,"content":serde_json::from_str::<Value>(&text)?}));
-            }
-            history.truncate(history.len() / 2 * 2);
-            history.reverse();
-            Ok(history)
+            Ok(recent_context(db, &ctx.thread, scope, None)?
+                .into_iter()
+                .rev()
+                .flat_map(|pair| {
+                    [
+                        json!({"role":"user","content":pair.user}),
+                        json!({"role":"assistant","content":pair.answer}),
+                    ]
+                })
+                .collect())
         })
     }
 
@@ -296,9 +353,9 @@ mod tests {
             thread: "mixed".into(),
             scope: Some("thread".into()),
         };
-        assert_eq!(db.history("next", &clean)?.len(), 2);
+        assert_eq!(db.history(&clean)?.len(), 2);
         assert_eq!(db.facts(&clean, "board", false)?[0]["scope"], "thread");
-        assert!(db.history("next", &mixed)?.is_empty());
+        assert!(db.history(&mixed)?.is_empty());
         assert!(db.facts(&mixed, "board", false)?.is_empty());
         assert_eq!(db.facts(&mixed, "board", true)?[0]["scope"], "legacy");
         Ok(())

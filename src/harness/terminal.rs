@@ -36,6 +36,7 @@ struct View {
     scroll: usize,
     page: usize,
     notice: String,
+    confirmation: Option<String>,
     approval: Option<Value>,
     run: Option<String>,
     mode: ComposeMode,
@@ -60,6 +61,7 @@ enum ComposeMode {
     Send,
     Steer(String),
     Queue,
+    Fork(String),
 }
 struct PendingTurn {
     text: String,
@@ -76,6 +78,13 @@ impl View {
         self.approval.is_some() && self.mode == ComposeMode::Send
     }
 
+    fn leave_mode(&mut self) {
+        if let ComposeMode::Fork(draft) = std::mem::take(&mut self.mode) {
+            self.editor.set(draft);
+        }
+        self.scroll = 0;
+    }
+
     fn key(&mut self, key: event::KeyEvent) -> Action {
         use Action::*;
         use KeyCode::*;
@@ -83,15 +92,30 @@ impl View {
             return Continue;
         }
         self.notice.clear();
+        self.confirmation = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let review = self.review_visible();
         let edit = &mut self.editor;
         match (key.code, ctrl) {
             (Esc, _) if self.mode != ComposeMode::Send => {
-                self.mode = ComposeMode::Send;
+                self.leave_mode();
+            }
+            (Char('f'), true)
+                if key.kind == KeyEventKind::Press && self.mode == ComposeMode::Send =>
+            {
+                self.mode = ComposeMode::Fork(std::mem::take(&mut edit.text));
+                edit.set(String::new());
                 self.scroll = 0;
             }
-            (Char('e'), true) if key.kind == KeyEventKind::Press => {
+            (Char('f'), true)
+                if key.kind == KeyEventKind::Press && matches!(self.mode, ComposeMode::Fork(_)) =>
+            {
+                self.leave_mode();
+            }
+            (Char('e'), true)
+                if key.kind == KeyEventKind::Press
+                    && !matches!(self.mode, ComposeMode::Fork(_)) =>
+            {
                 if matches!(self.mode, ComposeMode::Steer(_)) {
                     self.mode = ComposeMode::Send;
                 } else if let Some(run) = &self.run {
@@ -99,7 +123,10 @@ impl View {
                 }
                 self.scroll = 0;
             }
-            (Char('g'), true) if key.kind == KeyEventKind::Press => {
+            (Char('g'), true)
+                if key.kind == KeyEventKind::Press
+                    && !matches!(self.mode, ComposeMode::Fork(_)) =>
+            {
                 self.mode = if self.mode == ComposeMode::Queue {
                     ComposeMode::Send
                 } else {
@@ -148,7 +175,9 @@ impl View {
             (Char('u'), true) => edit.set(String::new()),
             (Char('p'), true) if edit.text.is_empty() => edit.set("/".into()),
             (Backspace | Delete | Left | Right | Home | End, _) => edit.edit(key.code),
-            (Up | Down, _) => edit.navigate(key.code == Up),
+            (Up | Down, _) if !matches!(self.mode, ComposeMode::Fork(_)) => {
+                edit.navigate(key.code == Up);
+            }
             (Tab, _) => {
                 edit.choose();
             }
@@ -166,6 +195,22 @@ impl View {
         }
         Continue
     }
+}
+
+fn fork_request(source: &str, worker: Option<&str>, arguments: &str) -> Result<Fork> {
+    let mut parts = arguments.split_whitespace();
+    let thread = parts
+        .next()
+        .filter(|name| valid(name))
+        .context("Use /fork NEW_THREAD [RUN]")?;
+    let at = parts.next();
+    ensure!(parts.next().is_none(), "Use /fork NEW_THREAD [RUN]");
+    Ok(Fork {
+        source: source.into(),
+        thread: thread.into(),
+        worker: worker.map(str::to_owned),
+        at: at.map(str::to_owned),
+    })
 }
 type EventReceiver = tokio::sync::mpsc::Receiver<Result<Update>>;
 type EventReader = tokio::task::JoinHandle<()>;
@@ -352,6 +397,33 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
             } else {
                 ComposeMode::Send
             };
+            let fork_args = match &mode {
+                ComposeMode::Fork(_) => Some(text.as_str()),
+                ComposeMode::Send if text == "/fork" => Some(""),
+                ComposeMode::Send => text.strip_prefix("/fork "),
+                _ => None,
+            };
+            if let Some(args) = fork_args {
+                let result = match fork_request(&thread, worker.as_deref(), args) {
+                    Ok(request) => {
+                        let target = request.thread.clone();
+                        client.fork(request).await.map(|_| target)
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(target) => {
+                        if mode == ComposeMode::Send {
+                            view.editor.set(String::new());
+                            pending = None;
+                        }
+                        view.leave_mode();
+                        view.confirmation = Some(format!("Forked {target} · Ctrl+T to open"));
+                    }
+                    Err(error) => view.notice = clean(&error.to_string()),
+                }
+                continue;
+            }
             if mode == ComposeMode::Send
                 && let Some((action, session)) = text
                     .strip_prefix("/browser ")

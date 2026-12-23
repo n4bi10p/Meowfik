@@ -44,6 +44,9 @@ impl Picker {
                 };
                 let (worker, detail) = if kind == Kind::Threads {
                     let mut detail = clean(row["state"].as_str().unwrap_or_default());
+                    if let Some(parent) = row["forked_from"].as_str().filter(|name| valid(name)) {
+                        detail.push_str(&format!(" · fork of {parent}"));
+                    }
                     if let Some(count) = row["queued"].as_u64().filter(|count| *count != 0) {
                         detail.push_str(&format!(" · {count} waiting"));
                     }
@@ -103,15 +106,16 @@ impl Picker {
             .filter(|entry| entry.id.contains(&self.query) || entry.detail.contains(&self.query))
             .cloned()
             .collect();
-        if self.kind == Kind::Threads
-            && valid(&self.query)
-            && !result.iter().any(|t| t.id == self.query)
-        {
-            result.push(Choice {
-                id: self.query.clone(),
-                worker: None,
-                detail: "Open or start thread".into(),
-            });
+        if self.kind == Kind::Threads && valid(&self.query) {
+            if let Some(exact) = result.iter().position(|t| t.id == self.query) {
+                result[..=exact].rotate_right(1);
+            } else {
+                result.push(Choice {
+                    id: self.query.clone(),
+                    worker: None,
+                    detail: "Open or start thread".into(),
+                });
+            }
         }
         result
     }

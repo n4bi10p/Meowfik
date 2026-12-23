@@ -1,4 +1,5 @@
 use super::*;
+mod forks;
 mod goals;
 mod queue;
 mod scoped;
@@ -18,6 +19,14 @@ pub struct Db(Arc<Mutex<Connection>>);
 fn operator_active(db: &Connection, device: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND role='operator' AND revoked=0)",
+        [device],
+        |row| row.get(0),
+    )
+}
+
+fn worker_active(db: &Connection, device: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND role='worker' AND revoked=0)",
         [device],
         |row| row.get(0),
     )
@@ -298,14 +307,16 @@ impl Db {
              waiting AS (SELECT r.thread,count(*) AS count,min(q.seq) AS first FROM queued_turns q
                          JOIN runs r ON q.run=r.id GROUP BY r.thread)
              SELECT json_object('thread',recent.thread,'run',r.id,'state',r.phase,'worker',r.worker,
-                    'approval',CASE WHEN r.phase='approval' THEN r.approval END,'queued',coalesce(waiting.count,0))
+                    'approval',CASE WHEN r.phase='approval' THEN r.approval END,'queued',coalesce(waiting.count,0),
+                    'forked_from',f.source,'fork_basis',f.basis)
              FROM recent LEFT JOIN waiting USING (thread) JOIN runs r ON r.id=coalesce(
                 (SELECT id FROM runs a WHERE a.thread=recent.thread
                  AND a.phase NOT IN ('failed','completed','cancelled','denied','queued')),
                 (SELECT run FROM queued_turns WHERE seq=waiting.first),
                 (SELECT run FROM events e WHERE e.thread=recent.thread
                  AND kind IN ('failed','completed','cancelled','denied') ORDER BY seq DESC LIMIT 1),
-                (SELECT id FROM runs WHERE rowid=recent.latest)) ORDER BY recent.latest DESC",
+                (SELECT id FROM runs WHERE rowid=recent.latest))
+             LEFT JOIN thread_forks f ON f.thread=recent.thread ORDER BY recent.latest DESC",
         )
     }
     pub fn recover(&self) -> Result<()> {
@@ -377,6 +388,7 @@ impl Db {
                 ensure!(saved == digest, "id reused with different input");
                 return Ok((json!({"run":id,"after":cursor}), false));
             }
+            forks::require_workspace(db, &cmd.thread, cmd.worker.as_deref(), workspace)?;
             let id = uuid();
             if let Some(previous) = &cmd.steer {
                 let state = db

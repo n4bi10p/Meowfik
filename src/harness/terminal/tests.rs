@@ -146,6 +146,48 @@ fn queue_draft_and_another_runs_cancellation_preserve_the_current_review() {
 }
 
 #[test]
+fn forking_during_review_keeps_the_draft_and_disarms_the_approval_shortcut() {
+    let mut view = View::default();
+    view.accept(item("user", json!("original prompt")));
+    view.accept(item(
+        "approval",
+        json!({"id":"review","path":"doc","diff":"change"}),
+    ));
+    view.editor.set("unsent draft".into());
+    view.key(event::KeyEvent::new(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL,
+    ));
+    assert!(render(&mut view, 100, 30).contains("Enter a new thread name"));
+    assert!(matches!(
+        view.key(event::KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL
+        )),
+        Action::Continue
+    ));
+    view.editor.insert("new-branch");
+    assert!(matches!(key(&mut view, KeyCode::Enter), Action::Submit(text) if text == "new-branch"));
+    key(&mut view, KeyCode::Esc);
+    assert_eq!(view.editor.text, "unsent draft");
+    assert_eq!(view.approval_id(), Some("review"));
+    assert!(view.review_visible());
+}
+
+#[test]
+fn exact_thread_name_wins_over_a_fork_lineage_match() {
+    let rows = json!([
+        {"thread":"branch","state":"completed","forked_from":"parent"},
+        {"thread":"parent","state":"approval"}
+    ]);
+    let mut picker = Picker::new(Kind::Threads, rows, "branch".into());
+    for ch in "parent".chars() {
+        picker.key(KeyCode::Char(ch));
+    }
+    assert_eq!(picker.key(KeyCode::Enter).unwrap().id, "parent");
+}
+
+#[test]
 fn unicode_input_and_small_windows() {
     let mut view = View::default();
     view.editor.insert("ab猫e\u{301}");

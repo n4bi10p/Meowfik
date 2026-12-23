@@ -10,6 +10,10 @@ CREATE TABLE IF NOT EXISTS run_workspaces (
  run TEXT PRIMARY KEY, workspace TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_contexts (
  run TEXT PRIMARY KEY, scope TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS thread_forks (
+ thread TEXT PRIMARY KEY, source TEXT NOT NULL, basis TEXT NOT NULL, scope TEXT NOT NULL, requested_run TEXT);
+CREATE TABLE IF NOT EXISTS fork_turns (
+ thread TEXT NOT NULL, position INTEGER NOT NULL, run TEXT NOT NULL, PRIMARY KEY(thread,position));
 CREATE TABLE IF NOT EXISTS queued_turns (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL UNIQUE, route TEXT NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
@@ -44,4 +48,4 @@ CREATE INDEX IF NOT EXISTS due_goals ON goals(due_at) WHERE state='open' AND due
 CREATE TABLE IF NOT EXISTS goal_checkpoints (
  goal INTEGER NOT NULL, revision INTEGER NOT NULL, noticed_at INTEGER NOT NULL,
  PRIMARY KEY(goal,revision));
-PRAGMA user_version=10;
+PRAGMA user_version=11;

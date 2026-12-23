@@ -72,6 +72,14 @@ struct Turn {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     enqueue: bool,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fork {
+    source: String,
+    thread: String,
+    worker: Option<String>,
+    at: Option<String>,
+}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AcpScope {

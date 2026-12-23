@@ -12,14 +12,7 @@ pub(super) fn check_admission(db: &Connection, turn: &Turn, workspace: Option<&s
             workspace.is_some(),
             "the selected worker workspace must be online to queue a turn"
         );
-        ensure!(
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND role='worker' AND revoked=0)",
-                [worker],
-                |row| row.get::<_, bool>(0),
-            )?,
-            "worker grant is unavailable"
-        );
+        ensure!(worker_active(db, worker)?, "worker grant is unavailable");
     }
     let count: u64 = db.query_row("SELECT count(*) FROM queued_turns", [], |row| row.get(0))?;
     ensure!(count < 64, "follow-up queue is full");

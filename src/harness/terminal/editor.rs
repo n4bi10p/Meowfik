@@ -5,6 +5,7 @@ use unicode_width::UnicodeWidthStr;
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show all commands"),
     ("/cost", "Show today's model usage and cost estimates"),
+    ("/fork", "Start a branch from a completed exchange"),
     ("/goals", "List goals and checkpoint status in this thread"),
     ("/goal", "Add, revise, complete or archive a goal"),
     ("/remember", "Save a fact in this thread"),
@@ -63,6 +64,7 @@ impl Editor {
     pub fn usage(&self) -> Option<&'static str> {
         let (command, _) = self.text.split_once(' ')?;
         Some(match command {
+            "/fork" => "/fork <new thread> [completed source run ID]",
             "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
             "/undo" => "/undo <operation ID from the file receipt>",
             "/fetch" => "/fetch <HTTPS page on a configured origin>",

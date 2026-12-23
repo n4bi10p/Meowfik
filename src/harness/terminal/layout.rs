@@ -118,6 +118,7 @@ impl View {
             let prompt = match self.mode {
                 ComposeMode::Steer(_) => "Enter the replacement prompt…",
                 ComposeMode::Queue => "Enter a follow-up to queue…",
+                ComposeMode::Fork(_) => "Enter a new thread name and optional source run ID…",
                 ComposeMode::Send if self.model.as_deref() == Some("Tools only") => {
                     "Type / to run a command…"
                 }
@@ -136,6 +137,7 @@ impl View {
         let mode = match self.mode {
             ComposeMode::Steer(_) => "Steering",
             ComposeMode::Queue => "Queueing",
+            ComposeMode::Fork(_) => "Forking",
             ComposeMode::Send if self.run.is_some() => "Working",
             ComposeMode::Send if self.model.as_deref() == Some("Tools only") => "Local",
             ComposeMode::Send => "Agent",
@@ -155,6 +157,7 @@ impl View {
         let hint = match self.mode {
             ComposeMode::Steer(_) => keys(&[("↵", "replace turn"), ("esc", "back")]),
             ComposeMode::Queue => keys(&[("↵", "queue follow-up"), ("esc", "back")]),
+            ComposeMode::Fork(_) => keys(&[("↵", "create fork"), ("esc", "back")]),
             ComposeMode::Send => keys(&[("↵", "send")]),
         };
         pair(
@@ -174,6 +177,10 @@ impl View {
             f.render_widget(self.notice.as_str().fg(RED), area);
             return;
         }
+        if let Some(confirmation) = self.confirmation.as_deref() {
+            f.render_widget(confirmation.fg(MINT), area);
+            return;
+        }
         if !self.review_visible()
             && let Some(usage) = self.editor.usage()
         {
@@ -186,6 +193,7 @@ impl View {
             keys(&[
                 ("ctrl+g", "queue"),
                 ("ctrl+e", "steer"),
+                ("ctrl+f", "fork"),
                 ("ctrl+x", "cancel run"),
             ])
         } else {

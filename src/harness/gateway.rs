@@ -34,6 +34,12 @@ pub struct Worker {
     workspace: Option<String>,
 }
 impl Worker {
+    fn registered_workspace(&self) -> Option<&str> {
+        self.workspace
+            .as_deref()
+            .filter(|scope| scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
     pub async fn call(&self, op: Op) -> Result<String> {
         self.call_named(uuid(), op).await
     }
@@ -64,18 +70,16 @@ pub struct Server {
     pub search: Option<Arc<web_search::Search>>,
 }
 impl Server {
+    fn find_worker(&self, name: &str) -> Option<Worker> {
+        self.workers.lock().unwrap().get(name).cloned()
+    }
+
     fn worker_for(&self, turn: &Turn) -> Option<Worker> {
-        let name = turn.worker.as_ref()?;
-        self.workers
-            .lock()
-            .unwrap()
-            .get(name)
-            .cloned()
-            .filter(|worker| {
-                turn.worker_scope
-                    .as_ref()
-                    .is_none_or(|scope| worker.workspace.as_ref() == Some(scope))
-            })
+        self.find_worker(turn.worker.as_deref()?).filter(|worker| {
+            turn.worker_scope
+                .as_ref()
+                .is_none_or(|scope| worker.workspace.as_ref() == Some(scope))
+        })
     }
 
     pub fn usage(&self) -> Result<Value> {
@@ -220,6 +224,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/session", get(session))
         .route("/v1/usage", get(usage))
         .route("/v1/threads", get(threads))
+        .route("/v1/threads/fork", post(fork))
         .route("/v1/workers", get(workers))
         .route("/v1/threads/{thread}/events", get(events))
         .route("/v1/threads/{thread}/goals", get(goals))
@@ -298,10 +303,7 @@ async fn events(
 async fn start(State(s): State<Server>, h: HeaderMap, Json(cmd): Json<Turn>) -> Api<Json<Value>> {
     let user = auth(&s.db, &h, &["operator"])?;
     let worker = s.worker_for(&cmd);
-    let workspace = worker
-        .as_ref()
-        .and_then(|w| w.workspace.as_deref())
-        .filter(|scope| scope.len() == 64 && scope.bytes().all(|b| b.is_ascii_hexdigit()));
+    let workspace = worker.as_ref().and_then(Worker::registered_workspace);
     let (receipt, start_now) =
         s.db.begin(&user.id, &cmd, workspace, &s.queue_route)
             .map_err(bad)?;
@@ -310,6 +312,20 @@ async fn start(State(s): State<Server>, h: HeaderMap, Json(cmd): Json<Turn>) -> 
         spawn_turn(s, id, user.id, cmd, worker);
     }
     Ok(Json(receipt))
+}
+
+async fn fork(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Json(request): Json<Fork>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let worker = request
+        .worker
+        .as_deref()
+        .and_then(|name| s.find_worker(name));
+    let workspace = worker.as_ref().and_then(Worker::registered_workspace);
+    Ok(Json(s.db.fork(&user.id, &request, workspace).map_err(bad)?))
 }
 
 async fn dispatch_queue(s: Server) {

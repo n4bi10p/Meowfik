@@ -46,6 +46,246 @@ fn output(c: &mut Command) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forks_pin_completed_context_without_moving_source_approvals() {
+    use axum::{Json, Router, routing::post};
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/infer", provider.local_addr().unwrap());
+    let (capture, mut requests) = tokio::sync::mpsc::channel::<Value>(8);
+    let mock = Router::new().route("/infer", post(move |Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            capture.send(body).await.unwrap();
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Fork fixture answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        }
+    }));
+    let fixture = tokio::spawn(async move { axum::serve(provider, mock).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::Builder::new()
+        .prefix("fork-workspace")
+        .tempdir()
+        .unwrap();
+    let different = tempfile::Builder::new()
+        .prefix("fork-other")
+        .tempdir()
+        .unwrap();
+    let draft = project.path().join("note.txt");
+    std::fs::write(&draft, "original line").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("home"), &url);
+    let serve = || {
+        launch(cli().args([
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "fork-fixture",
+            "--no-api-key",
+        ]))
+    };
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    let gateway = serve();
+    wait(ready);
+    let token = state.path().join("worker.token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let id = grant["device"].as_str().unwrap();
+    let worker = |root: &Path| {
+        launch(
+            cli()
+                .env("MEOWFIK_TOKEN_FILE", &token)
+                .args(["worker", "--root"])
+                .arg(root)
+                .arg("--allow-edits"),
+        )
+    };
+    let connected = || output(cli().arg("workers")).to_string().contains(id);
+    let project_worker = worker(project.path());
+    wait(connected);
+    let prompt =
+        |thread, text| chat(cli().args(["chat", "--thread", thread, "--worker", id, text]));
+    let log = |thread| output(cli().args(["log", thread]));
+    let start_fork = |target| output(cli().args(["fork", "parent", target, "--worker", id]));
+    let completed = || {
+        log("parent")
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "completed")
+            .map(|e| e["run"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    prompt("parent", "first portable exchange");
+    requests.try_recv().unwrap();
+    prompt("parent", "second portable exchange");
+    requests.try_recv().unwrap();
+    let source_runs = completed();
+    prompt("parent", "/remember inventory parent-only fact");
+    let edit = output(cli().args([
+        "chat",
+        "--thread",
+        "parent",
+        "--worker",
+        id,
+        "--detach",
+        r#"/replace {"path":"note.txt","old":"original line","new":"reviewed line"}"#,
+    ]));
+    wait(|| {
+        log("parent")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "approval")
+    });
+    let event = log("parent");
+    let approval = event
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "approval")
+        .unwrap()["data"]["id"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !cli()
+            .args([
+                "fork",
+                "parent",
+                "pending",
+                "--worker",
+                id,
+                "--at",
+                edit["run"].as_str().unwrap()
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let viewer = state.path().join("viewer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer),
+    );
+    assert!(
+        !cli()
+            .env("MEOWFIK_TOKEN_FILE", viewer)
+            .args(["fork", "parent", "viewer-branch", "--worker", id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let latest = start_fork("branch");
+    assert_eq!(latest["basis"], source_runs[1]);
+    assert_eq!(latest["turns"], 2);
+    let marker = log("branch");
+    assert_eq!(marker.as_array().unwrap().len(), 1);
+    assert_eq!(marker[0]["kind"], "forked");
+    assert_eq!(marker[0]["data"], latest);
+    let earlier = output(cli().args([
+        "fork",
+        "parent",
+        "older",
+        "--worker",
+        id,
+        "--at",
+        &source_runs[0],
+    ]));
+    assert_eq!(earlier["basis"], source_runs[0]);
+    assert_eq!(earlier["turns"], 1);
+    assert!(
+        !cli()
+            .args(["chat", "--thread", "branch", "I have no worker"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    prompt("branch", "inventory first branch prompt");
+    let body = requests.try_recv().unwrap().to_string();
+    assert!(body.contains("first portable exchange") && body.contains("second portable exchange"));
+    assert!(!body.contains("parent-only fact") && !body.contains("original line"));
+    prompt("older", "continue from earlier");
+    let earlier_body = requests.try_recv().unwrap().to_string();
+    assert!(
+        earlier_body.contains("first portable exchange")
+            && !earlier_body.contains("second portable exchange")
+    );
+    assert_eq!(std::fs::read_to_string(&draft).unwrap(), "original line");
+    let active = output(cli().arg("threads"));
+    assert!(
+        active
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["thread"] == "parent"
+                && t["state"] == "approval"
+                && t["approval"] == approval)
+    );
+    output(cli().args(["approve", approval]));
+    wait(|| {
+        std::fs::read_to_string(&draft).unwrap() == "reviewed line"
+            && log("parent")
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["run"] == edit["run"] && e["kind"] == "completed")
+    });
+    prompt("parent", "new source exchange after the fork");
+    requests.try_recv().unwrap();
+    assert_eq!(start_fork("branch"), latest);
+    drop(project_worker);
+    drop(gateway);
+
+    let _gateway = serve();
+    wait(ready);
+    let wrong_worker = worker(different.path());
+    wait(connected);
+    assert!(
+        !cli()
+            .args([
+                "chat",
+                "--thread",
+                "branch",
+                "--worker",
+                id,
+                "wrong workspace"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    drop(wrong_worker);
+    wait(|| !connected());
+    let _matching_worker = worker(project.path());
+    wait(connected);
+    prompt("branch", "continue my branch after restart");
+    let resumed = requests.try_recv().unwrap().to_string();
+    assert!(
+        resumed.contains("inventory first branch prompt")
+            && resumed.contains("second portable exchange")
+    );
+    assert!(
+        !resumed.contains("new source exchange after the fork")
+            && !resumed.contains("continue from earlier")
+    );
+    fixture.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_context_and_fact_edits_follow_the_registered_workspace() {
     use axum::{Json, Router, extract::Path as RoutePath, routing::post};
     let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

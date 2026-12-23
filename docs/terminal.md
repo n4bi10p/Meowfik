@@ -40,6 +40,7 @@ The welcome screen centers the pixel cat and composer. In a conversation the com
 | **Enter** | Submit a complete command or message. On a partial command it fills the highlighted choice. |
 | **Ctrl+U**, **Ctrl+X** | Clear the draft or cancel the current run, respectively. |
 | **Ctrl+E** | Edit a replacement prompt for the active run. Press **Enter** to steer or **Esc** to return to the current transcript or review. |
+| **Ctrl+F** | Fork the current thread from a completed exchange. Enter a new thread name and, optionally, a completed run ID. |
 | **Ctrl+G** | Compose a follow-up. Press **Enter** to queue it or **Esc** to return to the current transcript or review. |
 | **PgUp**, **PgDn** | Scroll the conversation or inspect a long diff. |
 | **Esc** | Dismiss the picker. With the picker closed, exit the client. |
@@ -87,6 +88,7 @@ After approval, repeat the read to verify the content. Use `tui --worker ID --th
 | `cancel RUN` | Cancel a queued follow-up, inference, an undispatched operation, or a running sandbox check. An edit already dispatched may finish. |
 | `chat --thread NAME --steer RUN 'replacement instruction'` | Replace the active run in that thread. Supply the same `--worker ID` if the original turn used a worker. |
 | `chat --thread NAME --enqueue --detach 'follow-up'` | Save a follow-up and return its run ID. Omit `--detach` to follow it through completion. |
+| `fork SOURCE NEW --worker ID [--at RUN]` | Start a new thread from the latest or named completed model exchange in the selected workspace. Omit `--worker` for a conversation without a worker. |
 | `devices`, `pair --role viewer --out PATH`, `revoke DEVICE` | Local administration on the machine holding the gateway database. |
 
 ## Steer an active turn
@@ -100,6 +102,12 @@ In the CLI, target the active run ID explicitly. The original worker must still 
 Press **Ctrl+G**, enter the follow-up, and press **Enter**. The current turn and its review stay in place. The gateway starts queued turns in submission order within the thread when it has a free slot. Each turn still requests its own approvals. Find the queued run ID in the transcript or `meowfik log NAME`, then use `meowfik cancel RUN` to remove it.
 
 A queued follow-up survives a gateway restart until it starts. If it uses a worker, select the online worker when queuing. The follow-up waits for that worker to return to the same workspace and for the original inference configuration, including its key, to be active. If the original configuration will be retired, cancel the pending item and submit it under the new configuration. Revoking the submitting operator or the selected worker cancels its pending items. An interrupted turn that already started follows the regular crash recovery path. Restoring a backup cancels the copied queue because an item may already have started on the source gateway.
+
+## Fork a conversation
+
+Press **Ctrl+F** in the source thread or type `/fork NEW [RUN]` at its composer. Leave out `RUN` to start from the latest completed exchange in the selected workspace. After creating the fork, press **Ctrl+T** and select the branch. In the CLI, continue with `meowfik chat --thread NEW --worker ID 'next instruction'` using the same worker and checkout.
+
+A fork provides up to six completed exchanges as model context. Its first journal entry shows the source thread and fork point. Read the original exchanges in the source thread. Manage pending reviews, queued work, saved facts and goals in their own thread. The fork sends its first inference request when you submit a prompt there. Repeating the same fork request returns its original branch even if the source has since advanced.
 
 ## Review a patch set
 
@@ -135,7 +143,7 @@ Each device uses a separate 0600 token file. Set `MEOWFIK_TOKEN_FILE` on the cli
 
 For separate computers, put a tailnet-only HTTPS reverse proxy supporting WebSockets in front of the loopback listener. Restrict access to your devices. Set `MEOWFIK_URL=https://your-board.your-tailnet.ts.net` on the laptop, using the actual certificate hostname. The worker connects outbound. Use `worker --reconnect` to automatically re-register after a transient gateway failure. Reconnection never resends edits, and a revoked credential ends the worker connection. No public listener, proxy, DNS entry or Tailscale configuration is created by Meowfik. Plain HTTP is limited to the client’s loopback addresses. Remote deployment and real hardware still need testing.
 
-The authenticated API provides `GET /v1/session` for the configured model name, `GET /v1/threads`, `GET /v1/workers`, `GET /v1/threads/{thread}/events?after=0`, `POST /v1/turns`, `POST /v1/decisions/{approve|deny|cancel}/{id}`, and WebSockets at `/v1/control?thread=main&after=0` and `/v1/worker?edits=false`. Use an Authorization bearer header. Only `GET /v1/health` is anonymous. A turn contains `thread`, a client-generated `id`, `text` and an optional `worker` device ID. It may include `steer` with an active run ID or `enqueue: true` to wait. Thread records expose a `queued` count while showing the active run first.
+The authenticated API provides `GET /v1/session` for the configured model name, `GET /v1/threads`, `GET /v1/workers`, `GET /v1/threads/{thread}/events?after=0`, `POST /v1/turns`, `POST /v1/decisions/{approve|deny|cancel}/{id}`, and WebSockets at `/v1/control?thread=main&after=0` and `/v1/worker?edits=false`. Use an Authorization bearer header. Only `GET /v1/health` is anonymous. A turn contains `thread`, a client-generated `id`, `text` and an optional `worker` device ID. It may include `steer` with an active run ID or `enqueue: true` to wait. A fork uses `POST /v1/threads/fork` with `source`, `thread`, and optional `worker` and `at` run ID. Thread records expose queue counts and fork lineage.
 
 ## Use the gateway from T3 Code
 
@@ -352,6 +360,6 @@ The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://m
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline coding smoke test started with 12,360 KiB RSS and peaked at 13,604 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search and control handoff on a retained public page. The ARM64 release binary was 11,699,120 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline coding smoke test started with 12,308 KiB RSS and peaked at 13,512 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified forking during a pending review, workspace-scoped recall, steering, a queued read after an approved edit, a local Chromium click, a due checkpoint with zero model requests, an approved remote MCP result, a reviewed search and control handoff on a retained public page. The ARM64 release binary was 11,730,224 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

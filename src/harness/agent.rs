@@ -511,7 +511,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         text
     };
     let mut messages = vec![json!({"role":"system","content":instructions})];
-    let history = db.history(id, &context)?;
+    let history = db.history(&context)?;
     let mut past_turns = history.len() / 2;
     messages.extend(history);
     let facts = db.facts(&context, text, false)?;

@@ -167,6 +167,15 @@ fn entry(e: &Event, response: Response) -> Vec<Line<'static>> {
             out.extend(message(&body, false));
         }
         "approved" => out.push(label("✓", "Approved once", MINT)),
+        "forked" => {
+            out.push(label("◇", "Forked conversation", GOLD));
+            let turns = data["turns"].as_u64().unwrap_or_default();
+            let unit = if turns == 1 { "exchange" } else { "exchanges" };
+            out.extend(message(
+                &format!("From {} · {turns} completed {unit}", field(data, "source")),
+                false,
+            ));
+        }
         "queued" => {
             out.push(label("·", "Follow-up queued", MUTED));
             out.extend(message(&clean(&e.run), false));

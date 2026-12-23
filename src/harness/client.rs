@@ -98,6 +98,16 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Fork a thread from a completed exchange into a new thread.
+    Fork {
+        source: String,
+        thread: String,
+        #[arg(long)]
+        worker: Option<String>,
+        /// Use this completed source run as the fork point.
+        #[arg(long)]
+        at: Option<String>,
+    },
     /// Start a turn. Supply --id for safe retries.
     Chat {
         #[arg(long, default_value = "main")]
@@ -214,6 +224,10 @@ impl Client {
     }
     pub async fn threads(&self) -> Result<Value> {
         self.request("threads", None).await
+    }
+    pub async fn fork(&self, fork: Fork) -> Result<Value> {
+        self.request("threads/fork", Some(serde_json::to_value(fork)?))
+            .await
     }
     pub async fn workers(&self) -> Result<Value> {
         self.request("workers", None).await
@@ -407,6 +421,21 @@ pub async fn run(action: Action) -> Result<()> {
                 .await?
         }
         Action::Threads => client()?.threads().await?,
+        Action::Fork {
+            source,
+            thread,
+            worker,
+            at,
+        } => {
+            client()?
+                .fork(Fork {
+                    source,
+                    thread,
+                    worker,
+                    at,
+                })
+                .await?
+        }
         Action::Goals { thread, before } => {
             ensure!(valid(&thread), "invalid thread");
             let mut path = format!("threads/{thread}/goals");
