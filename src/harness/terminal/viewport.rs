@@ -74,7 +74,9 @@ pub(super) struct Panel {
     worker: String,
     frame: browser::Viewport,
     pixels: Pixels,
-    notice: Option<String>,
+    notice: Option<(String, Color)>,
+    captured: tokio::time::Instant,
+    scroll_ready: bool,
 }
 
 impl Panel {
@@ -91,13 +93,101 @@ impl Panel {
             frame,
             pixels,
             notice: None,
+            captured: tokio::time::Instant::now(),
+            scroll_ready: true,
         })
     }
 
     pub async fn refresh(&mut self, client: &Client, thread: &str) {
         match Self::open(client, thread, &self.worker, &self.frame.session).await {
             Ok(fresh) => *self = fresh,
-            Err(error) => self.notice = Some(clean(&error.to_string())),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn fail(&mut self, error: anyhow::Error) {
+        self.scroll_ready = false;
+        self.notice = Some((clean(&error.to_string()), RED));
+    }
+
+    async fn wait_for_capture(&self, interval: Duration) {
+        tokio::time::sleep_until(self.captured + interval).await;
+    }
+
+    pub async fn change_control(
+        &mut self,
+        client: &Client,
+        thread: &str,
+        action: browser::ControlCommand,
+    ) {
+        let control = browser::Control {
+            action,
+            thread: thread.into(),
+            session: self.frame.session.clone(),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.browser(&self.worker, control),
+        )
+        .await;
+        match result {
+            Ok(Ok(_)) => {
+                self.scroll_ready = false;
+                self.wait_for_capture(Duration::from_millis(500)).await;
+                self.refresh(client, thread).await;
+            }
+            Ok(Err(error)) => self.fail(error),
+            Err(_) => self.fail(anyhow::anyhow!(
+                "Browser control reply timed out. Refresh the viewport."
+            )),
+        }
+    }
+
+    pub async fn scroll(&mut self, client: &Client, thread: &str, direction: browser::Direction) {
+        if !self.scroll_ready {
+            self.notice = Some(("Press R to refresh before scrolling".into(), GOLD));
+            return;
+        }
+        if self.frame.controller != "operator" {
+            self.notice = Some(("Press T to take control before scrolling".into(), GOLD));
+            return;
+        }
+        self.scroll_ready = false;
+        self.wait_for_capture(Duration::from_millis(250)).await;
+        let request = browser::ScrollRequest {
+            thread: thread.into(),
+            session: self.frame.session.clone(),
+            epoch: self.frame.epoch,
+            sequence: self.frame.sequence,
+            direction,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            client.browser_scroll(&self.worker, request),
+        )
+        .await;
+        match result {
+            Ok(Ok(reply)) => {
+                let status = reply.movement.display();
+                if let Some(frame) = reply.viewport {
+                    match Pixels::read(&frame) {
+                        Ok(pixels) => {
+                            self.frame = frame;
+                            self.pixels = pixels;
+                            self.captured = tokio::time::Instant::now();
+                            self.scroll_ready = true;
+                            self.notice = Some((status, MINT));
+                        }
+                        Err(error) => self.fail(error.context(status)),
+                    }
+                } else {
+                    self.notice = Some((format!("{status} · Press R for a viewport"), GOLD));
+                }
+            }
+            Ok(Err(error)) => self.fail(error),
+            Err(_) => self.fail(anyhow::anyhow!(
+                "Scroll reply timed out. Refresh to inspect the page."
+            )),
         }
     }
 
@@ -137,12 +227,17 @@ impl Panel {
                 Line::from("Gateway disconnected · last captured frame").fg(RED),
                 line(content.height - 2),
             );
-        } else if let Some(error) = &self.notice {
-            f.render_widget(Line::from(error.as_str()).fg(RED), line(content.height - 2));
+        } else if let Some((notice, color)) = &self.notice {
+            f.render_widget(
+                Line::from(notice.as_str()).fg(*color),
+                line(content.height - 2),
+            );
         }
-        f.render_widget(
-            Line::from("r refresh · Esc close").fg(MUTED),
-            line(content.height - 1),
-        );
+        let controls = if content.width >= 62 {
+            "PgUp/PgDn scroll · T take · H hand back · R refresh · Esc close"
+        } else {
+            "Esc · PgUp/PgDn · T · H · R"
+        };
+        f.render_widget(Line::from(controls).fg(MUTED), line(content.height - 1));
     }
 }

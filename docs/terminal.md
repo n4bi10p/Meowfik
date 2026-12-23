@@ -374,6 +374,8 @@ The open response prints a session ID, controller epoch and snapshot ID. A retai
 
 Use `/browser frame SESSION` to see the retained page as a still. Press **R** to refresh or **Esc** to return to the conversation. During a pending approval, **Ctrl+G** opens the composer for the frame command. The capture leaves the review available when you return. Export a new JPEG with `meowfik browser frame SESSION --worker WORKER_ID --thread main --out page.jpg`. The output includes the file's SHA-256 digest and capture metadata.
 
+Inside the viewport, press **T** to take control, **Page Up** or **Page Down** to scroll the main document, and **H** to hand control back. Each scroll uses the current frame once and returns a fresh viewport. Movement advances the review epoch and retires older browser approvals. Use **R** if the frame expires or the scroll result needs inspection. From the CLI, take control, capture a frame, then use its values in `meowfik browser scroll SESSION --worker WORKER_ID --thread main --epoch EPOCH --sequence SEQUENCE --direction down`.
+
 After taking control, use the new epoch and snapshot from the response to request one click. Review it using the usual approval controls. The button is matched by its exact accessible name, and the requested heading must become visible after the click.
 
 ```text

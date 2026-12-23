@@ -92,29 +92,27 @@ async function main() {
     if (page.url() !== url) throw new Error('Unexpected browser document')
     let document = randomUUID()
     let observation = await observe(page, document)
+    let viewportSession
     write({ observation: { ...observation, outcome: 'snapshot', url: page.url() } })
     while (retain) {
       const command = await nextCommand()
       if (!command) break
       if (page.url() !== expectedDocument) throw new Error('The approved document changed')
-      if (command.method !== 'frame') observation = await observe(page, document)
+      if (command.method !== 'frame' && command.method !== 'scroll') observation = await observe(page, document)
       let reply
       switch (command.method) {
         case 'snapshot':
           reply = { ...observation, outcome: 'snapshot' }
           break
         case 'frame': {
-          const viewport = page.viewportSize()
-          reply = { snapshot: observation.snapshot, text: '', outcome: 'snapshot' }
-          if (viewport && viewport.width <= 1280 && viewport.height <= 720) {
-            for (const quality of [55, 30, 12]) {
-              const jpeg = await page.screenshot({ type: 'jpeg', quality, scale: 'css', caret: 'initial', timeout: 1400 }).catch(() => null)
-              if (!jpeg) break
-              if (jpeg.length > 160 * 1024) continue
-              reply.frame = { width: viewport.width, height: viewport.height, jpeg: jpeg.toString('base64') }
-              break
-            }
-          }
+          viewportSession ??= await context.newCDPSession(page).catch(() => null)
+          reply = { snapshot: observation.snapshot, text: '', outcome: 'snapshot', ...await captureViewport(page, viewportSession) }
+          break
+        }
+        case 'scroll': {
+          const movement = await scrollDocument(viewportSession, expectedDocument, command.before, command.direction)
+          reply = { snapshot: observation.snapshot, text: '', outcome: 'snapshot', movement,
+            ...await captureViewport(page, viewportSession) }
           break
         }
         case 'click':
@@ -146,6 +144,61 @@ async function main() {
     input.close()
     await browser.close()
   }
+}
+
+async function layoutPosition(session) {
+  if (!session) return null
+  const { cssLayoutViewport } = await session.send('Page.getLayoutMetrics').catch(() => ({}))
+  const y = Math.round(cssLayoutViewport?.pageY)
+  const height = cssLayoutViewport?.clientHeight
+  if (!Number.isSafeInteger(y) || y < 0 || !Number.isSafeInteger(height) || height < 1 || height > 720) return null
+  return { y, height }
+}
+
+async function captureViewport(page, session) {
+  const viewport = page.viewportSize()
+  if (!viewport || viewport.width > 1280 || viewport.height > 720) return {}
+  const before = await layoutPosition(session)
+  for (const quality of [55, 30, 12]) {
+    const jpeg = await page.screenshot({ type: 'jpeg', quality, scale: 'css', caret: 'initial', timeout: 1100 }).catch(() => null)
+    if (!jpeg) return {}
+    if (jpeg.length > 160 * 1024) continue
+    const after = await layoutPosition(session)
+    const result = { frame: { width: viewport.width, height: viewport.height, jpeg: jpeg.toString('base64') } }
+    if (before && before.y === after?.y && before.height === after.height) result.scroll_y = after.y
+    return result
+  }
+  return {}
+}
+
+async function scrollDocument(session, documentUrl, expectedY, direction) {
+  if (direction !== 'up' && direction !== 'down') throw new Error('Invalid scroll direction')
+  const current = await layoutPosition(session)
+  if (!current || current.y !== expectedY) return { outcome: 'stale', before: current?.y }
+  const before = current.y
+  const delta = Math.max(1, Math.floor(current.height * 3 / 4)) * (direction === 'up' ? -1 : 1)
+  try {
+    const { frameTree } = await session.send('Page.getFrameTree')
+    const { executionContextId } = await session.send('Page.createIsolatedWorld', {
+      frameId: frameTree.frame.id, worldName: 'meowfik-scroll',
+    })
+    // The isolated world uses native DOM methods rather than page-defined functions.
+    const dispatched = await session.send('Runtime.evaluate', {
+      contextId: executionContextId,
+      expression: `(() => { const root = document.scrollingElement;
+        if (!root || document.URL !== ${JSON.stringify(documentUrl)} || Math.round(root.scrollTop) !== ${before}) return false;
+        root.scrollBy({ top: ${delta}, behavior: 'instant' }); return true; })()`,
+      returnByValue: true, timeout: 1200,
+    })
+    if (dispatched.result.value === false && !dispatched.exceptionDetails) return { outcome: 'stale', before }
+    if (dispatched.result.value !== true || dispatched.exceptionDetails) return { outcome: 'unverified', before }
+  } catch {
+    return { outcome: 'unverified', before }
+  }
+  const after = (await layoutPosition(session))?.y
+  const change = (after - before) * Math.sign(delta)
+  const outcome = change === 0 ? 'unchanged' : change > 0 ? 'moved' : 'unverified'
+  return { outcome, before, after }
 }
 
 async function checkLink(page, source, document, before, action) {

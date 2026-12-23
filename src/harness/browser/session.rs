@@ -11,6 +11,7 @@ const LIFETIME: Duration = Duration::from_secs(900);
 pub enum ControlCommand {
     Snapshot,
     Frame,
+    Scroll,
     Take,
     Handback,
     Close,
@@ -80,6 +81,11 @@ pub enum SessionCommand {
         action: Link,
         agent: bool,
     },
+    Scroll {
+        epoch: u32,
+        sequence: u32,
+        direction: Direction,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -118,6 +124,14 @@ pub struct LiveSession {
     documents: u32,
     frames: u32,
     last_frame: Option<Instant>,
+    anchor: Option<FrameAnchor>,
+}
+
+struct FrameAnchor {
+    sequence: u32,
+    epoch: u32,
+    captured: Instant,
+    y: u32,
 }
 
 impl LiveSession {
@@ -146,6 +160,7 @@ impl LiveSession {
             documents: 1,
             frames: 0,
             last_frame: None,
+            anchor: None,
         };
         let reply = session.state(observation)?;
         Ok((session, reply))
@@ -205,25 +220,93 @@ impl LiveSession {
         }
     }
 
-    async fn viewport(&mut self) -> Result<String> {
+    fn reserve_viewport(&mut self, interval: Duration) -> Result<()> {
         ensure!(
             self.last_frame
-                .is_none_or(|time| time.elapsed() >= Duration::from_millis(500)),
+                .is_none_or(|time| time.elapsed() >= interval),
             "browser viewport captured recently; refresh in a moment"
         );
         self.last_frame = Some(Instant::now());
-        let capture = self.page.frame().await?;
-        self.frames += 1;
-        self.active_at = Instant::now();
+        self.anchor = None;
+        Ok(())
+    }
+
+    fn finish_viewport(&mut self, observation: PageObservation) -> Result<Option<Viewport>> {
+        let Some(capture) = observation.frame else {
+            return Ok(None);
+        };
+        let sequence = self
+            .frames
+            .checked_add(1)
+            .context("browser viewport sequence exhausted")?;
         let frame = Viewport::from_capture(
             capture,
             &self.id,
             &self.source,
             self.epoch,
             self.controller(),
-            self.frames,
+            sequence,
         )?;
+        self.frames = sequence;
+        self.anchor = observation.scroll_y.map(|y| FrameAnchor {
+            sequence,
+            epoch: self.epoch,
+            captured: Instant::now(),
+            y,
+        });
+        Ok(Some(frame))
+    }
+
+    async fn viewport(&mut self) -> Result<String> {
+        self.reserve_viewport(Duration::from_millis(500))?;
+        let observation = self.page.frame().await?;
+        let frame = self
+            .finish_viewport(observation)?
+            .context("Chromium could not capture a bounded browser viewport")?;
+        self.active_at = Instant::now();
         Ok(serde_json::to_string(&frame)?)
+    }
+
+    async fn scroll(
+        &mut self,
+        device: &str,
+        epoch: u32,
+        sequence: u32,
+        direction: Direction,
+    ) -> Result<String> {
+        self.check_controller(device, epoch, false)?;
+        let y = self
+            .anchor
+            .as_ref()
+            .filter(|anchor| {
+                anchor.epoch == epoch
+                    && anchor.sequence == sequence
+                    && anchor.captured.elapsed() <= Duration::from_secs(60)
+            })
+            .context("capture a fresh viewport before scrolling")?
+            .y;
+        self.reserve_viewport(Duration::from_millis(250))?;
+        let mut observation = self.page.scroll(y, direction).await?;
+        let movement = observation
+            .movement
+            .take()
+            .context("missing browser scroll evidence")?;
+        movement.check(direction)?;
+        if movement.changes_epoch() {
+            self.epoch = self
+                .epoch
+                .checked_add(1)
+                .context("browser epoch exhausted")?;
+        }
+        let viewport = self.finish_viewport(observation)?;
+        self.active_at = Instant::now();
+        Ok(serde_json::to_string(&ScrollReply {
+            session: self.id.clone(),
+            epoch: self.epoch,
+            sequence,
+            movement,
+            viewport,
+        })?)
     }
 
     fn link_destination(&self, action: &Link) -> Result<reqwest::Url> {
@@ -247,8 +330,17 @@ impl LiveSession {
         command: SessionCommand,
     ) -> Result<String> {
         let observation = match command {
+            SessionCommand::Scroll {
+                epoch,
+                sequence,
+                direction,
+            } => return self.scroll(device, epoch, sequence, direction).await,
             SessionCommand::Control { action } => {
                 self.operator_access(device)?;
+                ensure!(
+                    !matches!(action, ControlCommand::Scroll),
+                    "use a scroll request with a controller epoch and frame sequence"
+                );
                 if matches!(action, ControlCommand::Frame) {
                     return self.viewport().await;
                 }
@@ -257,10 +349,12 @@ impl LiveSession {
                     ControlCommand::Take if self.owner.is_none() => {
                         self.owner = Some(device.to_owned());
                         self.epoch += 1;
+                        self.anchor = None;
                     }
                     ControlCommand::Handback if self.owner.is_some() => {
                         self.owner = None;
                         self.epoch += 1;
+                        self.anchor = None;
                     }
                     ControlCommand::Close => bail!("use the browser close operation"),
                     _ => {}
@@ -296,6 +390,7 @@ impl LiveSession {
                     self.attempted.len() < 64 && self.attempted.insert(operation.into()),
                     "browser input already dispatched or page input limit reached"
                 );
+                self.anchor = None;
                 self.page.observe(Some(action)).await?
             }
             SessionCommand::CheckLink {
@@ -318,6 +413,7 @@ impl LiveSession {
                     self.attempted.len() < 64 && self.attempted.insert(operation.into()),
                     "browser input already dispatched or page input limit reached"
                 );
+                self.anchor = None;
                 let observation = self.page.follow_link(action).await?;
                 if observation.outcome == Outcome::Verified {
                     self.source = destination.to_string();
@@ -350,6 +446,10 @@ pub async fn control(worker: &gateway::Worker, device: &str, request: Control) -
         worker.browser_sessions,
         "retained browser sessions are unavailable on the selected worker"
     );
+    ensure!(
+        !matches!(request.action, ControlCommand::Scroll),
+        "use the browser scroll endpoint for frame-bound input"
+    );
     let frame = matches!(request.action, ControlCommand::Frame);
     ensure!(
         !frame || worker.browser_frames,
@@ -375,6 +475,36 @@ pub async fn control(worker: &gateway::Worker, device: &str, request: Control) -
         return Ok(serde_json::to_value(viewport)?);
     }
     Ok(serde_json::from_str(&raw)?)
+}
+
+pub async fn scroll(
+    worker: &gateway::Worker,
+    device: &str,
+    request: ScrollRequest,
+) -> Result<ScrollReply> {
+    request.check()?;
+    ensure!(
+        worker.browser_scroll,
+        "viewport scrolling is unavailable on the selected worker"
+    );
+    let op = session_op(
+        &request.thread,
+        device,
+        &request.session,
+        SessionCommand::Scroll {
+            epoch: request.epoch,
+            sequence: request.sequence,
+            direction: request.direction,
+        },
+    )?;
+    let raw = worker.call(op).await?;
+    ensure!(
+        raw.len() <= frame::MAX_WIRE_BYTES as usize,
+        "oversized browser scroll reply"
+    );
+    let reply: ScrollReply = serde_json::from_str(&raw)?;
+    reply.check(&request)?;
+    Ok(reply)
 }
 
 pub async fn advisor_snapshot(

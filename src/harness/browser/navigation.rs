@@ -125,7 +125,11 @@ pub(super) struct PageObservation {
     #[serde(default)]
     pub resources: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    frame: Option<frame::Capture>,
+    pub frame: Option<frame::Capture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movement: Option<scroll::Movement>,
 }
 
 type Reply = oneshot::Sender<Result<PageObservation>>;
@@ -135,6 +139,7 @@ type Reply = oneshot::Sender<Result<PageObservation>>;
 enum PageInput {
     Snapshot,
     Frame,
+    Scroll { before: u32, direction: Direction },
     Click { action: Click },
     CheckLink { action: Link },
     FollowLink { action: Link },
@@ -157,11 +162,18 @@ impl Drop for Page {
 }
 
 impl Page {
-    pub async fn frame(&self) -> Result<frame::Capture> {
-        self.command(PageInput::Frame)
-            .await?
-            .frame
-            .context("Chromium could not capture a bounded browser viewport")
+    pub async fn frame(&self) -> Result<PageObservation> {
+        self.command(PageInput::Frame).await
+    }
+
+    pub async fn scroll(&self, before: u32, direction: Direction) -> Result<PageObservation> {
+        match self.command(PageInput::Scroll { before, direction }).await {
+            Ok(observation) => Ok(observation),
+            Err(error) => {
+                self.task.abort();
+                Err(error.context("scroll outcome unknown; reopen the retained page"))
+            }
+        }
     }
 
     pub async fn observe(&self, action: Option<Click>) -> Result<PageObservation> {
@@ -397,6 +409,7 @@ impl Browser {
             let mut pending = Some(ready);
             let mut approved_link = None;
             let mut expecting_frame = false;
+            let mut expecting_movement = false;
             let result: Result<()> = async {
                 send_frame(&mut stdin, &json!({"url":site.url.as_str(),"retain":retain})).await?;
                 let mut previous = 0;
@@ -425,9 +438,11 @@ impl Browser {
                                 Message::Observation { mut observation } => {
                                     ensure!(site.document && observation.text.len() <= 8192 && observation.snapshot.len() == 64
                                         && observation.snapshot.bytes().all(|b| b.is_ascii_hexdigit())
-                                        && (expecting_frame || observation.frame.is_none())
+                                        && (expecting_frame || (observation.frame.is_none() && observation.scroll_y.is_none()))
+                                        && expecting_movement == observation.movement.is_some()
                                         && observation.url.as_deref() == Some(site.url.as_str()), "invalid browser observation");
                                     expecting_frame = false;
+                                    expecting_movement = false;
                                     approved_link = None;
                                     observation.resources = site.served;
                                     observation.text = clean(&observation.text);
@@ -449,7 +464,8 @@ impl Browser {
                             if let PageInput::FollowLink { action } = &command.command {
                                 approved_link = Some(action.url.clone());
                             }
-                            expecting_frame = matches!(command.command, PageInput::Frame);
+                            expecting_movement = matches!(command.command, PageInput::Scroll { .. });
+                            expecting_frame = expecting_movement || matches!(command.command, PageInput::Frame);
                             pending = Some(command.reply);
                             send_frame(&mut stdin, &json!({"command":command.command})).await?;
                         }
@@ -553,7 +569,7 @@ mod tests {
         let cross_origin = std::net::TcpListener::bind("127.0.0.1:0")?;
         cross_origin.set_nonblocking(true)?;
         let html = format!(
-            r#"<!doctype html><html lang="en"><body style="background:#1c74cf">
+            r#"<!doctype html><html lang="en"><body style="background:#1c74cf;min-height:2200px">
 <h1 id="title">Before script</h1><button id="release">Show Linux</button><script src="/page.js" defer></script>
 <a id="next" href="/next">Continue to releases</a>
 <iframe src="/blocked"></iframe><img src="http://{}/blocked">
@@ -620,6 +636,10 @@ document.getElementById('release').onclick = () => {
         let (page, initial) = browser
             .start_page(Site::new(url.clone(), http()?), true)
             .await?;
+        assert_eq!(page.frame().await?.scroll_y, Some(0));
+        let drift = page.scroll(99, Direction::Down).await?;
+        assert_eq!(serde_json::to_value(drift.movement)?["outcome"], "stale");
+        assert_eq!(drift.scroll_y, Some(0));
         let before = initial.snapshot.clone();
         let (mut session, _) = LiveSession::attach(page, initial, url.as_str(), "fixture-thread")?;
         assert!(session.in_scope(&session.id, "fixture-thread"));
@@ -666,6 +686,24 @@ document.getElementById('release').onclick = () => {
         assert_eq!(initial_frame.epoch, 1);
         assert_eq!(initial_frame.sequence, 1);
         assert_eq!(initial_frame.controller, "agent");
+        let mut scroll = ScrollRequest {
+            thread: "fixture-thread".into(),
+            session: session.id.clone(),
+            epoch: 1,
+            sequence: 1,
+            direction: Direction::Down,
+        };
+        let scroll_command = |request: &ScrollRequest| SessionCommand::Scroll {
+            epoch: request.epoch,
+            sequence: request.sequence,
+            direction: request.direction,
+        };
+        assert!(
+            session
+                .command("operator-a", "no-lease", scroll_command(&scroll))
+                .await
+                .is_err()
+        );
         let click = Click {
             snapshot: before.clone(),
             button: "Show Linux".into(),
@@ -765,13 +803,82 @@ document.getElementById('release').onclick = () => {
         assert_eq!(changed_frame.sequence, 2);
         assert_eq!(changed_frame.controller, "operator");
         assert_ne!(initial_frame.sha256, changed_frame.sha256);
+        scroll.epoch = 2;
+        scroll.sequence = changed_frame.sequence;
+        assert!(
+            session
+                .command("operator-a", "other-owner", scroll_command(&scroll))
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .command(
+                    "operator-b",
+                    "old-frame",
+                    SessionCommand::Scroll {
+                        epoch: 2,
+                        sequence: initial_frame.sequence,
+                        direction: Direction::Down,
+                    }
+                )
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let down: ScrollReply = serde_json::from_str(
+            &session
+                .command("operator-b", "down", scroll_command(&scroll))
+                .await?,
+        )?;
+        down.check(&scroll)?;
+        assert!(down.movement.display().contains("from 0 to 540 px"));
+        assert_eq!(down.epoch, 3);
+        assert!(
+            session
+                .command("operator-b", "replayed-frame", scroll_command(&scroll))
+                .await
+                .is_err()
+        );
+        scroll.sequence = down
+            .viewport
+            .context("missing viewport after scroll")?
+            .sequence;
+        scroll.direction = Direction::Up;
+        scroll.epoch = down.epoch;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let up: ScrollReply = serde_json::from_str(
+            &session
+                .command("operator-b", "up", scroll_command(&scroll))
+                .await?,
+        )?;
+        up.check(&scroll)?;
+        assert!(up.movement.display().contains("from 540 to 0 px"));
+        assert_eq!(up.epoch, 4);
+        scroll.sequence = up
+            .viewport
+            .context("missing viewport after scroll")?
+            .sequence;
+        scroll.epoch = up.epoch;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let boundary: ScrollReply = serde_json::from_str(
+            &session
+                .command("operator-b", "top-boundary", scroll_command(&scroll))
+                .await?,
+        )?;
+        boundary.check(&scroll)?;
+        assert_eq!(boundary.epoch, up.epoch);
+        assert_eq!(
+            boundary.movement.display(),
+            "Page stayed at the same position"
+        );
         assert!(
             session
                 .command(
                     "operator-b",
                     "click-once",
                     SessionCommand::Click {
-                        epoch: 2,
+                        epoch: boundary.epoch,
                         action: click.clone(),
                         agent: false
                     }
@@ -784,7 +891,7 @@ document.getElementById('release').onclick = () => {
                 "operator-b",
                 "stale-snapshot",
                 SessionCommand::Click {
-                    epoch: 2,
+                    epoch: boundary.epoch,
                     action: click,
                     agent: false,
                 },
@@ -805,7 +912,8 @@ document.getElementById('release').onclick = () => {
             .command("operator-a", "inspect", SessionCommand::AdvisorSnapshot)
             .await?;
         let retained: Value = serde_json::from_str(&retained)?;
-        assert_eq!(retained["epoch"], 3);
+        let agent_epoch = boundary.epoch + 1;
+        assert_eq!(retained["epoch"], agent_epoch);
         assert!(
             retained["observation"]["text"]
                 .as_str()
@@ -826,7 +934,7 @@ document.getElementById('release').onclick = () => {
                 "operator-a",
                 "wrong-destination",
                 SessionCommand::FollowLink {
-                    epoch: 3,
+                    epoch: agent_epoch,
                     action: wrong_destination,
                     agent: true,
                 },
@@ -841,7 +949,7 @@ document.getElementById('release').onclick = () => {
                 "operator-a",
                 "check-link",
                 SessionCommand::CheckLink {
-                    epoch: 3,
+                    epoch: agent_epoch,
                     action: link.clone(),
                     agent: true,
                 },
@@ -857,14 +965,14 @@ document.getElementById('release').onclick = () => {
                 "operator-a",
                 "approved-link",
                 SessionCommand::FollowLink {
-                    epoch: 3,
+                    epoch: agent_epoch,
                     action: link.clone(),
                     agent: true,
                 },
             )
             .await?;
         let followed: Value = serde_json::from_str(&followed)?;
-        assert_eq!(followed["epoch"], 4);
+        assert_eq!(followed["epoch"], agent_epoch + 1);
         assert_eq!(followed["source"], link.url);
         assert_eq!(followed["observation"]["outcome"], "verified");
         assert!(
@@ -880,7 +988,7 @@ document.getElementById('release').onclick = () => {
                     "operator-a",
                     "approved-link",
                     SessionCommand::FollowLink {
-                        epoch: 3,
+                        epoch: agent_epoch,
                         action: link,
                         agent: true,
                     }

@@ -624,6 +624,7 @@ impl Db {
         thread: &str,
         session: &str,
         before: Option<u64>,
+        reason: &str,
     ) -> Result<()> {
         self.write(|db| {
             let mut query = db.prepare(
@@ -635,7 +636,7 @@ impl Db {
             let runs = query.query_map(params![thread,session,before], |row| row.get::<_,String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for run in runs {
-                transition(db,&run,"cancelled",json!({"reason":"browser control changed or page closed","session":session}))?;
+                transition(db,&run,"cancelled",json!({"reason":reason,"session":session}))?;
             }
             Ok(())
         })

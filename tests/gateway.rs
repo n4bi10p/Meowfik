@@ -2111,7 +2111,7 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     let bearer = std::fs::read_to_string(token).unwrap();
     let connect = || async {
         let mut request = format!(
-            "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true"
+            "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true&browser_scroll=true"
         )
         .into_client_request()
         .unwrap();
@@ -2198,6 +2198,14 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
         .await
         .unwrap();
     assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied_scroll = reqwest::Client::new()
+        .post(format!("{url}/v1/browser/{worker}/scroll"))
+        .bearer_auth(viewer_key.trim())
+        .json(&json!({"thread":"work","session":session,"epoch":1,"sequence":1,"direction":"down"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_scroll.status(), reqwest::StatusCode::FORBIDDEN);
     // The fake worker's 16×16 blue JPEG exercises the operator transport and file export.
     let jpeg = concat!(
         "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACAQEBAQEBQUFBQUF",
@@ -2269,6 +2277,40 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     .await;
     assert_eq!(takeover.await.unwrap()["epoch"], 2);
     finished(run, "cancelled");
+    let mut scroll = cli();
+    scroll.env("MEOWFIK_TOKEN_FILE", &operator_token).args([
+        "browser",
+        "scroll",
+        session,
+        "--thread",
+        "work",
+        "--worker",
+        &worker,
+        "--epoch",
+        "2",
+        "--sequence",
+        "3",
+        "--direction",
+        "down",
+    ]);
+    let scroll = tokio::task::spawn_blocking(move || output(&mut scroll));
+    let scrolled = receive(&mut wire).await;
+    assert_eq!(scrolled["op"]["session"], session);
+    assert_eq!(scrolled["op"]["device"], operator["device"]);
+    assert_eq!(scrolled["op"]["thread"], "work");
+    assert_eq!(
+        scrolled["op"]["command"],
+        json!({"method":"scroll","epoch":2,"sequence":3,"direction":"down"})
+    );
+    reply(
+        &mut wire,
+        &scrolled,
+        json!({"session":session,"epoch":2,"sequence":3,
+        "movement":{"outcome":"unchanged","before":0,"after":0},"viewport":null})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(scroll.await.unwrap()["movement"]["outcome"], "unchanged");
     assert!(
         !cli()
             .args(["approve", &stale])

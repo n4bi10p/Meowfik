@@ -1,12 +1,14 @@
 use super::*;
 mod frame;
 mod navigation;
+mod scroll;
 mod session;
 pub use frame::Viewport;
 pub use navigation::{Open, open_page};
+pub use scroll::{Direction, ScrollReply, ScrollRequest};
 pub use session::{
     Control, ControlCommand, LiveSession, SessionCommand, State, advisor_snapshot, click_page,
-    control, follow_link, open_session,
+    control, follow_link, open_session, scroll,
 };
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, process::Stdio, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

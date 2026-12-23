@@ -26,6 +26,7 @@ SQLite tables on the board should include devices, worker registrations, workspa
 | WS /v1/control | Operator and read-only client RPC with per-method authorization |
 | WS /v1/worker | Outbound worker connection. Registration, heartbeat, bounded dispatch, progress, cancel and reconciliation |
 | POST /v1/browser/{worker}/control | Operator-only control of a retained page. Match the thread and session ID on the worker. Takeover advances the controller epoch and invalidates older click approvals. The `frame` action returns a bounded JPEG with capture time, sequence and controller metadata. |
+| POST /v1/browser/{worker}/scroll | Active operator control of the root viewport. Bind one scroll direction to the current epoch and most recent unused frame sequence. Return observed offsets, the current epoch and a bounded frame when capture succeeds. |
 | WS /v1/browser/stream | Planned binary preview with a tab-bound subscription, bounded frame window and viewer acknowledgments. Control stays on the authenticated command channel. |
 | browser.open, browser.snapshot, browser.click, browser.pause, browser.take_over, browser.resume | Operator actions on the control connection. Scope by worker, project, session, tab and current controller epoch. See [browser evidence](browser.md). |
 | memory.inspect, memory.confirm, memory.correct, memory.forget, goals.revise, schedules.enable | Require an authorized owner, explicit scope and expected version for changes. A worker or model cannot impersonate the owner. See [private profile](memory.md). |

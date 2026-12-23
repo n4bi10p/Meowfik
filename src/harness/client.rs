@@ -169,7 +169,7 @@ pub enum Action {
     Cancel {
         run: String,
     },
-    /// Inspect, capture, take control of, return, or close a retained browser page.
+    /// Inspect, capture, scroll, take control of, return, or close a retained browser page.
     Browser {
         #[arg(value_enum)]
         action: browser::ControlCommand,
@@ -181,6 +181,14 @@ pub enum Action {
         /// Save a frame as a new private JPEG file.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Controller epoch from the current viewport.
+        #[arg(long, required_if_eq("action", "scroll"))]
+        epoch: Option<u32>,
+        /// Sequence number from the current viewport.
+        #[arg(long, required_if_eq("action", "scroll"))]
+        sequence: Option<u32>,
+        #[arg(long, value_enum, required_if_eq("action", "scroll"))]
+        direction: Option<browser::Direction>,
     },
     /// Run the Agent Client Protocol v1 bridge on stdin and stdout.
     Acp {
@@ -426,6 +434,23 @@ impl Client {
         viewport.check(session)?;
         Ok(viewport)
     }
+    pub async fn browser_scroll(
+        &self,
+        worker: &str,
+        request: browser::ScrollRequest,
+    ) -> Result<browser::ScrollReply> {
+        ensure!(valid(worker), "invalid browser worker ID");
+        request.check()?;
+        let response = self
+            .request(
+                &format!("browser/{worker}/scroll"),
+                Some(serde_json::to_value(&request)?),
+            )
+            .await?;
+        let reply: browser::ScrollReply = serde_json::from_value(response)?;
+        reply.check(&request)?;
+        Ok(reply)
+    }
     pub async fn session(&self) -> Result<Value> {
         self.request("session", None).await
     }
@@ -663,8 +688,30 @@ pub async fn run(action: Action) -> Result<()> {
             worker,
             thread,
             out,
+            epoch,
+            sequence,
+            direction,
         } => {
-            if matches!(action, browser::ControlCommand::Frame) {
+            if matches!(action, browser::ControlCommand::Scroll) {
+                ensure!(
+                    out.is_none(),
+                    "use browser frame --out to export a viewport"
+                );
+                let request = browser::ScrollRequest {
+                    thread,
+                    session,
+                    epoch: epoch.context("use --epoch from the current viewport")?,
+                    sequence: sequence.context("use --sequence from the current viewport")?,
+                    direction: direction.context("use --direction up or down")?,
+                };
+                let result = client()?.browser_scroll(&worker, request).await?;
+                json!({"session":result.session,"epoch":result.epoch,"sequence":result.sequence,
+                    "movement":result.movement,"next_sequence":result.viewport.as_ref().map(|frame| frame.sequence)})
+            } else if matches!(action, browser::ControlCommand::Frame) {
+                ensure!(
+                    epoch.is_none() && sequence.is_none() && direction.is_none(),
+                    "scroll options belong to browser scroll"
+                );
                 let path =
                     out.context("use --out to name a new JPEG file for the browser frame")?;
                 client()?
@@ -673,6 +720,10 @@ pub async fn run(action: Action) -> Result<()> {
                     .export(&path)?
             } else {
                 ensure!(out.is_none(), "--out is only available for browser frame");
+                ensure!(
+                    epoch.is_none() && sequence.is_none() && direction.is_none(),
+                    "scroll options belong to browser scroll"
+                );
                 client()?
                     .browser(
                         &worker,

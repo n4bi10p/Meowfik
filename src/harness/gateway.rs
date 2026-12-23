@@ -34,6 +34,7 @@ pub struct Worker {
     pub browser_sessions: bool,
     pub browser_links: bool,
     pub browser_frames: bool,
+    pub browser_scroll: bool,
     pub worktrees: bool,
     pub delegation_parent: bool,
     workspace: Option<String>,
@@ -273,6 +274,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/inbox/{id}/read", post(read_notice))
         .route("/v1/turns", post(start))
         .route("/v1/browser/{worker}/control", post(browser_control))
+        .route("/v1/browser/{worker}/scroll", post(browser_scroll))
         .route("/v1/decisions/{action}/{id}", post(decision))
         .route("/v1/runs/{run}/reconcile", post(reconcile))
         .route("/v1/acp/sessions", post(acp_new))
@@ -484,7 +486,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"browser_scroll":w.browser_scroll,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -634,17 +636,27 @@ async fn browser_control(
         .map_err(bad)?;
     match action {
         browser::ControlCommand::Close => {
-            s.db.invalidate_browser_approvals(&thread, &session, None)
-                .map_err(bad)?
+            s.db.invalidate_browser_approvals(
+                &thread,
+                &session,
+                None,
+                "browser control changed or page closed",
+            )
+            .map_err(bad)?
         }
         browser::ControlCommand::Take | browser::ControlCommand::Handback => {
             let epoch = state["epoch"]
                 .as_u64()
                 .ok_or((StatusCode::BAD_GATEWAY, "invalid browser controller".into()))?;
-            s.db.invalidate_browser_approvals(&thread, &session, Some(epoch))
-                .map_err(bad)?;
+            s.db.invalidate_browser_approvals(
+                &thread,
+                &session,
+                Some(epoch),
+                "browser control changed or page closed",
+            )
+            .map_err(bad)?;
         }
-        browser::ControlCommand::Snapshot => {}
+        browser::ControlCommand::Snapshot | browser::ControlCommand::Scroll => {}
         browser::ControlCommand::Frame => {
             auth(&s.db, &h, &["operator"])?;
         }
@@ -652,6 +664,36 @@ async fn browser_control(
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(state),
+    ))
+}
+async fn browser_scroll(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(worker): Param<String>,
+    Json(request): Json<browser::ScrollRequest>,
+) -> Api<impl IntoResponse> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let worker = s
+        .find_worker(&worker)
+        .ok_or((StatusCode::CONFLICT, "browser worker is offline".into()))?;
+    let thread = request.thread.clone();
+    let previous = request.epoch;
+    let reply = browser::scroll(&worker, &user.id, request)
+        .await
+        .map_err(bad)?;
+    if reply.epoch != previous {
+        s.db.invalidate_browser_approvals(
+            &thread,
+            &reply.session,
+            Some(u64::from(reply.epoch)),
+            "browser viewport needs fresh review",
+        )
+        .map_err(bad)?;
+    }
+    auth(&s.db, &h, &["operator"])?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(reply),
     ))
 }
 async fn acp_new(
@@ -814,6 +856,8 @@ struct Grant {
     #[serde(default)]
     browser_frames: bool,
     #[serde(default)]
+    browser_scroll: bool,
+    #[serde(default)]
     worktrees: bool,
     #[serde(default)]
     delegation_parent: bool,
@@ -862,6 +906,10 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 browser_frames: grant.public_browser
                     && grant.browser_sessions
                     && grant.browser_frames,
+                browser_scroll: grant.public_browser
+                    && grant.browser_sessions
+                    && grant.browser_frames
+                    && grant.browser_scroll,
                 worktrees: grant.worktrees,
                 delegation_parent: grant.worktrees && grant.delegation_parent,
                 workspace: grant.workspace,
@@ -907,7 +955,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                     id:job.id,
                     reply,
                     cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}|Op::Navigate{..}|Op::BrowserOpen{..}|Op::BrowserSession{..})
-                        && !matches!(job.op, Op::BrowserSession {command:browser::SessionCommand::FollowLink{..},..}),
+                        && !matches!(job.op, Op::BrowserSession {command:browser::SessionCommand::FollowLink{..}|browser::SessionCommand::Scroll{..},..}),
                 });
             },
             msg = socket.recv() => {

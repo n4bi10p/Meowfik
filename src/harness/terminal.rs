@@ -325,6 +325,24 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                     (KeyCode::Char('r'), KeyModifiers::NONE) if !view.reconnecting => {
                         panel.refresh(&client, &thread).await
                     }
+                    (KeyCode::Char('t' | 'h'), KeyModifiers::NONE) if !view.reconnecting => {
+                        let action = if key.code == KeyCode::Char('t') {
+                            browser::ControlCommand::Take
+                        } else {
+                            browser::ControlCommand::Handback
+                        };
+                        panel.change_control(&client, &thread, action).await
+                    }
+                    (KeyCode::PageUp | KeyCode::PageDown, KeyModifiers::NONE)
+                        if !view.reconnecting =>
+                    {
+                        let direction = if key.code == KeyCode::PageUp {
+                            browser::Direction::Up
+                        } else {
+                            browser::Direction::Down
+                        };
+                        panel.scroll(&client, &thread, direction).await
+                    }
                     _ => {}
                 }
                 continue;

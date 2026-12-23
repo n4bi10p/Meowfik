@@ -55,6 +55,8 @@ The terminal supports accessibility text, reviewed buttons and reviewed public l
 
 Operator credentials, the worker and thread scope, and any active controller lease govern access. A frame preserves the current epoch and pending approvals. The gateway forwards the response with `Cache-Control: no-store`. Frame bytes stay outside chat history, model tools and the approval journal. The Chromium fixture verifies that the pixels change after a reviewed click and that a different operator is denied during exclusive control.
 
+Viewport scrolling requires the active operator and a fresh, unused frame at the current epoch. Chromium compares the document position before input, scrolls the root document by three quarters of the viewport and reports the observed position afterward. Movement or an uncertain result advances the epoch and retires older browser approvals. A confirmed boundary retains the epoch. The worker's bounded helper keeps browser debugging methods internal. [Chromium layout metrics](https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-getLayoutMetrics) · [DOM scrolling](https://developer.mozilla.org/en-US/docs/Web/API/Element/scrollBy).
+
 Viewport video, free-form input and private sign-in remain open.
 
 ## The interaction loop
