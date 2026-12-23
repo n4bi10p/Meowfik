@@ -8,35 +8,65 @@ async function observe(page, document, timeout = 1200) {
   return { snapshot, text: text || '(No visible accessible content)' }
 }
 
-async function clickButton(page, url, document, before, action) {
-  if (before.snapshot !== action.snapshot) return { ...before, outcome: 'stale' }
-  const target = page.getByRole('button', { name: action.button, exact: true })
+const visible = locator => locator.filter({ visible: true })
+
+async function findButton(page, action) {
+  let scope = page
+  if (action.row !== undefined) {
+    const name = { name: action.row, exact: true }
+    const cell = page.getByRole('cell', name).or(page.getByRole('rowheader', name))
+      .or(page.getByRole('gridcell', name))
+    scope = visible(page.getByRole('row').filter({ has: visible(cell) }))
+    if (await scope.count() !== 1) return null
+  }
+  const target = visible(scope.getByRole('button', { name: action.button, exact: true }))
+  return await target.count() === 1 ? target : null
+}
+
+async function inspectButton(page, before, action) {
+  if (before.snapshot !== action.snapshot) return { outcome: 'stale' }
   const heading = page.getByRole('heading', { name: action.heading, exact: true })
-  const anyVisible = async locator => (await locator.filter({ visible: true }).count()) > 0
-  if (await anyVisible(heading)) return { ...before, outcome: 'already_visible' }
-  if (await target.count() !== 1) return { ...before, outcome: 'not_actionable' }
+  if (await visible(heading).count()) return { outcome: 'already_visible' }
+  const target = await findButton(page, action)
+  return target ? { outcome: 'snapshot', heading, target } : { outcome: 'not_actionable' }
+}
+
+async function clickButton(page, url, document, before, action) {
+  const { outcome, heading, target } = await inspectButton(page, before, action)
+  if (!target) return { ...before, outcome }
+  let selected
   try {
-    await target.click({ trial: true, timeout: 1000 })
-  } catch {
-    return { ...before, outcome: 'not_actionable' }
+    try {
+      selected = await target.elementHandle({ timeout: 500 })
+      await selected.click({ trial: true, timeout: 1000 })
+    } catch {
+      return { ...before, outcome: 'not_actionable' }
+    }
+    const latest = await observe(page, document)
+    if (page.url() !== url || latest.snapshot !== before.snapshot || await visible(heading).count()) {
+      return { ...latest, outcome: 'stale' }
+    }
+    const current = await findButton(page, action)
+    const same = await current?.evaluate((node, expected) => node === expected, selected, { timeout: 500 })
+      .catch(() => false)
+    if (!same) return { ...latest, outcome: 'stale' }
+    try {
+      // Dispatch to the observed element so a re-render cannot substitute another match.
+      await selected.click({ timeout: 1200 })
+    } catch {
+      return { ...latest, outcome: 'unknown' }
+    }
+    try {
+      await heading.waitFor({ state: 'visible', timeout: 1200 })
+    } catch {
+      const observed = page.url() === url ? await observe(page, document).catch(() => null) : null
+      return { ...(observed || latest), outcome: 'unmet' }
+    }
+    if (page.url() !== url) return { ...latest, outcome: 'unmet' }
+    const after = await observe(page, document)
+    const verified = page.url() === url && after.snapshot !== before.snapshot && await heading.count() === 1 && await visible(heading).count() === 1
+    return { ...after, outcome: verified ? 'verified' : 'unmet' }
+  } finally {
+    await selected?.dispose().catch(() => {})
   }
-  const latest = await observe(page, document)
-  if (page.url() !== url || latest.snapshot !== before.snapshot || await anyVisible(heading)) {
-    return { ...latest, outcome: 'stale' }
-  }
-  try {
-    await target.click({ timeout: 1200 })
-  } catch {
-    return { ...latest, outcome: 'unknown' }
-  }
-  try {
-    await heading.waitFor({ state: 'visible', timeout: 1200 })
-  } catch {
-    const observed = page.url() === url ? await observe(page, document).catch(() => null) : null
-    return { ...(observed || latest), outcome: 'unmet' }
-  }
-  if (page.url() !== url) return { ...latest, outcome: 'unmet' }
-  const after = await observe(page, document)
-  const verified = page.url() === url && after.snapshot !== before.snapshot && await heading.count() === 1 && await anyVisible(heading)
-  return { ...after, outcome: verified ? 'verified' : 'unmet' }
 }

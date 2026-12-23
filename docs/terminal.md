@@ -396,6 +396,8 @@ To exercise a button, copy the snapshot ID from `/preview` and supply the exact 
 
 Each approved click starts a fresh browser and checks that its source and rendered state match the reviewed snapshot. It clicks a unique, actionable button once. It records a verified result only when the expected heading was absent before input and appears afterward. Collect a fresh `/preview` after a stale result or an interrupted action. The page state ends with the browser process.
 
+If several rows have a button named “Download”, add `"row":"ARM64"` to select the row with that exact visible cell name. The review shows the cell name beside the button. Use a value that identifies one row in the snapshot.
+
 ## Render a public page in Chromium
 
 Use the Chromium worker setup above and add `public_origins` to its trusted configuration. `html` is optional when the worker has at least one public origin.
@@ -422,6 +424,12 @@ After taking control, use the new epoch and snapshot from the response to reques
 
 ```text
 /browser click {"session":"SESSION_ID","epoch":2,"action":{"snapshot":"SNAPSHOT_ID","button":"Download options","heading":"Linux downloads"}}
+```
+
+For repeated button names, set the optional `action.row` to an exact visible cell name. The worker checks that the cell identifies one row before showing a review. A changed snapshot requires a new review.
+
+```text
+/browser click {"session":"SESSION_ID","epoch":2,"action":{"snapshot":"SNAPSHOT_ID","row":"ARM64","button":"Download","heading":"ARM64 downloads"}}
 ```
 
 To follow a visible link on the same origin, use its exact accessible name and absolute destination from the snapshot. Review the source and destination before approving. A successful navigation returns the new URL, epoch and snapshot for the next action. The same command works in `meowfik chat --thread main --worker WORKER_ID`.

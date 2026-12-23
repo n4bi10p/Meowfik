@@ -2920,8 +2920,10 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     let fake = Router::new().route("/model", post(move |Json(body): Json<Value>| {
         let model_input = model_input.clone();
         async move {
-            assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "browser_click"));
-            assert!(body["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "browser_follow_link"));
+            let tools = body["tools"].as_array().unwrap();
+            let click = tools.iter().find(|t| t["function"]["name"] == "browser_click").unwrap();
+            assert!(click["function"]["parameters"]["properties"]["action"]["properties"].get("row").is_none());
+            assert!(tools.iter().any(|t| t["function"]["name"] == "browser_follow_link"));
             format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fixture-click","function":{"name":"browser_click","arguments":model_input}}]},"finish_reason":"tool_calls"}]}))
         }
     }));
@@ -2961,19 +2963,27 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
             .arg(&operator_token),
     );
     let bearer = std::fs::read_to_string(token).unwrap();
-    let connect = || async {
-        let mut request = format!(
-            "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true&browser_scroll=true"
-        )
-        .into_client_request()
-        .unwrap();
-        request.headers_mut().insert(
-            "Authorization",
-            format!("Bearer {}", bearer.trim()).parse().unwrap(),
-        );
-        connect_async(request).await.unwrap().0
+    let connect = |row_click| {
+        let bearer = &bearer;
+        let row_capability = if row_click {
+            "&browser_row_click=true"
+        } else {
+            ""
+        };
+        async move {
+            let mut request = format!(
+                "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true&browser_scroll=true{row_capability}"
+            )
+            .into_client_request()
+            .unwrap();
+            request.headers_mut().insert(
+                "Authorization",
+                format!("Bearer {}", bearer.trim()).parse().unwrap(),
+            );
+            connect_async(request).await.unwrap().0
+        }
     };
-    let mut wire = connect().await;
+    let mut wire = connect(false).await;
     wait(|| {
         output(cli().arg("workers"))
             .as_array()
@@ -3178,11 +3188,29 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
             "chat", "--thread", "work", "--worker", &worker, "--id", id, "--detach", input,
         ]))
     };
+    let mut scoped = request(2);
+    scoped["action"]["row"] = json!("ARM64");
+    let unsupported = submit("unsupported-row", &format!("/browser click {scoped}"));
+    let run = unsupported["run"].as_str().unwrap();
+    finished(run, "failed");
+    assert!(
+        output(cli().args(["log", "work"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["run"] == run
+                && event["kind"] == "failed"
+                && event["data"]
+                    .as_str()
+                    .unwrap()
+                    .contains("update the selected worker"))
+    );
     let click = submit("operator-click", &input);
     let run = click["run"].as_str().unwrap();
     let check = receive(&mut wire).await;
     assert_eq!(check["op"]["command"]["method"], "check_click");
     assert_eq!(check["op"]["command"]["agent"], false);
+    assert!(check["op"]["command"]["action"].get("row").is_none());
     reply(
         &mut wire,
         &check,
@@ -3309,7 +3337,7 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
                 .is_some_and(|text| text.contains("outcome uncertain"))
     }));
     wait(|| output(cli().arg("workers")).as_array().unwrap().is_empty());
-    let mut wire = connect().await;
+    let mut wire = connect(true).await;
     assert_eq!(submit("lost-click", &different)["run"], run);
     let next = tokio::time::timeout(Duration::from_millis(400), async {
         while let Some(Ok(frame)) = wire.next().await {
@@ -3325,6 +3353,32 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
         next.is_err(),
         "browser operation replayed after disconnect: {next:?}"
     );
+
+    scoped["epoch"] = json!(3);
+    scoped["action"]["snapshot"] = json!(snapshot_2);
+    let scoped_action = submit("row-click", &format!("/browser click {scoped}"));
+    let run = scoped_action["run"].as_str().unwrap();
+    let check = receive(&mut wire).await;
+    assert_eq!(check["op"]["command"]["action"], scoped["action"]);
+    reply(&mut wire, &check, updated_report("snapshot")).await;
+    let approved = approval(run);
+    let events = output(cli().args(["log", "work"]));
+    let review = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["data"]["id"] == approved)
+        .unwrap();
+    let diff = review["data"]["diff"].as_str().unwrap();
+    assert!(diff.contains("the row with cell \"ARM64\""));
+    assert!(diff.contains(destination));
+    assert!(diff.contains(&snapshot_2));
+    output(cli().args(["approve", &approved]));
+    let action = receive(&mut wire).await;
+    assert_eq!(action["id"], approved);
+    assert_eq!(action["op"]["command"]["action"], scoped["action"]);
+    reply(&mut wire, &action, updated_report("verified")).await;
+    finished(run, "completed");
     model.abort();
 }
 
@@ -4011,6 +4065,10 @@ fn isolated_browser_preview_checks_freshness_and_verifies_single_click() {
 <button type="button" onclick="document.getElementById('count').textContent = 'Downloads opened ' + (++window.opens)">
 Download options</button>
 <h2 id="count"></h2>
+<table><tbody>
+<tr><td>x86_64</td><td><button onclick="result.textContent = 'x86 selected'">Download</button></td></tr>
+<tr><td>ARM64</td><td><button onclick="result.textContent = 'ARM64 selected'">Download</button></td></tr>
+</tbody></table><h3 id="result">Select a build</h3>
 <script>window.opens = 0</script>
 </body></html>
 "#,
@@ -4151,6 +4209,17 @@ Download options</button>
             .count(),
         1
     );
+
+    let scoped = format!(
+        "/preview click {}",
+        json!({"snapshot":snapshot,"row":"ARM64","button":"Download","heading":"ARM64 selected"})
+    );
+    let (run, approval) = propose(&scoped, "clicked-arm64-row");
+    output(cli().args(["approve", &approval]));
+    assert_eq!(terminal(&run, "receipt")["outcome"], "verified");
+    let result = terminal(&run, "completed");
+    assert!(result.as_str().unwrap().contains("ARM64 selected"));
+    assert!(!result.as_str().unwrap().contains("x86 selected"));
 
     let (run, approval) = propose(&click, "stale-click");
     let index = root.path().join("index.html");

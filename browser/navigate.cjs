@@ -125,6 +125,9 @@ async function main() {
             ...await captureViewport(page, viewportSession) }
           break
         }
+        case 'check_click':
+          reply = { ...observation, outcome: (await inspectButton(page, observation, command.action)).outcome }
+          break
         case 'click':
           reply = await clickButton(page, expectedDocument, document, observation, command.action)
           break

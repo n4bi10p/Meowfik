@@ -41,6 +41,8 @@ pub struct Click {
     snapshot: String,
     button: String,
     heading: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row: Option<String>,
 }
 
 impl Click {
@@ -49,17 +51,34 @@ impl Click {
             self.snapshot.len() == 64 && self.snapshot.bytes().all(|b| b.is_ascii_hexdigit()),
             "use the current preview snapshot ID"
         );
-        for label in [&self.button, &self.heading] {
+        for label in [&self.button, &self.heading].into_iter().chain(&self.row) {
             ensure!(
                 !label.trim().is_empty()
                     && label.len() <= 256
                     && label.trim() == label
                     && !label.chars().any(char::is_control)
                     && clean(label) == *label,
-                "preview click requires a short button and heading label on one line"
+                "browser click labels must be nonempty, at most 256 bytes and on one line"
             );
         }
         Ok(())
+    }
+
+    fn check_worker(&self, worker: &gateway::Worker) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            self.row.is_none() || worker.browser_row_click,
+            "update the selected worker to review browser clicks by row"
+        );
+        Ok(())
+    }
+
+    fn target_description(&self) -> String {
+        let mut target = format!("button {:?}", self.button);
+        if let Some(row) = &self.row {
+            target.push_str(&format!(" in the row with cell {row:?}"));
+        }
+        target
     }
 }
 
@@ -137,14 +156,16 @@ impl Observation {
 }
 
 pub async fn click(db: &Db, run: &str, worker: &gateway::Worker, action: Click) -> Result<String> {
-    action.validate()?;
+    action.check_worker(worker)?;
     ensure!(
         worker.preview_click,
         "reviewed clicks are unavailable on this worker"
     );
     let review = format!(
-        "Click button {:?} once in the registered offline preview.\nVerify a newly visible heading {:?}.\nSnapshot {}",
-        action.button, action.heading, action.snapshot,
+        "Click {} once in the registered offline preview.\nVerify a newly visible heading {:?}.\nSnapshot {}",
+        action.target_description(),
+        action.heading,
+        action.snapshot,
     );
     db.request(
         run,

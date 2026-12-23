@@ -175,6 +175,7 @@ enum PageInput {
     Frame,
     Scroll { before: u32, direction: Direction },
     Click { action: Click },
+    CheckClick { action: Click },
     CheckLink { action: Link },
     FollowLink { action: Link },
 }
@@ -213,6 +214,10 @@ impl Page {
     pub async fn observe(&self, action: Option<Click>) -> Result<PageObservation> {
         self.command(action.map_or(PageInput::Snapshot, |action| PageInput::Click { action }))
             .await
+    }
+
+    pub async fn check_click(&self, action: Click) -> Result<PageObservation> {
+        self.command(PageInput::CheckClick { action }).await
     }
 
     pub async fn check_link(&self, action: Link) -> Result<PageObservation> {
@@ -798,6 +803,121 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires Node, Chromium, Playwright and a cgroup v2 systemd user manager"]
+    async fn retained_click_requires_a_fresh_unique_matching_row() -> Result<()> {
+        use axum::{Router, response::Html, routing::get};
+        let fixture = Router::new().route(
+            "/release",
+            get(|| async {
+                Html(
+                    r#"<!doctype html><html lang="en"><body>
+<h1>Release builds</h1>
+<button onclick="rows.prepend(rows.lastElementChild);
+  rows.insertAdjacentHTML('beforeend', '<tr><th scope=row>x86_64</th><td>Mirror</td></tr>');
+  statusHeading.textContent = 'Rows reordered'">Reorder</button>
+<table><tbody id="rows">
+<tr><th scope="row">x86_64</th><td><button onclick="statusHeading.textContent = 'x86 selected ' + (++window.x86)">Download</button></td></tr>
+<tr><th scope="row">ARM64</th><td><button onclick="statusHeading.textContent = 'ARM64 selected ' + (++window.arm)">Download</button></td></tr>
+</tbody></table><h2 id="statusHeading">Ready</h2>
+<script>window.x86 = 0; window.arm = 0</script>
+</body></html>"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = reqwest::Url::parse(&format!("http://{}/release", listener.local_addr()?))?;
+        let service = tokio::spawn(async move { axum::serve(listener, fixture).await });
+        let browser = Browser {
+            html: None,
+            origins: web_fetch::Web::from_origins(vec!["https://example.org".into()])?,
+            node: std::env::var("MEOWFIK_TEST_NODE")?.into(),
+            playwright_core: std::env::var("MEOWFIK_TEST_PLAYWRIGHT_CORE")?.into(),
+            chromium: std::env::var("MEOWFIK_TEST_CHROMIUM")?.into(),
+        };
+        let (page, initial) = browser
+            .start_page(Site::new(url.clone(), http()?), true)
+            .await?;
+        let original = initial.snapshot.clone();
+        let (mut session, _) = LiveSession::attach(page, initial, url.as_str(), "release-fixture")?;
+        let click = |snapshot: &str, button: &str, heading: &str, row: Option<&str>| {
+            let mut input = json!({"snapshot":snapshot,"button":button,"heading":heading});
+            if let Some(row) = row {
+                input["row"] = json!(row);
+            }
+            serde_json::from_value::<Click>(input)
+        };
+        let check = |action| SessionCommand::CheckClick {
+            epoch: 1,
+            action,
+            agent: true,
+        };
+        let dispatch = |action| SessionCommand::Click {
+            epoch: 1,
+            action,
+            agent: true,
+        };
+        let arm = click(&original, "Download", "ARM64 selected 1", Some("ARM64"))?;
+        session
+            .command("operator", "before-review", check(arm.clone()))
+            .await?;
+        let changed = session
+            .command(
+                "operator",
+                "reorder",
+                dispatch(click(&original, "Reorder", "Rows reordered", None)?),
+            )
+            .await?;
+        let changed = serde_json::from_str::<Value>(&changed)?;
+        assert_eq!(changed["observation"]["outcome"], "verified");
+        let fresh = changed["observation"]["snapshot"].as_str().unwrap();
+        assert_ne!(fresh, original);
+        let stale = session
+            .command("operator", "old-review", dispatch(arm))
+            .await?;
+        let stale = serde_json::from_str::<Value>(&stale)?;
+        assert_eq!(stale["observation"]["outcome"], "stale");
+        assert!(
+            !stale["observation"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("selected")
+        );
+        for (id, row) in [
+            ("ambiguous-button", None),
+            ("ambiguous-row", Some("x86_64")),
+        ] {
+            let action = click(fresh, "Download", "x86 selected 1", row)?;
+            if row.is_some() {
+                assert!(
+                    session
+                        .command("operator", "ambiguous-review", check(action.clone()))
+                        .await
+                        .is_err()
+                );
+            }
+            let result = session.command("operator", id, dispatch(action)).await?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&result)?["observation"]["outcome"],
+                "not_actionable"
+            );
+        }
+        let arm = click(fresh, "Download", "ARM64 selected 1", Some("ARM64"))?;
+        session
+            .command("operator", "new-review", check(arm.clone()))
+            .await?;
+        let result = session
+            .command("operator", "current-review", dispatch(arm))
+            .await?;
+        let result = serde_json::from_str::<Value>(&result)?;
+        assert_eq!(result["observation"]["outcome"], "verified");
+        let text = result["observation"]["text"].as_str().unwrap();
+        assert!(text.contains("ARM64 selected 1"));
+        assert!(!text.contains("x86 selected"));
+        service.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node, Chromium, Playwright and a cgroup v2 systemd user manager"]
     async fn chromium_navigation_renders_brokered_script_and_blocks_unreviewed_access() -> Result<()>
     {
         use axum::{
@@ -955,6 +1075,7 @@ document.getElementById('release').onclick = () => {
             snapshot: before.clone(),
             button: "Show Linux".into(),
             heading: "Linux downloads 1".into(),
+            row: None,
         };
         session
             .command(

@@ -606,7 +606,16 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             "parameters":{"type":"object","required":["url"],"additionalProperties":false,"properties":{"url":{"type":"string"}}}
         }}));
     }
-    if !child && worker.is_some_and(|w| w.browser_sessions) {
+    if let Some(worker) = worker.filter(|w| !child && w.browser_sessions) {
+        let mut click_fields = json!({
+            "snapshot":{"type":"string"},"button":{"type":"string"},"heading":{"type":"string"}
+        });
+        if worker.browser_row_click {
+            click_fields["row"] = json!({
+                "type":"string","maxLength":256,
+                "description":"Exact visible cell name from the current snapshot. Use it to identify a single row when multiple buttons have the same name."
+            });
+        }
         definitions.extend([
             json!({"type":"function","function":{"name":"browser_session_open",
                 "description":"Request approval to keep one anonymous public HTTPS page open in isolated worker Chromium.",
@@ -618,8 +627,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                 "description":"Request approval to click one exact accessible button on the agent-controlled page and verify a newly visible heading.",
                 "parameters":{"type":"object","required":["session","epoch","action"],"additionalProperties":false,"properties":{
                     "session":{"type":"string"},"epoch":{"type":"integer"},"action":{"type":"object",
-                    "required":["snapshot","button","heading"],"additionalProperties":false,"properties":{
-                        "snapshot":{"type":"string"},"button":{"type":"string"},"heading":{"type":"string"}}}}}}}),
+                    "required":["snapshot","button","heading"],"additionalProperties":false,"properties":click_fields}}}}}),
         ]);
     }
     if !child && worker.is_some_and(|w| w.browser_links) {

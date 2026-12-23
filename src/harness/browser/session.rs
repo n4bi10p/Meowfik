@@ -372,11 +372,27 @@ impl LiveSession {
             } => {
                 self.check_controller(device, epoch, agent)?;
                 action.validate()?;
-                let observation = self.page.observe(None).await?;
+                let snapshot = action.snapshot.clone();
+                let scoped = action.row.is_some();
+                let observation = if scoped {
+                    self.page.check_click(action).await?
+                } else {
+                    self.page.observe(None).await?
+                };
                 ensure!(
-                    observation.snapshot == action.snapshot,
+                    observation.snapshot == snapshot && observation.outcome != Outcome::Stale,
                     "browser page changed; review a fresh snapshot"
                 );
+                if scoped {
+                    ensure!(
+                        observation.outcome != Outcome::AlreadyVisible,
+                        "expected browser heading was already visible before input"
+                    );
+                    ensure!(
+                        observation.outcome == Outcome::Snapshot,
+                        "browser row or button is missing, ambiguous or unavailable"
+                    );
+                }
                 observation
             }
             SessionCommand::Click {
@@ -576,7 +592,7 @@ pub async fn click_page(
         worker.browser_sessions,
         "retained browser sessions are unavailable on the selected worker"
     );
-    input.action.validate()?;
+    input.action.check_worker(worker)?;
     let (device, thread) = db.browser_actor(run)?;
     let check = SessionCommand::CheckClick {
         epoch: input.epoch,
@@ -587,9 +603,16 @@ pub async fn click_page(
         .call(session_op(&thread, &device, &input.session, check)?)
         .await?;
     let state: State = serde_json::from_str(&raw)?;
+    ensure!(
+        state.session == input.session
+            && state.epoch == input.epoch
+            && state.observation.snapshot == input.action.snapshot
+            && state.observation.outcome == Outcome::Snapshot,
+        "browser click preflight did not match the proposed action"
+    );
     let review = format!(
-        "Click button {:?} once on {}.\nVerify a newly visible heading {:?}.\nBrowser {} · epoch {}\nSnapshot {}",
-        input.action.button,
+        "Click {} once on {}.\nVerify a newly visible heading {:?}.\nBrowser {} · epoch {}\nSnapshot {}",
+        input.action.target_description(),
         state.source,
         input.action.heading,
         input.session,
