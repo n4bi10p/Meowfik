@@ -226,6 +226,6 @@ The server receives a minimal PATH and no inherited model key. **It runs with th
 
 ## Local verification baseline
 
-The Linux x86-64 release gateway in offline mode used 9,096 KiB RSS after startup and 10,676 KiB after one worker edit approved from the TUI and one memory write. These are single-run readings from the gateway's Linux process status, excluding the worker and clients. The original 5 MiB target remains unmet here. The cross-built ARM64 executable was 8,297,136 bytes on disk. Measure RSS separately on the UNO Q with the intended provider and workload.
+On x86-64 Linux, the release gateway's offline smoke test started with 10,752 KiB RSS and peaked at 11,920 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. The single ARM64 release binary was 9,591,216 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

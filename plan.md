@@ -56,6 +56,7 @@ The [scripted Ratatui demo](src/tui.rs) uses OpenCode's collapsible session layo
 - [x] Day 6 — Preview and approve one version-checked patch from the second client.
 - [ ] Day 7 — Interrupt the connection and restart mid-edit. Measure board resource use and test recovery on the physical device.
 - [x] Day 7 — Reconcile receipts and restore a live gateway snapshot into fresh state.
+- [x] Local coding acceptance — In the release TUI, run a failing check, approve a two-file patch, then verify a passing check and an unrelated working-tree change.
 
 ## Release checklist
 
