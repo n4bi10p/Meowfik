@@ -553,6 +553,9 @@ impl Client {
                 }
                 continue;
             }
+            if event.kind == "tool_loop" {
+                continue;
+            }
             let mut stdout = std::io::stdout().lock();
             if event.kind == "delta" {
                 write!(stdout, "{}", clean(&event.line()))?;

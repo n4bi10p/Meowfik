@@ -135,6 +135,8 @@ To register a repeatable test or lint command, write its literal argument vector
 
 Use `/check` from a thread with that worker selected. The operator reviews the command and isolation settings before each run. A failed check reports its exit status and output so the model can work from the failure. Models and project files cannot register a command or choose its arguments.
 
+During an agent turn, a confirmed edit lets the model propose the same check again. The first check, edit and follow-up check each have their own approval and receipt. To repeat a check independently, submit `/check` as a new turn. If consecutive or alternating reads stall, the terminal explains where the run stopped and the thread log records the reason.
+
 Git and checks run in a Bubblewrap namespace with a read-only workspace and system tools, no host home, a cleared environment, no network, and a scratch directory limited to 64 MiB. The runner caps execution at ten seconds and captures up to 12 KiB per output stream. It uses `prlimit` for per-process CPU, virtual memory and file descriptor limits. Worker startup fails if the namespace probe fails. This is suited to short, self-contained checks with installed tooling and any needed dependencies already present. Avoid mounting private data inside the registered workspace.
 
 ### Work in an isolated Git checkout

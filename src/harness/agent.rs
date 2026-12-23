@@ -1,6 +1,6 @@
 use super::gateway::{Server, Worker};
 use super::*;
-use std::collections::HashSet;
+mod guard;
 
 pub type Skills = std::collections::BTreeMap<String, String>;
 pub fn load_skills(dir: Option<PathBuf>) -> Result<Skills> {
@@ -258,13 +258,18 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
         id,
         json!({"worker":worker.device,"path":"workspace check","diff":review}),
     )?;
-    while db.claim(id, store::Claim::Interruptible)?.is_none() {
+    let operation = loop {
+        if let Some(operation) = db.claim(id, store::Claim::Interruptible)? {
+            break operation;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let output = worker.call(Op::CheckRun { fingerprint }).await?;
+    };
+    let output = worker
+        .call_named(operation.clone(), Op::CheckRun { fingerprint })
+        .await?;
     db.applied(
         id,
-        json!({"worker":worker.device,"tool":"check","result_sha256":hash(&output)}),
+        json!({"operation":operation,"worker":worker.device,"tool":"check","result_sha256":hash(&output)}),
     )?;
     Ok(output)
 }
@@ -613,7 +618,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         "model":provider.config.model,"profile":provider.config.profile,"provider":provider.config.kind,
         "origin":provider.config.url.origin().ascii_serialization(),
     }))?;
-    let mut seen = HashSet::new();
+    let mut guard = guard::ToolLoop::default();
     for step in 0..provider.config.max_steps {
         let trimmed = context::fit(
             &mut messages,
@@ -647,11 +652,16 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             step + 1 < provider.config.max_steps,
             "model step limit reached before tool dispatch"
         );
-        let args: Value = serde_json::from_str(&reply.args)?;
-        ensure!(
-            seen.insert((reply.name.clone(), args.to_string())),
-            "repeated tool call"
-        );
+        let mut args: Value = serde_json::from_str(&reply.args)?;
+        args.sort_all_objects();
+        let call = match guard.admit(&reply.name, &args) {
+            Ok(call) => call,
+            Err(reason) => {
+                let tool = clean(&reply.name);
+                db.event(id, "tool_loop", json!({"tool":tool,"reason":reason}))?;
+                bail!("Stopped before {tool}. {}", reason.message());
+            }
+        };
         messages.push(json!({"role":"assistant","content":reply.text,"tool_calls":[{"id":reply.call,"type":"function","function":{"name":reply.name,"arguments":reply.args}}]}));
         let result = if reply.name == "web_fetch" {
             s.web.fetch(db, id, serde_json::from_value(args)?).await?
@@ -722,6 +732,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             )
             .await?
         };
+        guard.record(call, &result);
         messages.push(json!({"role":"tool","tool_call_id":reply.call,"content":result}));
     }
     bail!("model step limit reached")

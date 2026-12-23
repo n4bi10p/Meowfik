@@ -14,6 +14,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Workspace checks.** The worker can offer bounded literal search. Git status and per-file diffs run in a read-only Bubblewrap namespace. A worker can register a fixed test command for explicit approval with the same isolation.
 
+**Tool loop bounds.** The gateway stops consecutive or alternating reads when the targets and returned evidence repeat. A model can recheck the workspace after a confirmed edit with fresh approval. Duplicate effects stay blocked across the turn.
+
 **Worker checks and model usage.** Running sandbox checks can be cancelled without disconnecting the worker. The gateway can enforce a daily output-token budget with reservations that survive restart and reduce the context size without splitting old message pairs or active tool calls.
 
 **Currency reservations.** Named model profiles can track estimated inference spend and set a daily ceiling at configured rate and token bounds. The CLI and TUI show estimated spend and money held for requests with missing usage. A streaming fixture verifies concurrent enforcement and cancellation.

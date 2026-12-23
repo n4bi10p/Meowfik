@@ -71,6 +71,233 @@ fn git_fixture(directory: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_stops_unchanged_read_cycles_and_rechecks_a_reviewed_fix() {
+    use axum::{Json, Router, routing::post};
+
+    let model = Router::new().route(
+        "/model",
+        post(|Json(body): Json<Value>| async move {
+            let messages = body["messages"].as_array().unwrap();
+            let task = messages.iter().find(|message| message["role"] == "user").unwrap();
+            let results: Vec<_> = messages.iter()
+                .filter(|message| message["role"] == "tool")
+                .map(|message| message["content"].as_str().unwrap())
+                .collect();
+            let step = results.len();
+            let read = |path| ("read", json!({"path":path}));
+            let (name, args) = match task["content"].as_str().unwrap() {
+                "Repeat one read" => read("a.txt"),
+                "Alternate between two reads" => read(if step % 2 == 0 { "a.txt" } else { "b.txt" }),
+                "Fix the failing check" => match step {
+                    0 => read("status.txt"),
+                    1 => {
+                        assert_eq!(results[0], "pending\n");
+                        ("check", json!({}))
+                    }
+                    2 => {
+                        assert!(results[1].starts_with("Check exit status: 1"));
+                        ("replace", json!({"path":"status.txt","old":"pending","new":"passed"}))
+                    }
+                    3 => {
+                        assert!(results[2].starts_with("Updated status.txt"));
+                        ("check", json!({}))
+                    }
+                    4 => {
+                        assert!(results[3].starts_with("Check exit status: 0"));
+                        read("status.txt")
+                    }
+                    5 => {
+                        assert_eq!(results[4], "passed\n");
+                        return format!("data: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices":[{"delta":{"content":"Check passed after the approved fix"},"finish_reason":"stop"}]})
+                        );
+                    }
+                    _ => panic!("unexpected additional model step"),
+                },
+                _ => panic!("unexpected fixture task"),
+            };
+            format!("data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"tool_calls":[{"id":format!("call-{step}"),"index":0,
+                    "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]})
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/model", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move { axum::serve(listener, model).await.unwrap() });
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let fixture = tempfile::Builder::new()
+        .prefix("meowfik-loop-")
+        .tempdir()
+        .unwrap();
+    let home = fixture.path().join("state");
+    let root = fixture.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    for (file, value) in [
+        ("a.txt", "alpha"),
+        ("b.txt", "beta"),
+        ("status.txt", "pending\n"),
+    ] {
+        std::fs::write(root.join(file), value).unwrap();
+    }
+    let check = fixture.path().join("check.json");
+    std::fs::write(&check, r#"["/usr/bin/grep","-qx","passed","status.txt"]"#).unwrap();
+    let cli = || command(&home, &url);
+    let _gateway = launch(cli().args([
+        "serve",
+        "--port",
+        &port.to_string(),
+        "--provider",
+        "custom",
+        "--endpoint",
+        &endpoint,
+        "--no-api-key",
+        "--model",
+        "tool-loop",
+        "--max-steps",
+        "8",
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = fixture.path().join("worker.token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker_id = grant["device"].as_str().unwrap();
+    let worker = || {
+        let mut command = cli();
+        command
+            .env("MEOWFIK_TOKEN_FILE", &token)
+            .args(["worker", "--allow-edits", "--root"])
+            .arg(&root);
+        command
+    };
+    let read_worker = launch(&mut worker());
+    wait(|| output(cli().arg("workers")).to_string().contains(worker_id));
+    let log = |thread| {
+        output(cli().args(["log", thread]))
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    for (thread, prompt, reason, count) in [
+        ("repeat", "Repeat one read", "unchanged_read", 2),
+        (
+            "cycle",
+            "Alternate between two reads",
+            "alternating_reads",
+            4,
+        ),
+    ] {
+        let run = output(cli().args([
+            "chat", "--detach", "--thread", thread, "--worker", worker_id, prompt,
+        ]));
+        wait(|| log(thread).iter().any(|event| event["kind"] == "failed"));
+        let events = log(thread);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "tool")
+                .count(),
+            count
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "model")
+                .count(),
+            count + 1
+        );
+        let stop = events
+            .iter()
+            .find(|event| event["kind"] == "tool_loop")
+            .unwrap();
+        assert_eq!(stop["run"], run["run"]);
+        assert_eq!(stop["data"], json!({"tool":"read","reason":reason}));
+        assert!(events.iter().all(|event| event["kind"] != "approval"));
+    }
+    drop(read_worker);
+    wait(|| output(cli().arg("workers")).as_array().unwrap().is_empty());
+    let mut sandboxed = Process(
+        worker()
+            .arg("--check-config")
+            .arg(&check)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait(|| {
+        sandboxed.0.try_wait().unwrap().is_some()
+            || output(cli().arg("workers"))
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|worker| worker["check"] == true)
+    });
+    if sandboxed.0.try_wait().unwrap().is_some() {
+        let mut error = String::new();
+        std::io::Read::read_to_string(&mut sandboxed.0.stderr.take().unwrap(), &mut error).unwrap();
+        assert!(error.contains("Bubblewrap"), "{error}");
+        eprintln!("The reviewed check fixture requires Bubblewrap: {error}");
+        return;
+    }
+    output(cli().args([
+        "chat",
+        "--detach",
+        "--thread",
+        "fix",
+        "--worker",
+        worker_id,
+        "Fix the failing check",
+    ]));
+    let mut approved = Vec::new();
+    for path in ["workspace check", "status.txt", "workspace check"] {
+        let fresh = || {
+            log("fix")
+                .into_iter()
+                .find(|event| {
+                    event["kind"] == "approval"
+                        && event["data"]["id"]
+                            .as_str()
+                            .is_some_and(|id| !approved.iter().any(|earlier| earlier == id))
+                })
+                .map(|event| event["data"].clone())
+        };
+        wait(|| fresh().is_some());
+        let approval = fresh().unwrap();
+        assert_eq!(approval["path"], path);
+        let id = approval["id"].as_str().unwrap();
+        output(cli().args(["approve", id]));
+        approved.push(id.to_owned());
+    }
+    wait(|| log("fix").iter().any(|event| event["kind"] == "completed"));
+    let events = log("fix");
+    let receipts: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "receipt")
+        .map(|event| event["data"]["operation"].as_str().unwrap())
+        .collect();
+    assert_eq!(receipts, approved);
+    assert!(events.iter().all(|event| event["kind"] != "tool_loop"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("status.txt")).unwrap(),
+        "passed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "alpha"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "beta");
+    mock.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_comparison_isolates_fixtures_and_reserves_both_attempts() {
     use axum::{Json, Router, extract::Path as RouteParam, http::HeaderMap, routing::post};
     use std::sync::{Arc, Mutex};
