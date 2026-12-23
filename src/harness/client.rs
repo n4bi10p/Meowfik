@@ -73,6 +73,9 @@ pub enum Action {
         /// Grant read-only Git metadata for a linked checkout using this primary .git directory.
         #[arg(long, requires = "git_inspect")]
         git_common_dir: Option<PathBuf>,
+        /// Allow reviewed worktree creation under this existing directory.
+        #[arg(long, conflicts_with = "git_common_dir")]
+        worktree_parent: Option<PathBuf>,
         /// Path to a JSON argv array for a single approval-gated check.
         #[arg(long)]
         check_config: Option<PathBuf>,
@@ -520,6 +523,7 @@ pub async fn run(action: Action) -> Result<()> {
             browser_preview,
             git_inspect,
             git_common_dir,
+            worktree_parent,
             check_config,
         } => {
             let client = client()?;
@@ -545,6 +549,10 @@ pub async fn run(action: Action) -> Result<()> {
                 .map(|file| browser::Browser::open(file, &root, &home, &path))
                 .transpose()?;
             let journal = receipts::Journal::open(&home, hash(&client.token), checkpoints)?;
+            let worktrees = match worktree_parent {
+                Some(parent) => Some(worktree::Enrollment::open(&root, &parent, &home).await?),
+                None => None,
+            };
             let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config, linked).await?;
             return worker_client::Runtime::new(
                 root,
@@ -556,6 +564,7 @@ pub async fn run(action: Action) -> Result<()> {
                 search,
             )
             .with_browser(browser)
+            .with_worktrees(worktrees)
             .run(&client, reconnect)
             .await;
         }

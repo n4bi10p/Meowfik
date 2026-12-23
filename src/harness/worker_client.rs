@@ -9,6 +9,7 @@ pub struct Runtime {
     journal: Arc<Mutex<receipts::Journal>>,
     sandbox: sandbox::Sandbox,
     browser: Option<browser::Browser>,
+    worktrees: Option<worktree::Enrollment>,
     edits: bool,
     checkpoints: bool,
     project_instructions: bool,
@@ -30,6 +31,7 @@ impl Runtime {
             journal: Arc::new(Mutex::new(journal)),
             sandbox,
             browser: None,
+            worktrees: None,
             edits,
             checkpoints,
             project_instructions,
@@ -39,6 +41,11 @@ impl Runtime {
 
     pub fn with_browser(mut self, browser: Option<browser::Browser>) -> Self {
         self.browser = browser;
+        self
+    }
+
+    pub fn with_worktrees(mut self, worktrees: Option<worktree::Enrollment>) -> Self {
+        self.worktrees = worktrees;
         self
     }
 
@@ -54,13 +61,14 @@ impl Runtime {
             .as_ref()
             .is_some_and(browser::Browser::public_enabled);
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}&worktrees={}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
             self.checkpoints,
             self.project_instructions,
             self.search,
+            self.worktrees.is_some(),
         );
         let mut delay = Duration::from_millis(250);
         loop {
@@ -228,6 +236,24 @@ impl Runtime {
                         .await
                         .map_err(|error| error.to_string());
                     Reply { id: job.id, result }
+                }
+                Op::WorktreeList | Op::WorktreePreview { .. } | Op::WorktreeCreate { .. } => {
+                    let task = async {
+                        let enrollment = self
+                            .worktrees
+                            .as_ref()
+                            .context("worktree provisioning is disabled")?;
+                        tokio::time::timeout(
+                            Duration::from_secs(20),
+                            enrollment.handle(&self.root, &job.op),
+                        )
+                        .await
+                        .context("worktree operation timed out")?
+                    };
+                    Reply {
+                        id: job.id,
+                        result: task.await.map_err(|error| error.to_string()),
+                    }
                 }
                 _ => {
                     let root = self.root.clone();

@@ -49,6 +49,14 @@ pub enum Op {
         path: String,
         staged: bool,
     },
+    WorktreeList,
+    WorktreePreview {
+        name: String,
+        base: String,
+    },
+    WorktreeCreate {
+        plan: worktree::Provision,
+    },
     CheckInfo,
     CheckRun {
         fingerprint: String,

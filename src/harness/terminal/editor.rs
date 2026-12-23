@@ -22,6 +22,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/patch", "Review a small set of file replacements"),
     ("/undo", "Review a restore from a worker checkpoint"),
     ("/git", "Inspect Git status and file diffs"),
+    (
+        "/worktree",
+        "List or review a new Git worktree on this worker",
+    ),
     ("/fetch", "Review a public HTTPS page read"),
     ("/websearch", "Review a public search query"),
     ("/browse", "Review a public page in worker Chromium"),
@@ -83,6 +87,7 @@ impl Editor {
                 "/preview | /preview click {\"snapshot\":\"ID\",\"button\":\"NAME\",\"heading\":\"RESULT\"}"
             }
             "/git" => "/git status | /git diff PATH | /git staged PATH",
+            "/worktree" => "/worktree list | /worktree add NAME [REF]",
             "/remember" => "/remember <fact>",
             "/recall" => "/recall <search terms>",
             "/correct" => "/correct <fact ID> <revision> <replacement>",

@@ -45,6 +45,31 @@ fn output(c: &mut Command) -> Value {
     serde_json::from_slice(&o.stdout).unwrap()
 }
 
+fn git_fixture(directory: &Path, args: &[&str]) -> String {
+    let output = Command::new("/usr/bin/git")
+        .current_dir(directory)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
 #[test]
 fn linked_worktree_worker_edits_and_inspects_its_own_checkout() {
     let state = tempfile::tempdir().unwrap();
@@ -56,28 +81,7 @@ fn linked_worktree_worker_edits_and_inspects_its_own_checkout() {
     let under = projects.path().join("children");
     std::fs::create_dir(&root).unwrap();
     std::fs::create_dir(&under).unwrap();
-    let git = |directory: &Path, args: &[&str]| {
-        let output = Command::new("git")
-            .current_dir(directory)
-            .env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args([
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.test",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap().trim().to_owned()
-    };
+    let git = git_fixture;
     git(&root, &["init", "-b", "main"]);
     std::fs::write(root.join("doc"), "committed baseline\n").unwrap();
     std::fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
@@ -213,6 +217,169 @@ fn linked_worktree_worker_edits_and_inspects_its_own_checkout() {
         std::fs::read_to_string(root.join("unrelated")).unwrap(),
         "keep forever\n"
     );
+}
+
+#[test]
+fn remote_worktrees_require_enrollment_and_create_only_the_reviewed_commit() {
+    let state = tempfile::tempdir().unwrap();
+    let projects = tempfile::Builder::new()
+        .prefix("worktree-remote-")
+        .tempdir()
+        .unwrap();
+    let root = projects.path().join("parent");
+    let under = projects.path().join("children");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&under).unwrap();
+    git_fixture(&root, &["init", "-b", "main"]);
+    std::fs::write(root.join("doc"), "reviewed baseline\n").unwrap();
+    git_fixture(&root, &["add", "doc"]);
+    git_fixture(&root, &["commit", "-m", "Initial fixture"]);
+    let reviewed = git_fixture(&root, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join("untracked"), "parent only\n").unwrap();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("home"), &url);
+    let _gateway = launch(cli().args([
+        "serve",
+        "--provider",
+        "offline",
+        "--port",
+        &port.to_string(),
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker.token");
+    let pairing = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker_id = pairing["device"].as_str().unwrap();
+    let start_worker = |enrolled| {
+        let mut command = cli();
+        command
+            .env("MEOWFIK_TOKEN_FILE", &token)
+            .args(["worker", "--root"])
+            .arg(&root);
+        if enrolled {
+            command.arg("--worktree-parent").arg(&under);
+        }
+        launch(&mut command)
+    };
+    let discover = |enrolled| {
+        wait(|| output(cli().arg("workers"))[0]["worktrees"] == enrolled);
+    };
+    let worker = start_worker(false);
+    discover(false);
+    let send = |thread, request, text| {
+        output(cli().args([
+            "chat", "--thread", thread, "--worker", worker_id, "--id", request, "--detach", text,
+        ]))
+    };
+    let events = |thread| output(cli().args(["log", thread]));
+    let event = |thread, run: &Value, kind| {
+        let mut result = None;
+        wait(|| {
+            result = events(thread)
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["run"] == run["run"] && e["kind"] == kind)
+                .cloned();
+            result.is_some()
+        });
+        result.unwrap()
+    };
+    let disabled = send("disabled", "disabled", "/worktree add feature");
+    assert!(
+        event("disabled", &disabled, "failed")
+            .to_string()
+            .contains("--worktree-parent")
+    );
+    drop(worker);
+    wait(|| output(cli().arg("workers")).as_array().unwrap().is_empty());
+    let _worker = start_worker(true);
+    discover(true);
+
+    let refused = send("declined", "declined", "/worktree add declined");
+    let approval = event("declined", &refused, "approval");
+    output(cli().args(["deny", approval["data"]["id"].as_str().unwrap()]));
+    assert!(!under.join("declined").exists());
+
+    let collision = send("collision", "collision", "/worktree add occupied");
+    let approval = event("collision", &collision, "approval");
+    std::fs::create_dir(under.join("occupied")).unwrap();
+    std::fs::write(under.join("occupied/keep"), "keep this\n").unwrap();
+    output(cli().args(["approve", approval["data"]["id"].as_str().unwrap()]));
+    let failure = event("collision", &collision, "failed");
+    assert!(
+        failure
+            .to_string()
+            .contains("worktree destination already exists")
+    );
+    assert_eq!(
+        std::fs::read_to_string(under.join("occupied/keep")).unwrap(),
+        "keep this\n"
+    );
+
+    let text = "/worktree add feature";
+    let run = send("provision", "provision", text);
+    let approval = event("provision", &run, "approval");
+    let child = under.join("feature");
+    assert_eq!(approval["data"]["path"], child.to_str().unwrap());
+    let diff = approval["data"]["diff"].as_str().unwrap();
+    assert!(diff.contains("meowfik/feature") && diff.contains(&reviewed));
+    assert!(!child.exists());
+    assert!(git_fixture(&root, &["branch", "--list", "meowfik/*"]).is_empty());
+
+    std::fs::write(root.join("doc"), "parent advanced\n").unwrap();
+    git_fixture(
+        &root,
+        &["commit", "-am", "Advance the selected ref after review"],
+    );
+    git_fixture(&root, &["replace", &reviewed, "HEAD"]);
+    output(cli().args(["approve", approval["data"]["id"].as_str().unwrap()]));
+    let receipt = event("provision", &run, "receipt");
+    assert_eq!(receipt["data"]["commit"], reviewed);
+    assert_eq!(receipt["data"]["path"], child.to_str().unwrap());
+    event("provision", &run, "completed");
+    assert_eq!(git_fixture(&child, &["rev-parse", "HEAD"]), reviewed);
+    assert_eq!(
+        git_fixture(&child, &["branch", "--show-current"]),
+        "meowfik/feature"
+    );
+    assert_eq!(
+        std::fs::read_to_string(child.join("doc")).unwrap(),
+        "reviewed baseline\n"
+    );
+    assert!(!child.join("untracked").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("untracked")).unwrap(),
+        "parent only\n"
+    );
+    assert_eq!(send("provision", "provision", text)["run"], run["run"]);
+    assert_eq!(
+        events("provision")
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "receipt")
+            .count(),
+        1
+    );
+    let list = chat(cli().args([
+        "chat",
+        "--thread",
+        "provision",
+        "--worker",
+        worker_id,
+        "/worktree list",
+    ]));
+    assert!(list.contains(&format!("meowfik/feature · {reviewed}")));
 }
 
 #[test]

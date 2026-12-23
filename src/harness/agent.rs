@@ -304,7 +304,7 @@ fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<Strin
     db.close_goal(run, thread, id, revision, verb == "archive")
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF]\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -334,6 +334,15 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                 return Ok(lines.join("\n\n"));
             }
             "/goal" => return goal_command(db, id, &cmd.thread, arg),
+            "/worktree" => {
+                return worktree::command(
+                    db,
+                    id,
+                    worker.context("select an online primary worker")?,
+                    arg,
+                )
+                .await;
+            }
             "/preview" => {
                 let worker =
                     worker.context("select an online worker with browser preview enabled")?;

@@ -141,6 +141,10 @@ Git and checks run in a Bubblewrap namespace with a read-only workspace and syst
 
 On the worker host, choose a primary checkout and an existing parent directory for separate worktrees. The new checkout uses committed content from `HEAD`. Pass `--base REF` to choose a different local commit. The local worktree command accepts a primary repository without executable filter or include configuration. [Git worktree command reference](https://git-scm.com/docs/git-worktree).
 
+For remote provisioning, enroll the primary worker with `--worktree-parent /path/to/worktrees`. Select that worker in the TUI and enter `/worktree add feature [REF]`, or run `meowfik chat --worker WORKER_ID '/worktree add feature'`. Omit `REF` to use the worker's `HEAD`. The approval shows the worker, destination, local branch and resolved commit. Approve with **Ctrl+Y** in the TUI or `meowfik approve APPROVAL_ID` in the CLI. `/worktree list` shows the primary repository and Meowfik branches registered under the enrolled parent. Use this command to check the worker after an interrupted creation before trying again.
+
+You can also provision locally with the first command below. Pair and start a separate worker for the new checkout after either creation method.
+
 ```sh
 meowfik worktree add feature --root /path/to/repo --under /path/to/worktrees
 meowfik worktree list --root /path/to/repo

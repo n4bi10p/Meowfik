@@ -36,12 +36,204 @@ pub enum Action {
     },
 }
 
-#[derive(Serialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 struct Entry {
     path: PathBuf,
     head: Option<String>,
     branch: Option<String>,
     locked: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Provision {
+    name: String,
+    path: PathBuf,
+    branch: String,
+    commit: String,
+}
+
+pub async fn command(db: &Db, run: &str, worker: &gateway::Worker, arg: &str) -> Result<String> {
+    ensure!(worker.worktrees, "selected worker needs --worktree-parent");
+    let mut args = arg.split_whitespace();
+    match (args.next(), args.next(), args.next(), args.next()) {
+        (None | Some("list"), None, None, None) => {
+            let raw = worker.call(Op::WorktreeList).await?;
+            let list: Vec<Entry> =
+                serde_json::from_str(&raw).context("invalid worktree listing")?;
+            let lines = list.iter().map(|entry| {
+                format!(
+                    "{} · {} · {}{}",
+                    clean(&entry.path.to_string_lossy()),
+                    clean(entry.branch.as_deref().unwrap_or("detached")),
+                    clean(entry.head.as_deref().unwrap_or("unborn")),
+                    if entry.locked { " · locked" } else { "" },
+                )
+            });
+            Ok(lines.collect::<Vec<_>>().join("\n"))
+        }
+        (Some("add"), Some(name), base, None) => {
+            validate_name(name)?;
+            review_create(db, run, worker, name, base.unwrap_or("HEAD")).await
+        }
+        _ => bail!("use /worktree list or /worktree add NAME [REF]"),
+    }
+}
+
+async fn review_create(
+    db: &Db,
+    run: &str,
+    worker: &gateway::Worker,
+    name: &str,
+    base: &str,
+) -> Result<String> {
+    let raw = worker
+        .call(Op::WorktreePreview {
+            name: name.into(),
+            base: base.into(),
+        })
+        .await?;
+    let plan: Provision = serde_json::from_str(&raw).context("invalid worker worktree plan")?;
+    ensure!(
+        plan.name == name
+            && plan.branch == format!("meowfik/{name}")
+            && plan.path.is_absolute()
+            && plan.path.file_name().is_some_and(|part| part == name)
+            && is_commit(&plan.commit),
+        "worktree plan does not match the request"
+    );
+    let path = path_text(&plan.path)?.to_owned();
+    let branch = plan.branch.clone();
+    let commit = plan.commit.clone();
+    db.request(
+        run,
+        json!({"worker":worker.device,"path":path,"diff":format!(
+            "Create a separate Git checkout at {path}.\nBranch {branch}\nCommit {commit}"
+        )}),
+    )?;
+    let operation = loop {
+        if let Some(operation) = db.claim(run, store::Claim::External)? {
+            break operation;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let receipt = worker
+        .call_named(operation.clone(), Op::WorktreeCreate { plan })
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}. Check /worktree list before retrying."))?;
+    let entry: Entry = serde_json::from_str(&receipt).context("invalid worktree receipt")?;
+    ensure!(
+        entry.path == Path::new(&path)
+            && entry.branch.as_deref() == Some(&branch)
+            && entry.head.as_deref() == Some(&commit)
+            && !entry.locked,
+        "receipt does not match the reviewed worktree. Check /worktree list before retrying."
+    );
+    db.applied(
+        run,
+        json!({"operation":operation,"tool":"worktree_create","worker":worker.device,
+        "path":path,"branch":branch,"commit":commit}),
+    )?;
+    Ok(format!("Created worktree {path}\n{branch} · {commit}"))
+}
+
+pub struct Enrollment {
+    parent: workspace::Root,
+    parent_path: PathBuf,
+    repo_path: PathBuf,
+    git_dir: File,
+    home: PathBuf,
+}
+
+impl Enrollment {
+    pub async fn open(root: &workspace::Root, parent: &Path, home: &Path) -> Result<Self> {
+        let git_dir = root.git_directory()?;
+        let repo_path = root.descriptor_path().canonicalize()?;
+        let parent = workspace::Root::open(parent, false, home)?;
+        let parent_path = parent.descriptor_path().canonicalize()?;
+        ensure!(
+            !parent_path.starts_with(&repo_path),
+            "enroll a worktree parent outside the primary checkout"
+        );
+        path_text(&parent_path)?;
+        vet_config(&root.descriptor_path()).await?;
+        Ok(Self {
+            parent,
+            parent_path,
+            repo_path,
+            git_dir,
+            home: home.into(),
+        })
+    }
+
+    fn checked_repo(&self, root: &workspace::Root) -> Result<PathBuf> {
+        let repo = root.descriptor_path();
+        ensure!(
+            repo.canonicalize()? == self.repo_path
+                && self.parent.descriptor_path().canonicalize()? == self.parent_path,
+            "worktree enrollment paths changed; restart the worker"
+        );
+        let current = root.git_directory()?.metadata()?;
+        let enrolled = self.git_dir.metadata()?;
+        ensure!(
+            current.dev() == enrolled.dev() && current.ino() == enrolled.ino(),
+            "primary Git directory changed; restart the worker"
+        );
+        Ok(repo)
+    }
+
+    pub async fn handle(&self, root: &workspace::Root, op: &Op) -> Result<String> {
+        let repo = self.checked_repo(root)?;
+        match op {
+            Op::WorktreeList => {
+                vet_config(&repo).await?;
+                let mut registered = entries(&repo).await?;
+                registered.retain(|entry| {
+                    entry.path == self.repo_path
+                        || entry.path.parent() == Some(self.parent_path.as_path())
+                            && entry
+                                .branch
+                                .as_ref()
+                                .is_some_and(|branch| branch.starts_with("meowfik/"))
+                });
+                Ok(serde_json::to_string(&registered)?)
+            }
+            Op::WorktreePreview { name, base } => {
+                vet_config(&repo).await?;
+                let path = destination(&self.repo_path, &self.parent_path, name)?;
+                require_absent(&path)?;
+                let branch = format!("meowfik/{name}");
+                git(
+                    &repo,
+                    &["check-ref-format", &format!("refs/heads/{branch}")],
+                )
+                .await
+                .context("invalid Git worktree branch name")?;
+                let plan = Provision {
+                    name: name.clone(),
+                    path,
+                    branch,
+                    commit: resolve_commit(&repo, base).await?,
+                };
+                Ok(serde_json::to_string(&plan)?)
+            }
+            Op::WorktreeCreate { plan } => {
+                let _lock = lock_lifecycle(&self.git_dir)?;
+                vet_config(&repo).await?;
+                self.checked_repo(root)?;
+                ensure!(
+                    plan.path == destination(&self.repo_path, &self.parent_path, &plan.name)?
+                        && plan.branch == format!("meowfik/{}", plan.name)
+                        && is_commit(&plan.commit),
+                    "worktree plan does not match this enrollment"
+                );
+                require_absent(&plan.path)?;
+                let entry = create(&repo, &self.repo_path, plan, &self.home).await?;
+                Ok(serde_json::to_string(&entry)?)
+            }
+            _ => bail!("invalid worktree operation"),
+        }
+    }
 }
 
 pub struct LinkedGit {
@@ -174,72 +366,31 @@ pub async fn run(action: Action, home: &Path) -> Result<Value> {
     if matches!(action, Action::List { .. }) {
         return Ok(json!(entries(&repo).await?));
     }
-    // Git owns the registration. Serialize lifecycle operations from this CLI.
-    let lock = File::from(openat(
-        &git_dir,
-        "meowfik-worktree.lock",
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    let meta = lock.metadata()?;
-    ensure!(
-        meta.is_file() && meta.nlink() == 1,
-        "invalid worktree lifecycle lock"
-    );
-    lock.try_lock_exclusive()
-        .context("another Meowfik worktree operation is active")?;
+    let _lock = lock_lifecycle(&git_dir)?;
     vet_config(&repo).await?;
 
     match action {
         Action::Add {
             name, under, base, ..
         } => {
-            let destination = location(&repo, &under, &name, home)?;
+            let path = location(&repo, &under, &name, home)?;
             let branch = format!("meowfik/{name}");
             if let Some(entry) = entries(&repo)
                 .await?
                 .into_iter()
-                .find(|entry| entry.path == destination)
+                .find(|entry| entry.path == path)
             {
                 check_entry(&entry, &branch, &repo, home)?;
                 return Ok(json!(entry));
             }
-            match destination.symlink_metadata() {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                Err(err) => return Err(err.into()),
-                Ok(_) => bail!("worktree destination already exists"),
-            }
-            ensure!(
-                base.len() <= 256 && !base.is_empty() && !base.chars().any(char::is_control),
-                "invalid base revision"
-            );
-            let rev = format!("{base}^{{commit}}");
-            let commit = git(&repo, &["rev-parse", "--verify", "--end-of-options", &rev]).await?;
-            let commit = commit.trim_end_matches('\n');
-            ensure!(
-                matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Git did not resolve a commit"
-            );
-            git(
-                &repo,
-                &[
-                    "worktree",
-                    "add",
-                    "--no-track",
-                    "-b",
-                    &branch,
-                    path_text(&destination)?,
-                    commit,
-                ],
-            )
-            .await?;
-            let entry = entries(&repo)
-                .await?
-                .into_iter()
-                .find(|entry| entry.path == destination)
-                .context("Git did not register the new worktree")?;
-            check_entry(&entry, &branch, &repo, home)?;
-            Ok(json!(entry))
+            require_absent(&path)?;
+            let plan = Provision {
+                name,
+                path,
+                branch,
+                commit: resolve_commit(&repo, &base).await?,
+            };
+            Ok(json!(create(&repo, &repo, &plan, home).await?))
         }
         Action::Remove { name, under, .. } => {
             let destination = location(&repo, &under, &name, home)?;
@@ -274,13 +425,90 @@ pub async fn run(action: Action, home: &Path) -> Result<Value> {
     }
 }
 
+fn lock_lifecycle(git_dir: &File) -> Result<File> {
+    let lock = File::from(openat(
+        git_dir,
+        "meowfik-worktree.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let meta = lock.metadata()?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1,
+        "invalid worktree lifecycle lock"
+    );
+    lock.try_lock_exclusive()
+        .context("another Meowfik worktree operation is active")?;
+    Ok(lock)
+}
+
+fn require_absent(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+        Ok(_) => bail!("worktree destination already exists"),
+    }
+}
+
+fn is_commit(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn resolve_commit(repo: &Path, base: &str) -> Result<String> {
+    ensure!(
+        base.len() <= 256 && !base.is_empty() && !base.chars().any(char::is_control),
+        "invalid base revision"
+    );
+    let rev = format!("{base}^{{commit}}");
+    let oid = git(repo, &["rev-parse", "--verify", "--end-of-options", &rev]).await?;
+    let commit = oid.trim_end_matches('\n');
+    ensure!(is_commit(commit), "Git did not resolve a commit");
+    Ok(commit.into())
+}
+
+async fn create(repo: &Path, repo_path: &Path, plan: &Provision, home: &Path) -> Result<Entry> {
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            &plan.branch,
+            path_text(&plan.path)?,
+            &plan.commit,
+        ],
+    )
+    .await?;
+    let entry = entries(repo)
+        .await?
+        .into_iter()
+        .find(|entry| entry.path == plan.path)
+        .context("Git did not register the new worktree")?;
+    ensure!(
+        entry.head.as_deref() == Some(&plan.commit),
+        "new worktree HEAD changed"
+    );
+    check_entry(&entry, &plan.branch, repo_path, home)?;
+    Ok(entry)
+}
+
 fn location(repo: &Path, under: &Path, name: &str, home: &Path) -> Result<PathBuf> {
+    let parent = workspace::Root::open(under, false, home)?;
+    destination(repo, &parent.descriptor_path().canonicalize()?, name)
+}
+
+fn validate_name(name: &str) -> Result<()> {
     ensure!(
         valid(name) && !name.starts_with('.'),
         "use a visible worktree name of letters, numbers, dashes, dots or underscores"
     );
-    let parent = workspace::Root::open(under, false, home)?;
-    let destination = parent.descriptor_path().canonicalize()?.join(name);
+    Ok(())
+}
+
+fn destination(repo: &Path, parent: &Path, name: &str) -> Result<PathBuf> {
+    validate_name(name)?;
+    let destination = parent.join(name);
     ensure!(
         destination != repo && !destination.starts_with(repo) && !repo.starts_with(&destination),
         "select a separate checkout outside the primary repository"
@@ -371,6 +599,7 @@ async fn git(root: &Path, args: &[&str]) -> Result<String> {
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")

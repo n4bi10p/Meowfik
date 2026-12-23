@@ -26,7 +26,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Goals and schedules.** Operators can save, revise and complete thread goals. Opt-in recurring UTC reviews coalesce missed intervals, save one checkpoint notice per revision in the schedule owner's private inbox, and make zero inference requests. The CLI and TUI support schedule and inbox controls. External notification delivery and additional job types remain open.
 
-**Isolated Git worktrees.** The local CLI creates a committed-base checkout on a separate branch and removes clean checkouts after their workers stop. Linked workers can inspect Git with a read-only grant to the primary checkout's metadata. The TUI runs reviewed edits directly in the linked checkout. Remote provisioning and parent-owned child execution remain open.
+**Isolated Git worktrees.** The local CLI creates a committed-base checkout on a separate branch and removes clean checkouts after their workers stop. An enrolled primary worker can list and create worktrees from the CLI or TUI. Approval pins the destination, branch and commit. Separately paired linked workers can inspect Git with a read-only grant to the primary checkout's metadata and run reviewed edits in the linked checkout. Parent-owned child execution remains open.
 
 **Patch sets.** An operator can review up to four file replacements at once. The gateway preflights every base version and records one receipt per applied file.
 

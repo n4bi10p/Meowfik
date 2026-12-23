@@ -33,6 +33,7 @@ pub struct Worker {
     pub public_browser: bool,
     pub browser_sessions: bool,
     pub browser_links: bool,
+    pub worktrees: bool,
     workspace: Option<String>,
 }
 impl Worker {
@@ -47,11 +48,19 @@ impl Worker {
     }
 
     pub async fn call_named(&self, id: String, op: Op) -> Result<String> {
+        let limit = if matches!(
+            op,
+            Op::WorktreeList | Op::WorktreePreview { .. } | Op::WorktreeCreate { .. }
+        ) {
+            Duration::from_secs(25)
+        } else {
+            Duration::from_secs(15)
+        };
         let (tx, rx) = oneshot::channel();
         self.tx
             .try_send((Job { id: id.clone(), op }, tx))
             .map_err(|_| anyhow::anyhow!("worker offline or busy"))?;
-        let reply = tokio::time::timeout(Duration::from_secs(15), rx)
+        let reply = tokio::time::timeout(limit, rx)
             .await
             .context("worker timed out, outcome unknown")?
             .context("worker disconnected, outcome unknown")?;
@@ -398,7 +407,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"worktrees":w.worktrees,"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -701,6 +710,8 @@ struct Grant {
     browser_sessions: bool,
     #[serde(default)]
     browser_links: bool,
+    #[serde(default)]
+    worktrees: bool,
     workspace: Option<String>,
 }
 async fn worker(
@@ -742,6 +753,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 browser_links: grant.public_browser
                     && grant.browser_sessions
                     && grant.browser_links,
+                worktrees: grant.worktrees,
                 workspace: grant.workspace,
             },
         );
