@@ -74,6 +74,9 @@ pub enum Action {
         /// Enable bounded literal search in this workspace.
         #[arg(long)]
         search: bool,
+        /// Trusted configuration for a sandboxed, self-contained HTML preview.
+        #[arg(long)]
+        browser_preview: Option<PathBuf>,
         /// Enable read-only Git status and diff in Bubblewrap.
         #[arg(long)]
         git_inspect: bool,
@@ -347,6 +350,7 @@ pub async fn run(action: Action) -> Result<()> {
             reconnect,
             project_instructions,
             search,
+            browser_preview,
             git_inspect,
             check_config,
         } => {
@@ -357,6 +361,10 @@ pub async fn run(action: Action) -> Result<()> {
             );
             store::private_state(&home)?;
             let root = workspace::Root::open(&root, allow_edits, &home)?;
+            let browser = browser_preview
+                .as_deref()
+                .map(|file| browser::Browser::open(file, &root, &home, &path))
+                .transpose()?;
             let journal = receipts::Journal::open(&home, hash(&client.token), checkpoints)?;
             let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config).await?;
             return worker_client::Runtime::new(
@@ -368,6 +376,7 @@ pub async fn run(action: Action) -> Result<()> {
                 project_instructions,
                 search,
             )
+            .with_browser(browser)
             .run(&client, reconnect)
             .await;
         }

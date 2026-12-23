@@ -18,6 +18,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/undo", "Review a restore from a worker checkpoint"),
     ("/git", "Inspect Git status and file diffs"),
     ("/fetch", "Review a public HTTPS page read"),
+    ("/preview", "Render the worker's registered HTML preview"),
     ("/check", "Review and run the worker check"),
     ("/skills", "List installed skills"),
     ("/skill", "Run a skill with a task"),

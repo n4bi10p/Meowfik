@@ -232,6 +232,21 @@ Start the gateway with one or more permitted origins, for example `meowfik serve
 
 The fetcher accepts HTTPS DNS names on port 443. It checks and pins the resolved public addresses, disables redirects and proxies, and requests the page without cookies or credentials. Responses are capped at 256 KiB. It returns source-linked text from HTML, plain text, Markdown or JSON. Treat the page content as untrusted. Dynamic browser sessions, forms and sign-in have separate milestones.
 
+## Preview a local page in Chromium
+
+On the worker host, install the pinned helper with `npm ci --prefix browser`. Use Node.js 20 or newer, current Chromium, and Bubblewrap with working unprivileged user namespaces. Register one self-contained HTML file under the workspace. This example uses the Google Chrome package path on Linux. Adjust the executable and installation paths for your machine.
+
+```toml
+html = "dist/index.html"
+node = "/usr/bin/node"
+playwright_core = "/home/operator/Meowfik/browser/node_modules/playwright-core"
+chromium = "/opt/google/chrome/chrome"
+```
+
+Start the worker with `meowfik worker --root /path/to/project --browser-preview /path/to/browser.toml`. Select it in the TUI and enter `/preview`, or run `meowfik chat --worker WORKER_ID /preview`. The worker opens a fresh browser, runs the page's inline script and returns an accessibility snapshot. Register pages you trust to execute. Use the actual Chromium binary inside its package, such as `/usr/lib/chromium/chromium` on Debian.
+
+The worker sends up to 32 KiB of workspace HTML into the sandbox through a private pipe. It runs Chromium with its sandbox enabled and Bubblewrap networking disabled. The preview handles the initial document request and blocks subresources, external navigation and service workers. Bundle scripts, styles and images inline. Use `/fetch` for a separate public page read. See [browser scope and acceptance](browser.md#worker-preview).
+
 ## Optional MCP
 
 `serve --mcp /absolute/path/to/server.json` starts a **trusted executable on the gateway** for discovery, then starts it again for each approved call. Example configuration for an already installed server follows.
@@ -256,6 +271,6 @@ The server receives a minimal PATH and no inherited model key. **It runs with th
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline smoke test started with 11,716 KiB RSS and peaked at 12,696 KiB. The TUI searched the workspace, ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. The single ARM64 release binary was 10,829,744 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline smoke test started with 11,700 KiB RSS and peaked at 12,804 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. The ARM64 release binary was 10,900,912 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

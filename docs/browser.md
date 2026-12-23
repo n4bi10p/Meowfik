@@ -14,6 +14,23 @@ The iPhone shows the same tab that Meowfik controls on the laptop. The user can 
 
 **Implementation choice.** Keep the Arduino binary Rust-only. On the laptop use a supervised Node.js helper with Playwright's supported API, matching browser build and versioned JSON messages over private pipes. Budget for the browser installation on the laptop. A pure Rust driver can be evaluated later against the same fixtures. Skip an independent browser daemon per integration. The Rust worker owns grants, deadlines, artifacts and durable operation IDs. MCP, ACP and CLI calls enter the same tool broker. Never expose a debug port, CDP endpoint, arbitrary JavaScript tool or a raw browser control socket to the model or tailnet.
 
+## Worker preview
+
+The first Chromium tool is `/preview`. It renders a registered, self-contained workspace HTML file in a new sandboxed browser, runs inline JavaScript and returns an accessibility snapshot capped at 8 KiB. It uses the worker's private pipes and keeps the Node runtime off the board. The worker mounts its trusted browser runtime and passes only the registered source file through stdin. Bubblewrap denies network access, gives Chromium an ephemeral filesystem and stops child processes when the helper is cancelled. Use a trusted page while the worker has no browser cgroup limits. The CLI and TUI setup is in the [terminal guide](terminal.md#preview-a-local-page-in-chromium).
+
+The preview uses [Playwright's context-wide routing](https://playwright.dev/docs/api/class-browsercontext#browser-context-route) for the synthetic document and a [locator accessibility snapshot](https://playwright.dev/docs/api/class-locator#locator-aria-snapshot) for the result. The [OpenCode snapshot implementation](https://github.com/anomalyco/opencode/blob/bd3006ee136168a4bca98a20f14e7a210ec3ecec/packages/desktop/crates/browser-pane/src/tools/snapshot/mod.rs#L22) informed the hard output bound. Browser input, retained sessions, public navigation and operator takeover are later slices of the design below.
+
+Run the process acceptance test after installing the pinned browser dependencies. It renders a page that changes its heading with inline JavaScript, checks for the new heading and an accessible button, and observes that the page's loopback image request never reaches a host listener.
+
+```sh
+MEOWFIK_TEST_NODE="$(command -v node)" \
+MEOWFIK_TEST_PLAYWRIGHT_CORE="$PWD/browser/node_modules/playwright-core" \
+MEOWFIK_TEST_CHROMIUM=/opt/google/chrome/chrome \
+  cargo test --locked -p meowfik --test gateway isolated_browser_preview -- --ignored --nocapture
+```
+
+One cold x86-64 Linux run took about 1.36 seconds from CLI submission through worker startup, snapshot and reply. A release TUI run also displayed the rendered heading and button after slash-menu selection. The warm snapshot and click targets below still need measurements.
+
 ## The interaction loop
 
 1. **Open or attach.** Create a dedicated browser context per permitted owner, workspace, trust level and task. Use an ephemeral context by default. A named persistent site profile needs separate enrollment, isolation, expiry and a clear sign-out/delete action. Never import the personal browser's cookie jar. Use one input controller per session and cap tabs.

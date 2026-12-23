@@ -68,6 +68,9 @@ impl Picker {
                     if row["checkpoints"] == true {
                         grants.push("checkpoints")
                     }
+                    if row["preview"] == true {
+                        grants.push("browser preview");
+                    }
                     (Some(id.to_owned()), grants.join(" · "))
                 };
                 choices.push(Choice {

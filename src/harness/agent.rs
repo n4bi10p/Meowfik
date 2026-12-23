@@ -269,7 +269,7 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     Ok(output)
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/cost · /skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON · /fetch HTTPS_URL";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/cost · /skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/fetch HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -282,6 +282,15 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         let tool = match verb {
             "/help" => return Ok(HELP.into()),
             "/cost" if arg.is_empty() => return Ok(pricing::summary(&s.usage()?)),
+            "/preview" if arg.is_empty() => {
+                let worker =
+                    worker.context("select an online worker with browser preview enabled")?;
+                ensure!(
+                    worker.preview,
+                    "browser preview is disabled on the selected worker"
+                );
+                return worker.call(Op::Preview).await;
+            }
             "/check" if arg.is_empty() => Tool::Check {},
             "/undo" => {
                 return edits::undo(

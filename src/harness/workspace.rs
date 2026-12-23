@@ -23,6 +23,7 @@ pub enum Op {
         query: String,
     },
     Instructions,
+    Preview,
     GitStatus,
     GitDiff {
         path: String,

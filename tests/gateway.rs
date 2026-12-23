@@ -44,6 +44,91 @@ fn output(c: &mut Command) -> Value {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     serde_json::from_slice(&o.stdout).unwrap()
 }
+
+#[test]
+#[ignore = "requires Node, Chromium, installed browser dependencies, and unprivileged user namespaces"]
+fn isolated_browser_preview_renders_scripts_and_never_fetches_host_resources() {
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("preview-")
+        .tempdir()
+        .unwrap();
+    let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    std::fs::write(
+        root.path().join("index.html"),
+        format!(
+            r#"
+<!doctype html><html lang="en"><body>
+<h1 id="title">Before JavaScript</h1>
+<script>document.getElementById('title').textContent = 'Rendered after running JavaScript'</script>
+<img src="http://{}/unexpected.png" alt="Image from the host">
+<button type="button">Download options</button>
+</body></html>
+"#,
+            trap.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let fixture = state.path().join("browser.toml");
+    let quote_path = |key| serde_json::to_string(&std::env::var(key).unwrap()).unwrap();
+    std::fs::write(
+        &fixture,
+        format!(
+            "html = \"index.html\"\nnode = {}\nplaywright_core = {}\nchromium = {}\n",
+            quote_path("MEOWFIK_TEST_NODE"),
+            quote_path("MEOWFIK_TEST_PLAYWRIGHT_CORE"),
+            quote_path("MEOWFIK_TEST_CHROMIUM"),
+        ),
+    )
+    .unwrap();
+    let cli = || command(&state.path().join("home"), &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port.to_string()]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker.token");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker = grant["device"].as_str().unwrap();
+    let _worker = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", &token)
+            .args(["worker", "--root"])
+            .arg(root.path())
+            .arg("--browser-preview")
+            .arg(&fixture),
+    );
+    wait(|| {
+        output(cli().arg("workers"))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["device"] == worker && row["preview"] == true)
+    });
+    let started = Instant::now();
+    let rendered = chat(cli().args(["chat", "--worker", worker, "/preview"]));
+    assert!(rendered.contains("Rendered index.html"));
+    assert!(rendered.contains("heading \"Rendered after running JavaScript\""));
+    assert!(rendered.contains("button \"Download options\""));
+    assert!(!rendered.contains("Before JavaScript"));
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    eprintln!(
+        "Cold isolated browser snapshot via worker and CLI: {:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn two_operators_worker_revoke_replay_and_stale_patch() {
     let state = tempfile::tempdir().unwrap();

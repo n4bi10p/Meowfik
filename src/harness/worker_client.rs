@@ -8,6 +8,7 @@ pub struct Runtime {
     root: Arc<workspace::Root>,
     journal: Arc<Mutex<receipts::Journal>>,
     sandbox: sandbox::Sandbox,
+    browser: Option<browser::Browser>,
     edits: bool,
     checkpoints: bool,
     project_instructions: bool,
@@ -28,6 +29,7 @@ impl Runtime {
             root: Arc::new(root),
             journal: Arc::new(Mutex::new(journal)),
             sandbox,
+            browser: None,
             edits,
             checkpoints,
             project_instructions,
@@ -35,17 +37,23 @@ impl Runtime {
         }
     }
 
+    pub fn with_browser(mut self, browser: Option<browser::Browser>) -> Self {
+        self.browser = browser;
+        self
+    }
+
     pub async fn run(&self, client: &Client, reconnect: bool) -> Result<()> {
         let root = self.root.descriptor_path().canonicalize()?;
         let workspace = workspace_scope(&root);
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}",
+            "worker?edits={}&receipts=true&git={}&check={}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={}",
             self.edits,
             self.sandbox.git(),
             self.sandbox.check(),
             self.checkpoints,
             self.project_instructions,
             self.search,
+            self.browser.is_some(),
         );
         let mut delay = Duration::from_millis(250);
         loop {
@@ -91,7 +99,20 @@ impl Runtime {
                 continue;
             };
             let reply = match &job.op {
-                Op::CheckRun { .. } => self.check(socket, &job).await?,
+                Op::CheckRun { .. } => {
+                    let task = self.sandbox.handle(&self.root, &job.op);
+                    cancellable(socket, &job.id, task, "workspace check cancelled").await?
+                }
+                Op::Preview => {
+                    let task = async {
+                        self.browser
+                            .as_ref()
+                            .context("browser preview is disabled")?
+                            .preview(self.root.clone())
+                            .await
+                    };
+                    cancellable(socket, &job.id, task, "browser preview cancelled").await?
+                }
                 Op::Instructions => {
                     let result = if self.project_instructions {
                         let root = self.root.clone();
@@ -144,26 +165,29 @@ impl Runtime {
                 .context("sending worker receipt timed out")??;
         }
     }
+}
 
-    async fn check(&self, socket: &mut Socket, job: &Job) -> Result<Reply> {
-        let task = self.sandbox.handle(&self.root, &job.op);
-        tokio::pin!(task);
-        let result = loop {
-            tokio::select! {
-                result=&mut task=>break result.map_err(|error|error.to_string()),
-                frame=receive(socket)=>{
-                    match frame? {
-                        WorkerFrame::Cancel{cancel} if cancel==job.id=>
-                            break Err("workspace check cancelled".into()),
-                        WorkerFrame::Cancel{..}=>continue,
-                        WorkerFrame::Job(_)=>bail!("unexpected job during running check"),
-                    }
+async fn cancellable(
+    socket: &mut Socket,
+    id: &str,
+    task: impl Future<Output = Result<String>>,
+    cancelled: &str,
+) -> Result<Reply> {
+    tokio::pin!(task);
+    let result = loop {
+        tokio::select! {
+            result=&mut task=>break result.map_err(|error|error.to_string()),
+            frame=receive(socket)=>{
+                match frame? {
+                    WorkerFrame::Cancel{cancel} if cancel==id=>break Err(cancelled.into()),
+                    WorkerFrame::Cancel{..}=>continue,
+                    WorkerFrame::Job(_)=>bail!("unexpected job during running operation"),
                 }
             }
-        };
-        Ok(Reply {
-            id: job.id.clone(),
-            result,
-        })
-    }
+        }
+    };
+    Ok(Reply {
+        id: id.into(),
+        result,
+    })
 }

@@ -27,6 +27,7 @@ pub struct Worker {
     pub checkpoints: bool,
     pub project_instructions: bool,
     pub search: bool,
+    pub preview: bool,
     workspace: Option<String>,
 }
 impl Worker {
@@ -191,7 +192,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -410,6 +411,8 @@ struct Grant {
     project_instructions: bool,
     #[serde(default)]
     search: bool,
+    #[serde(default)]
+    preview: bool,
     workspace: Option<String>,
 }
 async fn worker(
@@ -444,6 +447,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 checkpoints: grant.checkpoints,
                 project_instructions: grant.project_instructions,
                 search: grant.search,
+                preview: grant.preview,
                 workspace: grant.workspace,
             },
         );
@@ -451,7 +455,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
     struct Pending {
         id: String,
         reply: oneshot::Sender<Reply>,
-        cancel_check: bool,
+        cancellable: bool,
     }
     let mut pending: Option<Pending> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -463,8 +467,8 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 if s.db.auth(&user.digest).is_err() || seen.elapsed() > Duration::from_secs(35) {
                     break
                 }
-                if let Some(job)=&mut pending && job.cancel_check && job.reply.is_closed() {
-                    job.cancel_check=false;
+                if let Some(job)=&mut pending && job.cancellable && job.reply.is_closed() {
+                    job.cancellable=false;
                     let cancel=Message::Text(json!({"cancel":job.id}).to_string().into());
                     if !matches!(tokio::time::timeout(Duration::from_secs(5),socket.send(cancel)).await,Ok(Ok(()))) {
                         break
@@ -485,7 +489,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 pending = Some(Pending {
                     id:job.id,
                     reply,
-                    cancel_check:matches!(job.op,Op::CheckRun{..}),
+                    cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview),
                 });
             },
             msg = socket.recv() => {
