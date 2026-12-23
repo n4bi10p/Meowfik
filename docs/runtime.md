@@ -59,6 +59,8 @@ Start with a **client** on the worker owning the tool. Later expose a small read
 
 **First fixture** — a local stdio server offers a deterministic read tool and an approval-gated write. Simulate slow initialization, name collisions, malformed JSON, updated schemas, cancellation and a disconnect after the write. Prove that the MCP and built-in versions share authorization and receipts.
 
+The gateway currently supports operator-registered stdio and [Streamable HTTP 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) servers. Both share the namespace map, allowlist and approval checks. A loopback HTTP fixture covers bearer headers, session reuse within a single call, schema drift, an SSE result and disconnect without replay.
+
 ## Skills and project instructions
 
 Follow the [Agent Skills format](https://agentskills.io/specification). Support user skills in `~/.agents/skills/`, project skills in `.agents/skills/` and native Meowfik directories. Discover them on the worker that owns the workspace. Add compatibility imports for other approved directories later. Never recursively crawl home, reference clones or unrelated checkouts.

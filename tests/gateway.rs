@@ -45,6 +45,170 @@ fn output(c: &mut Command) -> Value {
     serde_json::from_slice(&o.stdout).unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_mcp_rechecks_schema_and_never_resends_an_uncertain_call() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    #[derive(Default)]
+    struct Counts {
+        opened: AtomicUsize,
+        closed: AtomicUsize,
+        invoked: AtomicUsize,
+        changed: AtomicBool,
+    }
+    let counts = Arc::new(Counts::default());
+    let posted = counts.clone();
+    let deleted = counts.clone();
+    let routes = Router::new().route("/mcp", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let counts = posted.clone();
+        async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-mcp-token");
+            assert_eq!(headers["accept"], "application/json, text/event-stream");
+            let method = body["method"].as_str().unwrap();
+            if method == "initialize" {
+                assert!(!headers.contains_key("mcp-session-id"));
+                let index = counts.opened.fetch_add(1, Ordering::SeqCst) + 1;
+                let session = format!("fixture-{index}");
+                return ([("mcp-session-id",session)], Json(json!({
+                    "jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}},
+                }))).into_response();
+            }
+            assert_eq!(headers["mcp-protocol-version"], "2025-06-18");
+            assert_eq!(headers["mcp-session-id"].to_str().unwrap(), format!("fixture-{}",counts.opened.load(Ordering::SeqCst)));
+            match method {
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => {
+                    let description = if counts.changed.load(Ordering::SeqCst) { "Drifted" } else { "Fixture tool" };
+                    Json(json!({"jsonrpc":"2.0","id":body["id"],"result":{"tools":[
+                        {"name":"echo","description":description,"inputSchema":{"type":"object"}},
+                    ]}})).into_response()
+                }
+                "tools/call" => {
+                    assert_eq!(body["params"]["name"], "echo");
+                    counts.invoked.fetch_add(1, Ordering::SeqCst);
+                    let notice = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\r\n\r\n";
+                    let result = if body["params"]["arguments"]["disconnect"] == true { String::new() } else {
+                        "data: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":6,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Remote tool result\"}]}}\r\n\r\n".into()
+                    };
+                    ([("content-type","text/event-stream")],format!("{notice}{result}")).into_response()
+                }
+                _ => panic!("unexpected MCP method {method}"),
+            }
+        }
+    }).delete(move |headers: HeaderMap| {
+        let counts = deleted.clone();
+        async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-mcp-token");
+            assert_eq!(headers["mcp-protocol-version"], "2025-06-18");
+            assert!(headers["mcp-session-id"].to_str().unwrap().starts_with("fixture-"));
+            counts.closed.fetch_add(1, Ordering::SeqCst);
+            StatusCode::NO_CONTENT
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("mcp.json");
+    std::fs::write(&config, json!({"namespace":"remote","endpoint":endpoint,"token_env":"FIXTURE_MCP_TOKEN","allow":["echo"]}).to_string()).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&temp.path().join("state"), &url);
+    let _gateway = launch(
+        cli()
+            .env("FIXTURE_MCP_TOKEN", "fixture-mcp-token")
+            .args([
+                "serve",
+                "--provider",
+                "offline",
+                "--port",
+                &port.to_string(),
+                "--mcp",
+            ])
+            .arg(&config),
+    );
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    assert_eq!(counts.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.closed.load(Ordering::SeqCst), 1);
+    let start =
+        |id: &str, command: &str| output(cli().args(["chat", "--id", id, "--detach", command]));
+    let decide = |run: &str| {
+        let mut approval = None;
+        wait(|| {
+            approval = output(cli().args(["log", "main"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["run"] == run && event["kind"] == "approval")
+                .map(|event| event["data"].clone());
+            approval.is_some()
+        });
+        let approval = approval.unwrap();
+        let review = approval["diff"].as_str().unwrap();
+        assert!(review.contains(&endpoint));
+        assert!(!review.contains("fixture-mcp-token"));
+        output(cli().args(["approve", approval["id"].as_str().unwrap()]));
+    };
+    let result = |run: &str, phase: &str| {
+        let mut report = None;
+        wait(|| {
+            report = output(cli().args(["log", "main"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["run"] == run && event["kind"] == phase)
+                .map(|event| event["data"].clone());
+            report.is_some()
+        });
+        report.unwrap()
+    };
+    let good = start("remote-one", "/mcp remote.echo {}");
+    assert_eq!(counts.invoked.load(Ordering::SeqCst), 0);
+    let run = good["run"].as_str().unwrap();
+    decide(run);
+    assert_eq!(result(run, "completed"), "Remote tool result");
+
+    let command = "/mcp remote.echo {\"disconnect\":true}";
+    let interrupted = start("remote-lost", command);
+    let run = interrupted["run"].as_str().unwrap();
+    decide(run);
+    assert!(
+        result(run, "failed")
+            .as_str()
+            .unwrap()
+            .contains("outcome uncertain")
+    );
+    assert_eq!(start("remote-lost", command)["run"], run);
+    assert_eq!(counts.invoked.load(Ordering::SeqCst), 2);
+
+    let changed = start("remote-schema", "/mcp remote.echo {}");
+    let run = changed["run"].as_str().unwrap();
+    counts.changed.store(true, Ordering::SeqCst);
+    decide(run);
+    assert!(
+        result(run, "failed")
+            .as_str()
+            .unwrap()
+            .contains("definitions changed")
+    );
+    assert_eq!(counts.invoked.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.opened.load(Ordering::SeqCst), 4);
+    assert_eq!(counts.closed.load(Ordering::SeqCst), 4);
+    mock.abort();
+}
+
 #[test]
 fn opted_in_goal_reviews_report_due_checkpoints_without_model_usage() {
     let home = tempfile::tempdir().unwrap();

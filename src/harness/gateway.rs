@@ -105,7 +105,7 @@ pub struct ServeOptions {
     /// Trusted directory containing NAME/SKILL.md instructions.
     #[arg(long)]
     skills: Option<PathBuf>,
-    /// Trusted stdio server configuration. Repeat for multiple namespaces.
+    /// Trusted MCP server configuration. Repeat for multiple namespaces.
     #[arg(long)]
     mcp: Vec<PathBuf>,
     /// Allow approved page reads from this HTTPS origin. Repeat to add origins.

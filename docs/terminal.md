@@ -284,6 +284,14 @@ The [stdio adapter](https://modelcontextprotocol.io/specification/2025-06-18/bas
 
 The server receives a minimal PATH and no inherited model key. **It runs with the gateway OS user's privileges, without a sandbox.** Discovery executes code before any call approval. Never use untrusted commands, project-supplied configurations or writable server binaries. Leave MCP disabled when testing untrusted projects.
 
+For a trusted remote server, replace `command` and `args` with an endpoint and an optional bearer token variable. The gateway uses that exact endpoint for discovery and for each reviewed call. HTTPS is required outside explicit loopback addresses.
+
+```json
+{"namespace":"notes","endpoint":"https://notes.example.org/mcp","token_env":"NOTES_MCP_TOKEN","allow":["lookup"]}
+```
+
+The remote adapter supports the [2025-06-18 Streamable HTTP transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) with JSON or SSE replies and bounded sessions. The token stays in the request headers. Discovery, revalidation and session closure use the same endpoint, with redirects disabled. If the result stream disconnects after dispatch, the turn records an uncertain outcome and leaves the tool call unrepeated. This adapter handles allowlisted tools with text responses. OAuth, resource subscriptions and newer MCP revisions remain separate work.
+
 ## Limits and recovery
 
 - Workers use directory-relative file descriptors and reject traversal, symlinks, hard-linked files, hidden components and several key extensions. Lists allow 100 visible entries and text files up to 32 KiB. These checks cannot identify every secret. Keep mounts, credentials, shared writable trees and active repositories outside the fixture.
@@ -294,6 +302,6 @@ The server receives a minimal PATH and no inherited model key. **It runs with th
 
 ## Local verification baseline
 
-On x86-64 Linux, the release gateway's offline smoke test started with 11,700 KiB RSS and peaked at 12,804 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. A separate release TUI smoke test created a goal, displayed its due checkpoint and completed it with zero model requests. The ARM64 release binary was 11,054,768 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
+On x86-64 Linux, the release gateway's offline smoke test started with 11,944 KiB RSS and peaked at 12,976 KiB. The TUI ran a failing sandbox check, approved a two-file patch, then reran the check successfully. An unrelated change in the checkout was preserved. The memory sample covers the gateway process alone. Separate release TUI runs verified a Chromium click, a due checkpoint with zero model requests, and an approved remote MCP result streamed from a loopback server. The ARM64 release binary was 11,085,232 bytes on disk. Actual UNO Q resource use and tailnet deployment remain unverified.
 
 Run `cargo test --locked`, `cargo fmt --check -p meowfik` and `cargo clippy --locked --all-targets -- -D warnings` to repeat the automated checks. The [gateway tests](../tests/gateway.rs) run separate gateway, operator and worker processes. They include a local streaming model fixture and a minimal stdio server. No API key or Tailscale connection is needed.

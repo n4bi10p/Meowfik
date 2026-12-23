@@ -1,5 +1,6 @@
-//! Trusted stdio servers are explicitly registered by the operator. Each
+//! Trusted MCP servers are explicitly registered by the operator. Each
 //! approved call verifies the selected server's allowlisted schemas again.
+mod remote;
 use super::*;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -10,15 +11,27 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
+const VERSION: &str = "2025-06-18";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+struct Settings {
     namespace: Option<String>,
-    command: PathBuf,
+    command: Option<PathBuf>,
     #[serde(default)]
     args: Vec<String>,
+    endpoint: Option<String>,
+    token_env: Option<String>,
     allow: Vec<String>,
+}
+struct Config {
+    namespace: Option<String>,
+    transport: Transport,
+    allow: Vec<String>,
+}
+enum Transport {
+    Stdio { command: PathBuf, args: Vec<String> },
+    Http(remote::Endpoint),
 }
 struct Mcp {
     config: Config,
@@ -105,13 +118,33 @@ impl Registry {
     }
 }
 
-struct Session {
+enum Session {
+    Process(StdioSession),
+    Http(remote::Session),
+}
+
+fn parse_reply(msg: Value, id: u8, method: &str) -> Result<Option<Value>> {
+    ensure!(msg["jsonrpc"] == "2.0", "invalid MCP response");
+    if msg.get("id").is_none() && msg["method"] == "notifications/message" {
+        return Ok(None);
+    }
+    ensure!(
+        msg["id"] == id
+            && msg.get("method").is_none()
+            && msg.get("error").is_none()
+            && msg["result"].is_object(),
+        "MCP request {method} failed or unexpected message"
+    );
+    Ok(Some(msg["result"].clone()))
+}
+
+struct StdioSession {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
-impl Session {
+impl StdioSession {
     async fn send(&mut self, msg: Value) -> Result<()> {
         let mut data = serde_json::to_vec(&msg)?;
         data.push(b'\n');
@@ -132,22 +165,15 @@ impl Session {
                 line.len() <= 65536 && line.ends_with(b"\n"),
                 "truncated or oversized MCP response"
             );
-            let msg: Value = serde_json::from_slice(&line)?;
-            ensure!(msg["jsonrpc"] == "2.0", "invalid MCP response");
-            if msg.get("id").is_none() && msg["method"] == "notifications/message" {
-                continue;
+            if let Some(result) = parse_reply(serde_json::from_slice(&line)?, id, method)? {
+                return Ok(result);
             }
-            ensure!(
-                msg["id"] == id && msg.get("error").is_none() && msg["result"].is_object(),
-                "MCP request {method} failed or unexpected message"
-            );
-            return Ok(msg["result"].clone());
         }
         bail!("too many MCP notifications")
     }
-    async fn open(config: &Config) -> Result<(Self, BTreeMap<String, Value>)> {
-        let mut child = Command::new(&config.command)
-            .args(&config.args)
+    fn open(command: &Path, args: &[String]) -> Result<Self> {
+        let mut child = Command::new(command)
+            .args(args)
             .current_dir("/")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -156,19 +182,45 @@ impl Session {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
-        let mut session = Self {
+        Ok(Self {
             input: child.stdin.take().context("MCP stdin")?,
             output: BufReader::new(child.stdout.take().context("MCP stdout")?),
             child,
+        })
+    }
+
+    async fn close(mut self) {
+        drop(self.input);
+        let _ = timeout(Duration::from_millis(500), self.child.wait()).await;
+    }
+}
+
+impl Session {
+    async fn rpc(&mut self, id: u8, method: &str, params: Value) -> Result<Value> {
+        match self {
+            Self::Process(process) => process.rpc(id, method, params).await,
+            Self::Http(http) => http.rpc(id, method, params).await,
+        }
+    }
+
+    async fn open(config: &Config) -> Result<(Self, BTreeMap<String, Value>)> {
+        let mut session = match &config.transport {
+            Transport::Stdio { command, args } => Self::Process(StdioSession::open(command, args)?),
+            Transport::Http(endpoint) => Self::Http(remote::Session::new(endpoint.clone())),
         };
-        let hello=session.rpc(1,"initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"meowfik","version":env!("CARGO_PKG_VERSION")}})).await?;
+        let hello=session.rpc(1,"initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"meowfik","version":env!("CARGO_PKG_VERSION")}})).await?;
         ensure!(
-            hello["protocolVersion"] == "2025-06-18" && hello["capabilities"]["tools"].is_object(),
+            hello["protocolVersion"] == VERSION && hello["capabilities"]["tools"].is_object(),
             "unsupported MCP server"
         );
-        session
-            .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .await?;
+        match &mut session {
+            Self::Process(process) => {
+                process
+                    .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                    .await?
+            }
+            Self::Http(http) => http.initialized().await?,
+        }
         let mut tools = BTreeMap::new();
         let mut cursor: Option<String> = None;
         let mut visited = HashSet::new();
@@ -211,15 +263,21 @@ impl Session {
         );
         Ok((session, tools))
     }
-    async fn close(mut self) {
-        drop(self.input);
-        let _ = timeout(Duration::from_millis(500), self.child.wait()).await;
+    async fn close(self) {
+        match self {
+            Self::Process(process) => process.close().await,
+            Self::Http(http) => http.close().await,
+        }
     }
 }
 
 impl Mcp {
     pub async fn load(path: PathBuf) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path)?;
         ensure!(
             file.metadata()?.is_file(),
             "MCP config must be a regular file"
@@ -227,24 +285,52 @@ impl Mcp {
         let mut contents = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(file, 16385), &mut contents)?;
         ensure!(contents.len() <= 16384, "MCP config exceeds 16 KiB");
-        let config: Config = serde_json::from_slice(&contents)?;
+        let settings: Settings = serde_json::from_slice(&contents)
+            .map_err(|_| anyhow::anyhow!("invalid MCP configuration"))?;
         ensure!(
-            config
+            settings
                 .namespace
                 .as_deref()
                 .is_none_or(|name| valid(name) && name.len() <= 16 && !name.contains('.')),
             "invalid MCP namespace"
         );
         ensure!(
-            config.command.is_absolute()
-                && !config.allow.is_empty()
-                && config.allow.len() <= 16
-                && config
+            !settings.allow.is_empty()
+                && settings.allow.len() <= 16
+                && settings
                     .allow
                     .iter()
                     .all(|n| valid(n) && n.len() <= 58 && !n.contains('.')),
-            "expected absolute command and explicit MCP allowlist"
+            "expected an explicit MCP allowlist"
         );
+        let transport = match (settings.command, settings.endpoint) {
+            (Some(command), None) => {
+                ensure!(
+                    command.is_absolute() && settings.token_env.is_none(),
+                    "stdio MCP requires an absolute command"
+                );
+                Transport::Stdio {
+                    command,
+                    args: settings.args,
+                }
+            }
+            (None, Some(endpoint)) => {
+                ensure!(
+                    settings.args.is_empty(),
+                    "MCP HTTP configuration cannot supply command arguments"
+                );
+                Transport::Http(remote::Endpoint::open(
+                    &endpoint,
+                    settings.token_env.as_deref(),
+                )?)
+            }
+            _ => bail!("choose an MCP command or endpoint"),
+        };
+        let config = Config {
+            namespace: settings.namespace,
+            transport,
+            allow: settings.allow,
+        };
         let (session, tools) = timeout(Duration::from_secs(10), Session::open(&config)).await??;
         session.close().await;
         Ok(Self { config, tools })
@@ -255,7 +341,10 @@ impl Mcp {
             args.is_object() && args.to_string().len() <= 16384,
             "invalid MCP arguments"
         );
-        let review = serde_json::to_string_pretty(&args)?;
+        let mut review = serde_json::to_string_pretty(&args)?;
+        if let Transport::Http(endpoint) = &self.config.transport {
+            review = format!("Endpoint {}\nArguments\n{review}", endpoint.url());
+        }
         ensure!(
             review == clean(&review),
             "cannot safely display MCP arguments"
@@ -265,20 +354,27 @@ impl Mcp {
             |namespace| format!("{namespace}.{name}"),
         );
         db.request(id,json!({"worker":"gateway MCP","path":qualified,"diff":review,"schema":hash(&definition.to_string())}))?;
-        while db.claim(id, store::Claim::External)?.is_none() {
+        while !db.approval_ready(id)? {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let response = timeout(Duration::from_secs(20), async {
+        let (operation, response) = timeout(Duration::from_secs(20), async {
             let (mut session, tools) = Session::open(&self.config).await?;
-            ensure!(
-                tools == self.tools,
-                "MCP definitions changed, restart and review"
-            );
-            let result = session
-                .rpc(6, "tools/call", json!({"name":name,"arguments":args}))
-                .await?;
+            let result = async {
+                ensure!(
+                    tools == self.tools,
+                    "MCP definitions changed, restart and review"
+                );
+                let operation = db
+                    .claim(id, store::Claim::External)?
+                    .context("MCP approval unavailable")?;
+                let result = session
+                    .rpc(6, "tools/call", json!({"name":name,"arguments":args}))
+                    .await?;
+                Ok::<_, anyhow::Error>((operation, result))
+            }
+            .await;
             session.close().await;
-            Ok::<_, anyhow::Error>(result)
+            result
         })
         .await
         .context("MCP deadline exceeded")??;
@@ -298,7 +394,10 @@ impl Mcp {
             .collect::<Result<Vec<_>>>()?
             .join("\n");
         ensure!(text.len() <= workspace::LIMIT, "oversized MCP result");
-        db.applied(id, json!({"tool":qualified,"result_sha256":hash(&text)}))?;
+        db.applied(
+            id,
+            json!({"operation":operation,"tool":qualified,"result_sha256":hash(&text)}),
+        )?;
         Ok(text)
     }
 }

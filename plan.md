@@ -22,7 +22,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Patch sets.** An operator can review up to four file replacements at once. The gateway preflights every base version and records one receipt per applied file.
 
-**Extensions.** The gateway can register multiple explicitly allowed stdio MCP servers, distinguish namespaced tools, and recheck the selected schema after approval.
+**Extensions.** The gateway can register multiple explicitly allowed stdio or Streamable HTTP MCP servers, distinguish namespaced tools, and recheck the selected schema after approval. Interrupted HTTP calls report uncertainty without redispatch.
 
 **Backups.** Online SQLite snapshots can be restored into a clean gateway directory. The restore smoke test checks a state snapshot taken while the original daemon is serving.
 
