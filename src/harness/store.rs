@@ -202,7 +202,13 @@ impl Db {
                 && cmd.text.len() <= 16384
                 && valid(&cmd.thread)
                 && valid(&cmd.id)
-                && cmd.worker.as_deref().is_none_or(valid),
+                && cmd.worker.as_deref().is_none_or(valid)
+                && cmd
+                    .worker_scope
+                    .as_deref()
+                    .is_none_or(|scope| cmd.worker.is_some()
+                        && scope.len() == 64
+                        && scope.bytes().all(|b| b.is_ascii_hexdigit())),
             "invalid turn"
         );
         let digest = hash(&serde_json::to_string(cmd)?);

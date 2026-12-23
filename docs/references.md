@@ -4,6 +4,19 @@ Eleven Git checkouts under `.references/` were inspected on 2026-12-23. All are 
 
 These decisions reuse design ideas. No implementation code from these projects has been incorporated. License labels reflect the checked-out top-level files. Before copying code, check individual file headers, nested projects and bundled dependencies, record provenance and preserve applicable license, attribution, modification and notice requirements. No license for Meowfik itself has been selected.
 
+## Patterns shipped in Meowfik
+
+| Reference | Adaptation |
+|---|---|
+| Hermes Agent | Startup identity, selected skills, and thread-scoped memory. |
+| OpenClaw | Key-only provider presets, distinct device roles and worker capability discovery. |
+| NemoClaw | Workspace isolation fails closed and the check process receives no model credentials. |
+| NanoClaw | Workers expose one registered root with read-only defaults. |
+| ZeroClaw | Bounded model steps, duplicate tool-call detection and daily output reservations. |
+| Claude Code | Operator-controlled, one-time permission for a specific reviewed action. See [Claude Code's permission model](https://code.claude.com/docs/en/permissions). |
+| OpenCode | Centered terminal composer, command picker, and reconnect with bounded backoff. |
+| T3 Code | Durable event cursors, operation receipts, and an ACP v1 adapter for local provider configuration. |
+
 ## T3 Code — Keep one thread across clients
 
 [b909bbbd0a8d](https://github.com/pingdotgg/t3code/tree/b909bbbd0a8da0c9b31b77dae3cc741a07d1b2ac) · Sparse · MIT · [LICENSE](https://github.com/pingdotgg/t3code/blob/b909bbbd0a8da0c9b31b77dae3cc741a07d1b2ac/LICENSE)

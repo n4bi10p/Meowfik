@@ -1,3 +1,4 @@
+mod acp;
 mod agent;
 mod client;
 mod feed;
@@ -26,6 +27,10 @@ fn uuid() -> String {
 fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
+fn workspace_scope(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    format!("{:x}", Sha256::digest(path.as_os_str().as_bytes()))
+}
 fn valid(s: &str) -> bool {
     !matches!(s, "" | "." | "..")
         && s.len() <= 100
@@ -52,6 +57,8 @@ struct Turn {
     id: String,
     text: String,
     worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_scope: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Job {

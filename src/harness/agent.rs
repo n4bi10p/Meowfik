@@ -265,6 +265,10 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
     let db = &s.db;
+    ensure!(
+        cmd.worker_scope.is_none() || worker.is_some(),
+        "worker is offline or belongs to a different ACP workspace"
+    );
     if text.starts_with('/') && verb != "/skill" {
         let tool = match verb {
             "/help" => return Ok(HELP.into()),

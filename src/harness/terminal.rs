@@ -215,6 +215,7 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
                     .submit(Turn {
                         thread: thread.clone(),
                         worker: worker.clone(),
+                        worker_scope: None,
                         text,
                         id,
                     })

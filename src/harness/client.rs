@@ -103,6 +103,15 @@ pub enum Action {
     Cancel {
         run: String,
     },
+    /// Run the Agent Client Protocol v1 bridge on stdin and stdout.
+    Acp {
+        /// The one working directory this bridge may open.
+        #[arg(long)]
+        root: PathBuf,
+        /// Optional live worker for the same registered directory.
+        #[arg(long)]
+        worker: Option<String>,
+    },
     /// Open the live terminal client.
     Tui {
         #[arg(long, default_value = "main")]
@@ -167,6 +176,9 @@ impl Client {
             bail!("gateway {status} · {}", clean(&response.text().await?))
         }
         Ok(response.json().await?)
+    }
+    pub async fn workers(&self) -> Result<Value> {
+        self.request("workers", None).await
     }
     pub async fn session(&self) -> Result<Value> {
         self.request("session", None).await
@@ -264,9 +276,10 @@ impl Client {
         sandbox: sandbox::Sandbox,
         edits: bool,
     ) -> Result<()> {
+        let workspace = workspace_scope(&root.descriptor_path().canonicalize()?);
         let mut socket = self
             .socket(&format!(
-                "worker?edits={edits}&receipts=true&git={}&check={}",
+                "worker?edits={edits}&receipts=true&git={}&check={}&workspace={workspace}",
                 sandbox.git(),
                 sandbox.check()
             ))
@@ -381,7 +394,7 @@ pub async fn run(action: Action) -> Result<()> {
             let sandbox = sandbox::Sandbox::open(&root, git_inspect, check_config).await?;
             return client.work(root, journal, sandbox, allow_edits).await;
         }
-        Action::Workers => client()?.request("workers", None).await?,
+        Action::Workers => client()?.workers().await?,
         Action::Threads => client()?.request("threads", None).await?,
         Action::Reconcile { run } => {
             ensure!(valid(&run), "invalid run id");
@@ -413,6 +426,7 @@ pub async fn run(action: Action) -> Result<()> {
                 .submit(Turn {
                     thread: thread.clone(),
                     worker,
+                    worker_scope: None,
                     id: id.unwrap_or_else(uuid),
                     text,
                 })
@@ -434,6 +448,7 @@ pub async fn run(action: Action) -> Result<()> {
         Action::Approve { approval } => client()?.decide("approve", &approval).await?,
         Action::Deny { approval } => client()?.decide("deny", &approval).await?,
         Action::Cancel { run } => client()?.decide("cancel", &run).await?,
+        Action::Acp { root, worker } => return acp::open(client()?, root, worker).await,
         Action::Tui { thread, worker } => return terminal::open(client()?, thread, worker).await,
     };
     crate::json(result)

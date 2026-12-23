@@ -24,6 +24,7 @@ pub struct Worker {
     receipts: bool,
     pub git: bool,
     pub check: bool,
+    workspace: Option<String>,
 }
 impl Worker {
     pub async fn call(&self, op: Op) -> Result<String> {
@@ -174,7 +175,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -199,7 +200,12 @@ async fn start(State(s): State<Server>, h: HeaderMap, Json(cmd): Json<Turn>) -> 
         let worker = cmd
             .worker
             .as_ref()
-            .and_then(|name| s.workers.lock().unwrap().get(name).cloned());
+            .and_then(|name| s.workers.lock().unwrap().get(name).cloned())
+            .filter(|worker| {
+                cmd.worker_scope
+                    .as_ref()
+                    .is_none_or(|scope| worker.workspace.as_ref() == Some(scope))
+            });
         let id = receipt["run"].as_str().unwrap().to_owned();
         tokio::spawn(async move {
             let stop = async {
@@ -342,6 +348,7 @@ struct Grant {
     git: bool,
     #[serde(default)]
     check: bool,
+    workspace: Option<String>,
 }
 async fn worker(
     State(s): State<Server>,
@@ -372,6 +379,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 receipts: grant.receipts,
                 git: grant.git,
                 check: grant.check,
+                workspace: grant.workspace,
             },
         );
     }

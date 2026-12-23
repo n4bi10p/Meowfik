@@ -104,6 +104,24 @@ For separate computers, put a tailnet-only HTTPS reverse proxy supporting WebSoc
 
 The authenticated API provides `GET /v1/session` for the configured model name, `GET /v1/threads`, `GET /v1/workers`, `GET /v1/threads/{thread}/events?after=0`, `POST /v1/turns`, `POST /v1/decisions/{approve|deny|cancel}/{id}`, and WebSockets at `/v1/control?thread=main&after=0` and `/v1/worker?edits=false`. Use an Authorization bearer header. Only `GET /v1/health` is anonymous. A turn contains `thread`, a client-generated `id`, `text` and an optional `worker` device ID.
 
+## Use the gateway from T3 Code
+
+Build the release binary on the T3 Code server. Add a [local ACP command](https://github.com/pingdotgg/t3code/blob/b909bbbd0a8da0c9b31b77dae3cc741a07d1b2ac/docs/user/providers-acp.md) in **Settings → Providers**. Use the absolute path to `meowfik` as the executable. Enter each argument on its own row.
+
+```text
+acp
+--root
+/absolute/path/to/project
+--worker
+WORKER_DEVICE_ID
+```
+
+The worker must be running for the same canonical directory. Omit `--worker` for model chat without project files. Set `MEOWFIK_URL` and `MEOWFIK_TOKEN_FILE` in the provider's environment when using a remote gateway. Model API keys stay on the gateway.
+
+The [ACP v1 bridge](https://agentclientprotocol.com/protocol/v1/prompt-turn) accepts text prompts, sends streaming updates, and handles cancellation. It rejects a different working directory, additional directories, and session-supplied MCP servers. The gateway's configured MCP tools and existing approval rules apply. When the bridge displays an approval request, switch to `meowfik tui --thread SESSION_ID` or use the CLI approval ID. T3 Code permission modes do not resolve Meowfik approvals.
+
+ACP sessions currently live for the lifetime of the bridge process. The underlying thread remains in the gateway and can be inspected or continued from the CLI or TUI after the process exits. Native ACP import and session reload remain open.
+
 ## Model, profile and skills
 
 Start the gateway with a built-in provider and enter its API key when prompted. For unattended use, supply the provider's key environment variable or use `--api-key-file` with a 0600 file. Bare `serve` still starts offline when no provider is configured.

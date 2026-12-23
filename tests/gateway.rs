@@ -763,3 +763,134 @@ async fn output_budget_holds_missing_usage_through_restart() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     mock.abort();
 }
+
+#[test]
+fn acp_uses_scoped_worker_and_gateway_approvals() {
+    use std::io::{BufRead, BufReader, Write};
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("acp-fixture-")
+        .tempdir()
+        .unwrap();
+    let target = root.path().join("doc");
+    std::fs::write(&target, "before").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port.to_string()]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker");
+    let grant = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker = grant["device"].as_str().unwrap();
+    let _worker = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--allow-edits", "--root"])
+            .arg(root.path()),
+    );
+    wait(|| output(cli().arg("workers")).to_string().contains(worker));
+    let mut bridge = Process(
+        cli()
+            .args(["acp", "--worker", worker, "--root"])
+            .arg(root.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = bridge.0.stdin.take().unwrap();
+    let stdout = bridge.0.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if sender
+                .send(serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut send = |v: Value| writeln!(input, "{v}").unwrap();
+    let next = || receiver.recv_timeout(Duration::from_secs(6)).unwrap();
+    let rpc = |id, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    send(rpc(1, "initialize", json!({"protocolVersion":1})));
+    assert_eq!(next()["result"]["protocolVersion"], 1);
+    send(rpc(
+        2,
+        "session/new",
+        json!({"cwd":state.path(),"mcpServers":[]}),
+    ));
+    assert_eq!(next()["error"]["code"], -32602);
+    send(rpc(
+        3,
+        "session/new",
+        json!({"cwd":root.path(),"mcpServers":[]}),
+    ));
+    let session = next()["result"]["sessionId"].as_str().unwrap().to_owned();
+    let request = |id, old, new| {
+        rpc(
+            id,
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[
+                {"type":"text","text":format!("/replace {}",json!({"path":"doc","old":old,"new":new}))}
+            ]}),
+        )
+    };
+    send(request(4, "before", "after"));
+    let await_approval = || {
+        let t = Instant::now();
+        loop {
+            let frame = next();
+            if frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Approval required"))
+            {
+                let threads = output(cli().arg("threads"));
+                assert_eq!(threads[0]["thread"], session);
+                return threads[0]["approval"].as_str().unwrap().to_owned();
+            }
+            assert!(t.elapsed() < Duration::from_secs(6));
+        }
+    };
+    let permit = await_approval();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
+    output(cli().args(["approve", &permit]));
+    loop {
+        let frame = next();
+        if frame["id"] == 4 {
+            assert_eq!(frame["result"]["stopReason"], "end_turn", "{frame}");
+            break;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+    send(request(5, "after", "wrong"));
+    let permit = await_approval();
+    send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}));
+    loop {
+        let frame = next();
+        if frame["id"] == 5 {
+            assert_eq!(frame["result"]["stopReason"], "cancelled", "{frame}");
+            break;
+        }
+    }
+    assert!(
+        !cli()
+            .args(["approve", &permit])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "after");
+    drop(bridge);
+    reader.join().unwrap();
+}
