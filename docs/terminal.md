@@ -196,7 +196,29 @@ no_stream_usage = true
 
 Run `meowfik serve --inference-config providers.toml` or select another profile with `--inference-profile local`. The same selectors are available through `MEOWFIK_INFERENCE_CONFIG` and `MEOWFIK_INFERENCE_PROFILE`. A selected file profile owns its endpoint and credential source. Legacy provider and endpoint variables do not override it. Explicit model and limit flags can override its ordinary settings. `meowfik model-status` identifies the active profile.
 
-The adapter reads SSE data lines and requires a finish reason and `[DONE]`. It rejects interrupted, repeated or parallel tool calls. `--no-stream-usage` omits the usage request field if the endpoint rejects it. `--no-model-tools` prevents inference from using workers or MCP. Use `--max-steps` and `--max-output-tokens` to change the defaults of six requests per turn and 2,048 generated tokens per request. `--context-bytes` limits serialized messages plus tool schemas, with a 128 KiB default. Under pressure, the gateway drops old conversation pairs first, then abbreviates large tool outputs while keeping the current request and tool-call associations intact. The TUI indicates when context was shortened. This is a byte limit. Check your provider's separate token limits. The run deadline is 360 seconds. Four concurrent runs are allowed, one per thread. Set `--daily-output-tokens N` to cap generated tokens across all turns for the UTC day. The gateway reserves the request's allowance before calling the provider and releases unused capacity when a complete stream reports usage. A disconnected or unmetered request retains its reservation through restart. `meowfik usage` shows reported input and output, held reservations and remaining capacity. The limit covers output tokens. Use the provider's own limit for currency and charges for inputs or external tools.
+The adapter reads SSE data lines and requires a finish reason and `[DONE]`. It rejects interrupted, repeated or parallel tool calls. `--no-stream-usage` omits the usage request field if the endpoint rejects it. `--no-model-tools` prevents inference from using workers or MCP. Use `--max-steps` and `--max-output-tokens` to change the defaults of six requests per turn and 2,048 generated tokens per request. `--context-bytes` limits serialized messages plus tool schemas, with a 128 KiB default. Under pressure, the gateway drops old conversation pairs first, then abbreviates large tool outputs while keeping the current request and tool-call associations intact. The TUI indicates when context was shortened. Check your provider's separate token limits. The run deadline is 360 seconds. Four concurrent runs are allowed, one per thread. Set `--daily-output-tokens N` to cap generated tokens across all turns for the UTC day. The gateway reserves the request's allowance before calling the provider and releases unused capacity when a complete stream reports usage. A disconnected or unmetered request retains its reservation through restart.
+
+### Track and limit spend
+
+Use `meowfik usage` for JSON or `/cost` in the TUI for today's token counts, model spend estimates and held reservations. Pricing is opt-in. Configure rates for a fixed model and use its provider's maximum billable input per request, including any hidden prompt and tool-schema tokens. Rates are in microdollars per million tokens and the daily limit is in microdollars. These are illustrative rates for a $1 daily ceiling.
+
+```toml
+[profiles.metered]
+provider = "custom"
+endpoint = "https://inference.example.org/v1/chat/completions"
+model = "your-fixed-model"
+key_env = "METERED_API_KEY"
+daily_spend_microusd = 1000000
+
+[profiles.metered.pricing]
+input_token_ceiling = 32768
+input_microusd_per_million = 1000000
+output_microusd_per_million = 4000000
+```
+
+The gateway holds enough for the configured maximum billable input plus the allowed output before sending each request. It can shrink output to fit the combined token and currency limits. A complete stream with both counts settles the estimate at the configured rates. Missing usage keeps the full reservation for that UTC day. If a provider reports counts above the configured ceiling, or earlier requests that UTC day lack pricing, the currency cap pauses new requests for the rest of the day. Leave out `daily_spend_microusd` to estimate spend without applying a cap. OpenRouter profiles with pricing require a fixed upstream model and set the [request price filter](https://openrouter.ai/docs/guides/routing/provider-selection#max-price).
+
+Meowfik's ceiling depends on accurate rates, a true upper bound for billable input and the endpoint honoring the requested output cap. Invoices can include fees outside this estimate. Set your [provider-side credit or key limit](https://openrouter.ai/docs/api_reference/limits) for account-wide enforcement.
 
 **Data leaving the gateway** includes the selected profile, skill, relevant facts, recent conversation, enabled tool definitions and requested tool results. A selected worker permits the model to read accessible files without an extra prompt. A model can request a replacement, which requires your review. Use only workspaces whose contents you are comfortable sending to that provider.
 

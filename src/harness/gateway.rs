@@ -57,6 +57,15 @@ pub struct Server {
     pub mcp: Option<Arc<mcp::Registry>>,
     pub web: Arc<web_fetch::Web>,
 }
+impl Server {
+    pub fn usage(&self) -> Result<Value> {
+        let config = self.provider.as_ref().map(|p| &p.config);
+        self.db.usage(
+            config.and_then(|c| c.daily_output_tokens),
+            config.and_then(|c| c.daily_spend_microusd),
+        )
+    }
+}
 type Api<T> = std::result::Result<T, (StatusCode, String)>;
 fn bad(e: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::CONFLICT, e.to_string())
@@ -164,19 +173,13 @@ async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
         "max_steps": s.provider.as_ref().map(|p| p.config.max_steps),
         "context_bytes": s.provider.as_ref().map(|p| p.config.context_bytes),
         "daily_output_tokens": s.provider.as_ref().and_then(|p| p.config.daily_output_tokens),
+        "daily_spend_microusd": s.provider.as_ref().and_then(|p| p.config.daily_spend_microusd),
         "model_tools": s.provider.as_ref().is_some_and(|p| p.config.tools_enabled),
     })))
 }
 async fn usage(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;
-    Ok(Json(
-        s.db.usage(
-            s.provider
-                .as_ref()
-                .and_then(|p| p.config.daily_output_tokens),
-        )
-        .map_err(bad)?,
-    ))
+    Ok(Json(s.usage().map_err(bad)?))
 }
 async fn threads(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;

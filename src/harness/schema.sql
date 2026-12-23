@@ -19,9 +19,12 @@ CREATE TABLE IF NOT EXISTS inference_requests (
  id TEXT PRIMARY KEY, run TEXT NOT NULL, day INTEGER NOT NULL,
  reserved INTEGER NOT NULL, input INTEGER, output INTEGER);
 CREATE INDEX IF NOT EXISTS inference_by_day ON inference_requests(day);
+CREATE TABLE IF NOT EXISTS inference_costs (
+ request TEXT PRIMARY KEY, reserved INTEGER NOT NULL, estimated INTEGER,
+ exceeded INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS acp_sessions (
  id TEXT PRIMARY KEY, device TEXT NOT NULL, workspace TEXT NOT NULL, worker TEXT);
 CREATE INDEX IF NOT EXISTS acp_sessions_scope ON acp_sessions(device, workspace, worker, id);
 CREATE TABLE IF NOT EXISTS memory_versions (
  id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL DEFAULT 1);
-PRAGMA user_version=5;
+PRAGMA user_version=6;

@@ -31,7 +31,7 @@ pub enum Action {
     Providers,
     /// Show the model and limits of the connected gateway.
     ModelStatus,
-    /// Show reported usage and held output tokens for the current UTC day.
+    /// Show token usage, estimated costs and reservations for the current UTC day.
     Usage,
     /// Mint a device credential locally on the gateway host.
     Pair {

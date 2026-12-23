@@ -7,6 +7,7 @@ mod edits;
 mod feed;
 mod gateway;
 mod mcp;
+mod pricing;
 mod providers;
 mod receipts;
 mod sandbox;

@@ -110,6 +110,8 @@ struct Profile {
     key_file: Option<PathBuf>,
     max_output_tokens: Option<u32>,
     daily_output_tokens: Option<u32>,
+    daily_spend_microusd: Option<u64>,
+    pricing: Option<pricing::Pricing>,
     max_steps: Option<u8>,
     context_bytes: Option<u32>,
     #[serde(default)]
@@ -186,6 +188,8 @@ pub struct Config {
     pub max_output_tokens: u32,
     pub context_bytes: u32,
     pub daily_output_tokens: Option<u32>,
+    pub daily_spend_microusd: Option<u64>,
+    pub pricing: Option<pricing::Pricing>,
     stream_usage: bool,
 }
 
@@ -218,6 +222,8 @@ impl Options {
             .or_else(|| env("MEOWFIK_INFERENCE_PROFILE"));
         let mut named = None;
         let mut named_key_env = None;
+        let mut daily_spend_microusd = None;
+        let mut pricing = None;
         if let Some(file) = file {
             if self.provider == Some(Kind::Offline) {
                 return Ok(None);
@@ -227,6 +233,38 @@ impl Options {
                 "select a named profile or set a provider and endpoint directly"
             );
             let (name, profile) = read_profile(&file, profile_name)?;
+            daily_spend_microusd = profile.daily_spend_microusd;
+            pricing = profile.pricing;
+            if let Some(price) = pricing {
+                price.validate()?;
+                let fixed_model = profile
+                    .model
+                    .as_deref()
+                    .context("pricing requires an explicit profile model")?;
+                ensure!(
+                    self.model
+                        .as_deref()
+                        .is_none_or(|model| model == fixed_model),
+                    "select a different pricing profile to change its model"
+                );
+                if profile.provider == Kind::Openrouter {
+                    ensure!(
+                        fixed_model.split_once('/').is_some_and(|(vendor, name)| {
+                            vendor != "openrouter"
+                                && !vendor.is_empty()
+                                && !name.is_empty()
+                                && !name.contains(':')
+                        }),
+                        "priced OpenRouter profiles require a fixed model without routing suffixes"
+                    );
+                }
+            }
+            ensure!(
+                daily_spend_microusd
+                    .is_none_or(|limit| pricing.is_some()
+                        && (1..=pricing::MAX_DAILY_SPEND).contains(&limit)),
+                "daily_spend_microusd requires a valid pricing table and positive budget"
+            );
             named = Some(name);
             named_key_env = profile.key_env;
             self.provider = Some(profile.provider);
@@ -339,6 +377,8 @@ impl Options {
             max_output_tokens,
             context_bytes,
             daily_output_tokens: self.daily_output_tokens,
+            daily_spend_microusd,
+            pricing,
             tools_enabled: !self.no_model_tools,
             stream_usage: !self.no_stream_usage,
         }))
@@ -382,6 +422,9 @@ impl Config {
         }
         if self.kind == Kind::Deepseek {
             request["thinking"] = json!({"type":"disabled"});
+        }
+        if let Some(pricing) = self.pricing.filter(|_| self.kind == Kind::Openrouter) {
+            request["provider"] = json!({"max_price":pricing.router_price_filter()});
         }
         request
     }
@@ -514,6 +557,41 @@ mod tests {
         assert_eq!(config.url.host_str(), Some("openrouter.ai"));
         assert_eq!(config.model, "vendor/model");
         assert_eq!(config.max_steps, 3);
+    }
+
+    #[test]
+    fn priced_openrouter_profile_pins_its_model_and_caps_provider_rates() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("rates.toml");
+        let profile = r#"
+[profiles.default]
+provider = "openrouter"
+model = "vendor/fixture"
+daily_spend_microusd = 1000000
+
+[profiles.default.pricing]
+input_token_ceiling = 4096
+input_microusd_per_million = 125000
+output_microusd_per_million = 2000000
+"#;
+        std::fs::write(&path, profile)?;
+        let flags = ["--inference-config", path.to_str().context("fixture path")?];
+        let load = |flags: &[&str]| {
+            options(flags).resolve(
+                |key| (key == "OPENROUTER_API_KEY").then(|| "fixture".into()),
+                |_| unreachable!(),
+            )
+        };
+        let config = load(&flags)?.context("priced fixture")?;
+        let body = config.request(&[], None, 4);
+        assert_eq!(
+            body["provider"]["max_price"],
+            json!({"prompt":0.125,"completion":2.0,"request":0})
+        );
+        assert!(load(&[flags[0], flags[1], "--model", "vendor/other"]).is_err());
+        std::fs::write(&path, profile.replace("vendor/fixture", "openrouter/auto"))?;
+        assert!(load(&flags).is_err());
+        Ok(())
     }
     #[test]
     fn named_profiles_select_their_own_endpoint_and_key_source() -> Result<()> {

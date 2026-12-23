@@ -4,6 +4,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show all commands"),
+    ("/cost", "Show today's model usage and cost estimates"),
     ("/remember", "Save a fact in this thread"),
     ("/recall", "Search thread memory"),
     ("/memory", "List saved facts and revisions"),

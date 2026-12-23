@@ -770,6 +770,128 @@ async fn output_budget_holds_missing_usage_through_restart() {
     mock.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inference_spend_reserves_across_concurrent_turns_cancellation_and_restart() {
+    use axum::{Json, Router, body::Body, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider_calls = calls.clone();
+    let closed = Arc::new(AtomicBool::new(false));
+    let stream_closed = closed.clone();
+    struct StreamEnd(Arc<AtomicBool>);
+    impl Drop for StreamEnd {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let router = Router::new().route("/chat", post(move |Json(body): Json<Value>| {
+        let index = provider_calls.fetch_add(1, Ordering::SeqCst);
+        let stream_closed = stream_closed.clone();
+        async move {
+            if index == 0 {
+                assert_eq!(body["max_tokens"], 4);
+                return Body::from(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"settled\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+                    "data: [DONE]\n\n"
+                ));
+            }
+            assert_eq!(index, 1, "a rejected run reached the provider");
+            assert_eq!(body["max_tokens"], 3);
+            let first = futures_util::stream::once(async {
+                Ok::<_, std::convert::Infallible>("data: {\"choices\":[{\"delta\":{\"content\":\"waiting\"}}]}\n\n")
+            });
+            use futures_util::StreamExt;
+            let stream_end = StreamEnd(stream_closed);
+            let pending = futures_util::stream::once(async move {
+                let _stream_end = stream_end;
+                std::future::pending::<Result<&str, std::convert::Infallible>>().await
+            });
+            Body::from_stream(first.chain(pending))
+        }
+    }));
+    let mock = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("providers.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[profiles.default]
+provider = "custom"
+endpoint = "{endpoint}"
+model = "fixture"
+no_api_key = true
+max_output_tokens = 4
+daily_spend_microusd = 24
+
+[profiles.default.pricing]
+input_token_ceiling = 10
+input_microusd_per_million = 1000000
+output_microusd_per_million = 2000000
+"#
+        ),
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home.path().join("state"), &url);
+    let launch_gateway = || {
+        launch(
+            cli()
+                .args(["serve", "--port", &port.to_string(), "--inference-config"])
+                .arg(&config),
+        )
+    };
+    let gateway = launch_gateway();
+    let ready = || cli().arg("threads").output().unwrap().status.success();
+    wait(ready);
+    let usage = || output(cli().arg("usage"));
+    assert!(chat(cli().args(["chat", "first"])).contains("settled"));
+    assert_eq!(usage()["cost_estimated_microusd"], 7);
+    assert_eq!(usage()["cost_remaining_microusd"], 17);
+    let second = output(cli().args(["chat", "--thread", "waiting", "--detach", "second"]));
+    let run = second["run"].as_str().unwrap();
+    wait(|| {
+        output(cli().args(["log", "waiting"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "delta" && event["data"] == "waiting")
+    });
+    assert_eq!(usage()["cost_reserved_microusd"], 16);
+    let assert_rejected = || {
+        let blocked = cli()
+            .args(["chat", "--thread", "other", "blocked"])
+            .output()
+            .unwrap();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stdout).contains("spend budget exhausted"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    };
+    assert_rejected();
+    output(cli().args(["cancel", run]));
+    wait(|| closed.load(Ordering::SeqCst));
+    assert_eq!(usage()["cost_reserved_microusd"], 16);
+    drop(gateway);
+    let _restored = launch_gateway();
+    wait(ready);
+    assert_eq!(usage()["cost_remaining_microusd"], 1);
+    assert_rejected();
+    let cost = chat(cli().args(["chat", "/cost"]));
+    assert!(cost.contains("Estimated $0.000007 · held $0.000016"));
+    mock.abort();
+}
+
 #[test]
 fn acp_uses_scoped_worker_and_gateway_approvals() {
     use std::io::{BufRead, BufReader, Write};

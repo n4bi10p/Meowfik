@@ -12,6 +12,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Worker checks and model usage.** Running sandbox checks can be cancelled without disconnecting the worker. The gateway can enforce a daily output-token budget with reservations that survive restart and reduce the context size without splitting old message pairs or active tool calls.
 
+**Currency reservations.** Named model profiles can track estimated inference spend and set a daily ceiling at configured rate and token bounds. The CLI and TUI show estimated spend and money held for requests with missing usage. A streaming fixture verifies concurrent enforcement and cancellation.
+
 **Terminal integration.** The ACP v1 bridge starts scoped sessions, streams updates, and accepts cancellation. It lists, loads and resumes saved sessions within their registered workspace. It keeps approvals in the gateway so an operator can review them from the CLI or TUI.
 
 **Memory.** Thread facts support listing, revision-checked corrections, and deletion without reusing IDs. Trusted personal files and opt-in workspace AGENTS.md are wired into prompts. Migration preserves facts from earlier gateways.
@@ -24,7 +26,7 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Web reading.** Public page reads are available on opt-in HTTPS origins, with URL review, pinned DNS and bounded extraction. Interactive browser control remains open.
 
-**Next backend work** covers extending workspace checks, provider-side currency limits and board measurements.
+**Next backend work** covers interactive browser control, long-session steering, and live provider and board measurements.
 
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
 
@@ -54,7 +56,8 @@ The [scripted Ratatui demo](src/tui.rs) uses OpenCode's collapsible session layo
 - [x] Day 3 — Pair two CLI clients, stream events and test device revocation.
 - [x] Day 4 — Connect a separate local worker process and restrict reads to a disposable workspace.
 - [x] Day 5 — Load the default persona and test streaming, tool validation and interrupted responses with a scripted provider.
-- [ ] Day 5 — Enforce spending limits and exercise cancellation during live inference.
+- [x] Day 5 — Exercise estimated spend limits and streaming cancellation with a controlled provider.
+- [ ] Day 5 — Exercise pricing, usage and cancellation with a live hosted provider and provider-side credit limits.
 - [x] Day 6 — Preview and approve one version-checked patch from the second client.
 - [ ] Day 7 — Interrupt the connection and restart mid-edit. Measure board resource use and test recovery on the physical device.
 - [x] Day 7 — Reconcile receipts and restore a live gateway snapshot into fresh state.

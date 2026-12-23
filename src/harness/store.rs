@@ -10,6 +10,42 @@ use std::{
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
+pub struct InferenceReservation {
+    id: String,
+    pub output: u32,
+    pricing: Option<pricing::Pricing>,
+}
+
+struct Spend {
+    estimated: u64,
+    reserved: u64,
+    unpriced: u64,
+    exceeded: u64,
+}
+
+impl Spend {
+    fn for_day(db: &Connection, day: u64) -> Result<Self> {
+        Ok(db.query_row(
+            "SELECT coalesce(sum(c.estimated),0),
+                    coalesce(sum(CASE WHEN c.estimated IS NULL THEN c.reserved ELSE 0 END),0),
+                    count(*)-count(c.request),coalesce(sum(c.exceeded),0)
+             FROM inference_requests r LEFT JOIN inference_costs c ON c.request=r.id WHERE r.day=?1",
+            [day],
+            |row| Ok(Self {
+                estimated: row.get(0)?, reserved: row.get(1)?,
+                unpriced: row.get(2)?, exceeded: row.get(3)?,
+            }),
+        )?)
+    }
+
+    fn remaining(&self, limit: u64) -> u64 {
+        if self.unpriced > 0 || self.exceeded > 0 {
+            return 0;
+        }
+        limit.saturating_sub(self.estimated.saturating_add(self.reserved))
+    }
+}
+
 pub fn private_state(home: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -557,49 +593,79 @@ impl Db {
     pub fn reserve_inference(
         &self,
         run: &str,
-        per_request: u32,
-        daily_limit: Option<u32>,
-    ) -> Result<(String, u32)> {
+        config: &providers::Config,
+    ) -> Result<InferenceReservation> {
         let day = crate::now() / 86400;
         self.write(|db| {
-            ensure!(phase(db,run)?=="running","run stopped");
-            let granted=if let Some(limit)=daily_limit {
-                let used=db.query_row(
+            ensure!(phase(db, run)? == "running", "run stopped");
+            let mut output = config.max_output_tokens;
+            if let Some(limit) = config.daily_output_tokens {
+                let used = db.query_row(
                     "SELECT coalesce(sum(coalesce(output,reserved)),0) FROM inference_requests WHERE day=?1",
-                    [day],|row|row.get::<_,u64>(0),
+                    [day], |row| row.get::<_, u64>(0),
                 )?;
-                (u64::from(limit).saturating_sub(used).min(per_request.into())) as u32
-            }else{per_request};
-            ensure!(granted>0,"gateway daily output token budget exhausted");
-            let id=uuid();
+                output = u64::from(limit).saturating_sub(used).min(output.into()) as u32;
+                ensure!(output > 0, "gateway daily output token budget exhausted");
+            }
+            if let Some(limit) = config.daily_spend_microusd {
+                let price = config.pricing.context("daily spend limit requires pricing")?;
+                let spend = Spend::for_day(db, day)?;
+                ensure!(spend.unpriced == 0, "unpriced inference already ran today; spend limit starts next UTC day");
+                ensure!(spend.exceeded == 0, "provider exceeded a pricing bound; spend limit paused for this UTC day");
+                output = price.fit(output, spend.remaining(limit));
+                ensure!(output > 0, "gateway daily inference spend budget exhausted");
+            }
+            let id = uuid();
             db.execute("INSERT INTO inference_requests (id,run,day,reserved) VALUES (?1,?2,?3,?4)",
-                params![id,run,day,granted])?;
-            Ok((id,granted))
+                params![id, run, day, output])?;
+            if let Some(price) = config.pricing {
+                db.execute("INSERT INTO inference_costs (request,reserved) VALUES (?1,?2)",
+                    params![id, price.reserve(output)])?;
+            }
+            Ok(InferenceReservation { id, output, pricing: config.pricing })
         })
     }
 
     pub fn settle_inference(
         &self,
         run: &str,
-        request: &str,
+        request: &InferenceReservation,
         input: Option<u64>,
         output: Option<u64>,
     ) -> Result<()> {
         self.write(|db| {
+            let exceeded = request
+                .pricing
+                .is_some_and(|price| price.exceeded(input, output, request.output));
             let output = output.filter(|value| *value <= 1_000_000_000);
             let input = input.filter(|value| *value <= 1_000_000_000);
             db.execute(
                 "UPDATE inference_requests SET input=?3,output=?4 WHERE id=?1 AND run=?2",
-                params![request, run, input, output],
+                params![request.id, run, input, output],
             )?;
+            let estimated = request
+                .pricing
+                .zip(input.zip(output))
+                .map(|(price, (i, o))| price.cost(i, o));
+            if request.pricing.is_some() {
+                db.execute(
+                    "UPDATE inference_costs SET estimated=?2,exceeded=?3 WHERE request=?1",
+                    params![request.id, estimated, exceeded],
+                )?;
+            }
             if (input.is_some() || output.is_some()) && phase(db, run)? == "running" {
-                emit(db, run, "usage", &json!({"input":input,"output":output}))?;
+                let mut usage = json!({"input":input,"output":output});
+                if request.pricing.is_some() {
+                    usage["cost_estimated_microusd"] = json!(estimated);
+                    usage["cost_bound_exceeded"] = json!(exceeded);
+                }
+                emit(db, run, "usage", &usage)?;
             }
             Ok(())
         })
     }
 
-    pub fn usage(&self, limit: Option<u32>) -> Result<Value> {
+    pub fn usage(&self, output_limit: Option<u32>, spend_limit: Option<u64>) -> Result<Value> {
         let day = crate::now() / 86400;
         self.with(|db| {
             let (count, input, output, reserved): (u64, u64, u64, u64) = db.query_row(
@@ -610,10 +676,14 @@ impl Db {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
             let remaining =
-                limit.map(|limit| u64::from(limit).saturating_sub(output.saturating_add(reserved)));
+                output_limit.map(|limit| u64::from(limit).saturating_sub(output.saturating_add(reserved)));
+            let spend = Spend::for_day(db, day)?;
             Ok(json!({
                 "utc_day":day,"requests":count,"input_reported":input,"output_reported":output,
-                "output_reserved":reserved,"output_limit":limit,"output_remaining":remaining
+                "output_reserved":reserved,"output_limit":output_limit,"output_remaining":remaining,
+                "cost_estimated_microusd":spend.estimated,"cost_reserved_microusd":spend.reserved,
+                "cost_unpriced_requests":spend.unpriced,"cost_bound_exceeded_requests":spend.exceeded,
+                "cost_limit_microusd":spend_limit,"cost_remaining_microusd":spend_limit.map(|limit| spend.remaining(limit))
             }))
         })
     }

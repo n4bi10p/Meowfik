@@ -269,7 +269,7 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     Ok(output)
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON · /fetch HTTPS_URL";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/cost · /skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON · /fetch HTTPS_URL";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -281,6 +281,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     if text.starts_with('/') && verb != "/skill" {
         let tool = match verb {
             "/help" => return Ok(HELP.into()),
+            "/cost" if arg.is_empty() => return Ok(pricing::summary(&s.usage()?)),
             "/check" if arg.is_empty() => Tool::Check {},
             "/undo" => {
                 return edits::undo(
@@ -507,12 +508,8 @@ impl Provider {
         db: &Db,
         id: &str,
     ) -> Result<Completion> {
-        let (reservation, output_limit) = db.reserve_inference(
-            id,
-            self.config.max_output_tokens,
-            self.config.daily_output_tokens,
-        )?;
-        let request = self.config.request(messages, tools, output_limit);
+        let reservation = db.reserve_inference(id, &self.config)?;
+        let request = self.config.request(messages, tools, reservation.output);
         db.event(id, "model", json!(self.config.model))?;
         let mut request_builder = self.client.post(self.config.url.clone()).json(&request);
         if let Some(key) = &self.config.key {
