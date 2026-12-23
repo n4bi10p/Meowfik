@@ -177,6 +177,9 @@ impl Client {
         }
         Ok(response.json().await?)
     }
+    pub async fn threads(&self) -> Result<Value> {
+        self.request("threads", None).await
+    }
     pub async fn workers(&self) -> Result<Value> {
         self.request("workers", None).await
     }
@@ -395,7 +398,7 @@ pub async fn run(action: Action) -> Result<()> {
             return client.work(root, journal, sandbox, allow_edits).await;
         }
         Action::Workers => client()?.workers().await?,
-        Action::Threads => client()?.request("threads", None).await?,
+        Action::Threads => client()?.threads().await?,
         Action::Reconcile { run } => {
             ensure!(valid(&run), "invalid run id");
             client()?

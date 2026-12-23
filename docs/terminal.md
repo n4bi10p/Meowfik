@@ -32,6 +32,7 @@ The welcome screen centers the pixel cat and composer. In a conversation the com
 | Keys | Action |
 |---|---|
 | **/** or **Ctrl+P** in an empty draft | Open the command picker. Type to filter, use **↑** and **↓** to select and **Tab** to fill. The footer shows argument syntax. |
+| **Ctrl+T**, **Ctrl+W** | Find or open a gateway thread, or pick an online worker. Type a new name in the thread picker to open an empty thread. Drafts are kept in memory when switching threads. |
 | **↑** and **↓** outside the picker | Recall messages from the thread. Move down past the newest message to restore the draft. |
 | **←**, **→**, **Home**, **End**, **Backspace**, **Delete** | Edit the draft. Pasting multiple lines keeps them together in terminals with bracketed paste support. |
 | **Enter** | Submit a complete command or message. On a partial command it fills the highlighted choice. |

@@ -167,7 +167,11 @@ impl View {
         } else if self.approval.is_some() {
             keys(&[("ctrl+x", "cancel run")])
         } else {
-            keys(&[("/", "commands"), ("↑", "history")])
+            keys(&[
+                ("/", "commands"),
+                ("ctrl+t", "threads"),
+                ("ctrl+w", "workers"),
+            ])
         };
         let right = if palette {
             Line::from(format!(
@@ -307,5 +311,8 @@ impl View {
             menu,
             home,
         );
+        if let Some(picker) = &self.picker {
+            picker.draw(f);
+        }
     }
 }

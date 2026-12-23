@@ -1,6 +1,7 @@
 mod brand;
 mod editor;
 mod layout;
+mod picker;
 mod transcript;
 
 use super::*;
@@ -9,8 +10,12 @@ use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEventKind, KeyModifiers,
 };
 use feed::{Feed, Update};
+use picker::{Kind, Picker};
 use ratatui::prelude::*;
-use std::{collections::VecDeque, io::IsTerminal};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::IsTerminal,
+};
 
 const BG: Color = Color::Rgb(17, 17, 19);
 const TILE: Color = Color::Rgb(28, 28, 31);
@@ -39,11 +44,13 @@ struct View {
     model: Option<String>,
     usage: Option<(u64, u64)>,
     help_requested: bool,
+    picker: Option<Picker>,
 }
 
 enum Action {
     Exit,
     Submit(String),
+    Pick(Kind),
     Continue,
 }
 impl View {
@@ -65,6 +72,8 @@ impl View {
                 edit.dismissed = true
             }
             (Esc, _) | (Char('c'), true) => return Exit,
+            (Char('t'), true) => return Pick(Kind::Threads),
+            (Char('w'), true) => return Pick(Kind::Workers),
             (PageUp | PageDown, _) => {
                 let forward = (key.code == PageDown) == self.approval.is_some();
                 self.scroll = if forward {
@@ -113,13 +122,12 @@ impl View {
         Continue
     }
 }
-pub async fn open(client: Client, thread: String, worker: Option<String>) -> Result<()> {
-    ensure!(
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-        "use chat or log for pipes"
-    );
-    let mut feed = Feed::open(client.clone(), thread.clone(), 0).await?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Update>>(128);
+type EventReceiver = tokio::sync::mpsc::Receiver<Result<Update>>;
+type EventReader = tokio::task::JoinHandle<()>;
+
+async fn subscribe(client: &Client, thread: &str) -> Result<(EventReceiver, EventReader)> {
+    let mut feed = Feed::open(client.clone(), thread.to_owned(), 0).await?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Update>>(128);
     let reader = tokio::spawn(async move {
         loop {
             let update = feed.next().await;
@@ -129,6 +137,15 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
             }
         }
     });
+    Ok((rx, reader))
+}
+
+pub async fn open(client: Client, mut thread: String, mut worker: Option<String>) -> Result<()> {
+    ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "use chat or log for pipes"
+    );
+    let (mut rx, mut reader) = subscribe(&client, &thread).await?;
     // Older gateways lack session metadata. The event stream still works there.
     let session = tokio::time::timeout(Duration::from_secs(2), client.session())
         .await
@@ -143,11 +160,12 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
         crossterm::execute!(std::io::stdout(), EnableBracketedPaste)?;
         let mut view = View {
             legacy_gateway: session.is_null(),
-            model,
+            model: model.clone(),
             ..View::default()
         };
         let mut dirty = true;
         let mut pending: Option<(String, String)> = None;
+        let mut drafts = HashMap::new();
         loop {
             for _ in 0..128 {
                 let Ok(e) = rx.try_recv() else { break };
@@ -171,7 +189,7 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
             dirty = true;
             let key = match event::read()? {
                 event::Event::Key(key) => key,
-                event::Event::Paste(s) if view.approval.is_none() => {
+                event::Event::Paste(s) if view.approval.is_none() && view.picker.is_none() => {
                     let paste =
                         clean(&s.replace("\r\n", "\n").replace('\r', "\n")).replace('\t', "    ");
                     if view.editor.text.len() + paste.len() > 16384 {
@@ -183,9 +201,95 @@ pub async fn open(client: Client, thread: String, worker: Option<String>) -> Res
                 }
                 _ => continue,
             };
+            if let Some(picker) = &mut view.picker {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                if key.code == KeyCode::Esc {
+                    view.picker = None;
+                    continue;
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if key.code == KeyCode::Char('c') {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if let Some(choice) = picker.key(key.code) {
+                    let kind = picker.kind;
+                    view.picker = None;
+                    if kind == Kind::Workers {
+                        if worker != choice.worker {
+                            worker = choice.worker;
+                            pending = None;
+                        }
+                    } else if thread != choice.id {
+                        match tokio::time::timeout(
+                            Duration::from_secs(3),
+                            subscribe(&client, &choice.id),
+                        )
+                        .await
+                        {
+                            Ok(Ok((new_rx, new_reader))) => {
+                                reader.abort();
+                                reader = new_reader;
+                                rx = new_rx;
+                                if drafts.len() >= 64 {
+                                    drafts.clear()
+                                }
+                                drafts.insert(
+                                    thread,
+                                    (
+                                        std::mem::take(&mut view.editor.text),
+                                        pending.take(),
+                                        worker.take(),
+                                    ),
+                                );
+                                thread = choice.id;
+                                let (draft, request, saved_worker) = drafts
+                                    .remove(&thread)
+                                    .unwrap_or((String::new(), None, choice.worker));
+                                pending = request;
+                                worker = saved_worker;
+                                view = View {
+                                    legacy_gateway: session.is_null(),
+                                    model: model.clone(),
+                                    ..View::default()
+                                };
+                                view.editor.set(draft);
+                            }
+                            Ok(Err(error)) => view.notice = clean(&error.to_string()),
+                            Err(_) => view.notice = "Could not subscribe to that thread".into(),
+                        }
+                    }
+                }
+                continue;
+            }
             let text = match view.key(key) {
                 Action::Exit => return Ok(()),
                 Action::Continue => continue,
+                Action::Pick(kind) => {
+                    let records = tokio::time::timeout(Duration::from_secs(3), async {
+                        match kind {
+                            Kind::Threads => client.threads().await,
+                            Kind::Workers => client.workers().await,
+                        }
+                    })
+                    .await;
+                    match records {
+                        Ok(Ok(rows)) => {
+                            let current = if kind == Kind::Threads {
+                                thread.clone()
+                            } else {
+                                worker.clone().unwrap_or_default()
+                            };
+                            view.picker = Some(Picker::new(kind, rows, current));
+                        }
+                        Ok(Err(error)) => view.notice = clean(&error.to_string()),
+                        Err(_) => view.notice = "Gateway lookup timed out".into(),
+                    }
+                    continue;
+                }
                 Action::Submit(text) => text,
             };
             if view.reconnecting {

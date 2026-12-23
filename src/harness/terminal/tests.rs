@@ -133,3 +133,38 @@ fn streaming_reply_is_not_duplicated() {
     view.accept(item("completed", json!("answer")));
     assert_eq!(render(&mut view, 80, 24).matches("answer").count(), 1);
 }
+
+#[test]
+fn pickers_filter_threads_and_preserve_worker_capabilities() {
+    let mut picker = Picker::new(
+        Kind::Threads,
+        json!([{"thread":"work","state":"approval","worker":"laptop"}]),
+        "main".into(),
+    );
+    picker.key(KeyCode::Char('w'));
+    let current = picker.key(KeyCode::Enter).unwrap();
+    assert_eq!(current.id, "work");
+    assert_eq!(current.worker.as_deref(), Some("laptop"));
+
+    let mut picker = Picker::new(Kind::Threads, json!([]), "main".into());
+    for letter in "fresh".chars() {
+        picker.key(KeyCode::Char(letter));
+    }
+    assert_eq!(picker.key(KeyCode::Enter).unwrap().id, "fresh");
+    let mut view = View {
+        picker: Some(picker),
+        ..View::default()
+    };
+    assert!(render(&mut view, 80, 24).contains("Open or start thread"));
+
+    let mut picker = Picker::new(
+        Kind::Workers,
+        json!([{"device":"laptop","edits":true,"git":true}]),
+        "".into(),
+    );
+    picker.key(KeyCode::Down);
+    assert_eq!(
+        picker.key(KeyCode::Enter).unwrap().worker.as_deref(),
+        Some("laptop")
+    );
+}
