@@ -127,10 +127,10 @@ impl Bridge {
                 result=feed.next()=>result?,
                 change=cancel.changed(),if !cancelled=>{
                     cancelled=true;
-                    if change.is_ok() && *cancel.borrow() {
-                        if let Err(error)=self.client.decide("cancel",run).await {
-                            self.output.chunk(session,&format!("\nCancel request: {}\n",clean(&error.to_string()))).await?;
-                        }
+                    if change.is_ok() && *cancel.borrow()
+                        && let Err(error)=self.client.decide("cancel",run).await
+                    {
+                        self.output.chunk(session,&format!("\nCancel request: {}\n",clean(&error.to_string()))).await?;
                     }
                     continue;
                 }
