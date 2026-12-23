@@ -254,7 +254,7 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
     Ok(output)
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON";
+pub const HELP: &str = "/list [dir] · /read path · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/skills · /skill name task · /mcp [tool JSON]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON · /fetch HTTPS_URL";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -283,6 +283,18 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                 ("staged", path) if !path.is_empty() => Tool::GitStaged { path: path.into() },
                 _ => bail!("try /git status, /git diff PATH or /git staged PATH"),
             },
+            "/fetch" => {
+                return s
+                    .web
+                    .fetch(
+                        db,
+                        id,
+                        web_fetch::Fetch {
+                            url: arg.trim().to_owned(),
+                        },
+                    )
+                    .await;
+            }
             "/mcp" => {
                 let mcp = s.mcp.as_ref().context("MCP disabled")?;
                 if arg.is_empty() {
@@ -393,6 +405,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
     if let Some(mcp) = &s.mcp {
         definitions.extend(mcp.definitions())
     }
+    if s.web.enabled() {
+        definitions.push(s.web.definition());
+    }
     let definitions =
         (!definitions.is_empty() && provider.config.tools_enabled).then(|| json!(definitions));
     let schemas = serde_json::to_vec(&definitions)?.len();
@@ -424,7 +439,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             "repeated tool call"
         );
         messages.push(json!({"role":"assistant","content":reply.text,"tool_calls":[{"id":reply.call,"type":"function","function":{"name":reply.name,"arguments":reply.args}}]}));
-        let result = if let Some(name) = reply.name.strip_prefix("mcp_") {
+        let result = if reply.name == "web_fetch" {
+            s.web.fetch(db, id, serde_json::from_value(args)?).await?
+        } else if let Some(name) = reply.name.strip_prefix("mcp_") {
             s.mcp
                 .as_ref()
                 .context("MCP disabled")?

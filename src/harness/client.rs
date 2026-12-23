@@ -21,6 +21,9 @@ pub enum Action {
         /// Trusted stdio server configuration. Repeat for multiple namespaces.
         #[arg(long)]
         mcp: Vec<PathBuf>,
+        /// Allow approved page reads from this HTTPS origin. Repeat to add origins.
+        #[arg(long = "web-origin")]
+        web_origins: Vec<String>,
         #[command(flatten)]
         inference: providers::Options,
     },
@@ -324,7 +327,8 @@ pub async fn run(action: Action) -> Result<()> {
             skills,
             mcp,
             inference,
-        } => return gateway::serve(home, port, profile, skills, mcp, inference).await,
+            web_origins,
+        } => return gateway::serve(home, port, profile, skills, mcp, inference, web_origins).await,
         Action::Providers => providers::Kind::catalog(),
         Action::ModelStatus => client()?.session().await?,
         Action::Usage => client()?.request("usage", None).await?,

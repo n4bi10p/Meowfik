@@ -15,6 +15,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/patch", "Review a small set of file replacements"),
     ("/undo", "Review a restore from a worker checkpoint"),
     ("/git", "Inspect Git status and file diffs"),
+    ("/fetch", "Review a public HTTPS page read"),
     ("/check", "Review and run the worker check"),
     ("/skills", "List installed skills"),
     ("/skill", "Run a skill with a task"),
@@ -56,6 +57,7 @@ impl Editor {
         Some(match command {
             "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
             "/undo" => "/undo <operation ID from the file receipt>",
+            "/fetch" => "/fetch <HTTPS page on a configured origin>",
             "/git" => "/git status | /git diff PATH | /git staged PATH",
             "/remember" => "/remember <fact>",
             "/recall" => "/recall <search terms>",

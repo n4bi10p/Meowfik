@@ -265,7 +265,7 @@ impl Mcp {
             |namespace| format!("{namespace}.{name}"),
         );
         db.request(id,json!({"worker":"gateway MCP","path":qualified,"diff":review,"schema":hash(&definition.to_string())}))?;
-        while db.claim(id, store::Claim::Mcp)?.is_none() {
+        while db.claim(id, store::Claim::External)?.is_none() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let response = timeout(Duration::from_secs(20), async {

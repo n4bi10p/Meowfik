@@ -1400,3 +1400,60 @@ fn backup_restores_live_gateway_state_without_overwriting() {
     assert!(facts.contains("board from snapshot"));
     assert!(!facts.contains("board after snapshot"));
 }
+
+#[test]
+fn web_fetch_requires_an_enrolled_origin_and_an_approved_url() {
+    let state = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("state"), &url);
+    let _gateway = launch(cli().args([
+        "serve",
+        "--port",
+        &port.to_string(),
+        "--web-origin",
+        "https://example.org",
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    assert!(
+        !cli()
+            .args(["chat", "/fetch https://not-registered.invalid/"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    output(cli().args([
+        "chat",
+        "--detach",
+        "/fetch https://example.org/docs?q=fixture",
+    ]));
+    let status = || output(cli().arg("threads"))[0].clone();
+    wait(|| status()["state"] == "approval");
+    let permit = status()["approval"].as_str().unwrap().to_owned();
+    let events = output(cli().args(["log", "main"]));
+    let approval = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "approval")
+        .unwrap();
+    assert_eq!(
+        approval["data"]["path"],
+        "https://example.org/docs?q=fixture"
+    );
+    output(cli().args(["deny", &permit]));
+    assert_eq!(status()["state"], "denied");
+    let events = output(cli().args(["log", "main"]));
+    assert!(
+        !events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "receipt")
+    );
+}

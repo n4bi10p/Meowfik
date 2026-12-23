@@ -202,6 +202,12 @@ The binary includes the starter IDENTITY, SOUL and AGENTS Markdown files. `serve
 
 Start the workspace worker with `--project-instructions` to include its root `AGENTS.md` in model turns. The gateway reads it once per turn, only from the selected workspace, and caps it at 8 KiB. It is supplied as untrusted project context. Actual worker grants and approvals remain independent. `serve --skills DIR` loads up to 128 trusted `DIR/name/SKILL.md` files at startup, each up to 16 KiB. Use `/skills` to list and `/skill name task` to apply instructions to one turn. Skill files do not launch scripts or grant tools.
 
+## Read a public web page
+
+Start the gateway with one or more permitted origins, for example `meowfik serve --web-origin https://example.org`. Use `/fetch https://example.org/` from the CLI or TUI. The model can also propose a fetch when model tools are active. Each read shows the exact URL for approval before the gateway resolves or requests it.
+
+The fetcher accepts HTTPS DNS names on port 443. It checks and pins the resolved public addresses, disables redirects and proxies, and requests the page without cookies or credentials. Responses are capped at 256 KiB. It returns source-linked text from HTML, plain text, Markdown or JSON. Treat the page content as untrusted. Dynamic browser sessions, forms and sign-in have separate milestones.
+
 ## Optional MCP
 
 `serve --mcp /absolute/path/to/server.json` starts a **trusted executable on the gateway** for discovery, then starts it again for each approved call. Example configuration for an already installed server follows.

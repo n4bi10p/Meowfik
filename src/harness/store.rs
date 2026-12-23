@@ -34,7 +34,7 @@ pub enum Claim<'a> {
         edits: &'a [EditIntent<'a>],
     },
     Check,
-    Mcp,
+    External,
 }
 
 pub fn edit_operation(approval: &str, index: usize) -> String {

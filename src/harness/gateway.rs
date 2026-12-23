@@ -54,6 +54,7 @@ pub struct Server {
     pub profile: Arc<String>,
     pub skills: Arc<agent::Skills>,
     pub mcp: Option<Arc<mcp::Registry>>,
+    pub web: Arc<web_fetch::Web>,
 }
 type Api<T> = std::result::Result<T, (StatusCode, String)>;
 fn bad(e: anyhow::Error) -> (StatusCode, String) {
@@ -90,6 +91,7 @@ pub async fn serve(
     skills: Option<PathBuf>,
     mcp: Vec<PathBuf>,
     inference: providers::Options,
+    web_origins: Vec<String>,
 ) -> Result<()> {
     let db = Db::open(&home)?;
     let lock = std::fs::File::create(home.join("serve.lock"))?;
@@ -108,6 +110,7 @@ pub async fn serve(
     } else {
         Some(Arc::new(mcp::Registry::load(mcp).await?))
     };
+    let web = Arc::new(web_fetch::Web::from_origins(web_origins)?);
     let credentials = home.join("operator.token");
     if db.devices()?.as_array().is_some_and(Vec::is_empty) {
         db.pair("operator", &credentials)?;
@@ -145,6 +148,7 @@ pub async fn serve(
             profile,
             skills,
             mcp,
+            web,
             workers: Default::default(),
         });
     axum::serve(listener, app).await?;
