@@ -5,7 +5,7 @@ use std::collections::HashSet;
 pub(super) struct ToolLoop {
     actions: HashSet<String>,
     observations: Vec<Observation>,
-    checked: bool,
+    checks: HashSet<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -16,7 +16,7 @@ struct Observation {
 
 pub(super) enum Call {
     Observe(String),
-    Check,
+    Check(String),
     Edit,
     Action,
 }
@@ -51,16 +51,17 @@ impl Stop {
 
 impl ToolLoop {
     pub(super) fn admit(&mut self, name: &str, args: &Value) -> std::result::Result<Call, Stop> {
+        // Check arguments here carry the worker's reviewed command fingerprint.
+        let key = hash(&format!("{name}\0{args}"));
         if name == "check" {
-            return if self.checked {
+            return if self.checks.contains(&key) {
                 Err(Stop::CheckAlreadyRan)
             } else {
-                Ok(Call::Check)
+                Ok(Call::Check(key))
             };
         }
 
         // Names and parsed arguments identify a call independently of the provider's call ID.
-        let key = hash(&format!("{name}\0{args}"));
         if matches!(
             name,
             "list"
@@ -69,6 +70,7 @@ impl ToolLoop {
                 | "git_status"
                 | "git_diff"
                 | "git_staged"
+                | "check_list"
                 | "browser_snapshot"
         ) {
             match self.observations.as_slice() {
@@ -98,8 +100,10 @@ impl ToolLoop {
                 });
                 return;
             }
-            Call::Check => self.checked = true,
-            Call::Edit => self.checked = false,
+            Call::Check(key) => {
+                self.checks.insert(key);
+            }
+            Call::Edit => self.checks.clear(),
             Call::Action => {}
         }
         self.observations.clear();

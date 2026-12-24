@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS schedule_reviews (
  coalesced INTEGER NOT NULL, notifications INTEGER NOT NULL, PRIMARY KEY(owner,name,occurrence));
 CREATE TABLE IF NOT EXISTS scheduled_check_bindings (
  owner TEXT NOT NULL, name TEXT NOT NULL, worker TEXT NOT NULL, workspace TEXT NOT NULL,
- fingerprint TEXT NOT NULL, PRIMARY KEY(owner,name));
+ fingerprint TEXT NOT NULL, check_name TEXT, PRIMARY KEY(owner,name));
 CREATE TABLE IF NOT EXISTS scheduled_check_reviews (
  owner TEXT NOT NULL, name TEXT NOT NULL, occurrence INTEGER NOT NULL, operation TEXT NOT NULL UNIQUE,
  state TEXT NOT NULL, output TEXT, PRIMARY KEY(owner,name,occurrence));
@@ -77,4 +77,4 @@ CREATE TABLE IF NOT EXISTS inbox_notices (
  schedule TEXT NOT NULL, goal INTEGER NOT NULL, revision INTEGER NOT NULL,
  created_at INTEGER NOT NULL, read_at INTEGER, UNIQUE(owner,goal,revision));
 CREATE INDEX IF NOT EXISTS inbox_by_owner ON inbox_notices(owner,id);
-PRAGMA user_version=16;
+PRAGMA user_version=17;

@@ -25,6 +25,7 @@ pub struct Worker {
     receipts: bool,
     pub git: bool,
     pub check: bool,
+    pub check_catalog: bool,
     pub checkpoints: bool,
     pub project_instructions: bool,
     pub search: bool,
@@ -502,7 +503,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"browser_scroll":w.browser_scroll,"browser_row_click":w.browser_row_click,"browser_search_fill":w.browser_search_fill,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"check_catalog":w.check_catalog,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"browser_scroll":w.browser_scroll,"browser_row_click":w.browser_row_click,"browser_search_fill":w.browser_search_fill,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -854,6 +855,8 @@ struct Grant {
     #[serde(default)]
     check: bool,
     #[serde(default)]
+    check_catalog: bool,
+    #[serde(default)]
     checkpoints: bool,
     #[serde(default)]
     project_instructions: bool,
@@ -915,6 +918,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 receipts: grant.receipts,
                 git: grant.git,
                 check: grant.check,
+                check_catalog: grant.check && grant.check_catalog,
                 checkpoints: grant.checkpoints,
                 project_instructions: grant.project_instructions,
                 search: grant.search,

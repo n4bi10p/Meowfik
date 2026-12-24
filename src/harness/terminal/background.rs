@@ -138,10 +138,13 @@ fn schedule_line(s: &Schedule) -> String {
     } else {
         "review"
     };
-    let base = format!(
+    let mut base = format!(
         "{} · {} · {} · every {} min",
         s.name, s.thread, s.state, s.every_minutes
     );
+    if let Some(name) = &s.check_name {
+        base.push_str(&format!(" · check {}", clean(name)));
+    }
     if s.state == "active" {
         format!(
             "{base} · next {kind} in {} min",

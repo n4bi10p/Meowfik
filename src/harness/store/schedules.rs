@@ -46,6 +46,8 @@ pub struct Schedule {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_name: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,13 +88,14 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         next_at: row.get(4)?,
         state: row.get(5)?,
         check_worker: row.get(6)?,
+        check_name: row.get(7)?,
     })
 }
 
 fn read_schedule(db: &Connection, owner: &str, name: &str) -> Result<Option<Schedule>> {
     Ok(db
         .query_row(
-            "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker
+            "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker,c.check_name
          FROM goal_schedules s LEFT JOIN scheduled_check_bindings c USING (owner,name)
          WHERE s.owner=?1 AND s.name=?2",
             params![owner, name],
@@ -163,7 +166,7 @@ impl Db {
     pub fn schedules(&self, owner: &str) -> Result<Vec<Schedule>> {
         self.with(|db| {
             let mut stmt = db.prepare_cached(
-                "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker
+                "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker,c.check_name
                  FROM goal_schedules s LEFT JOIN scheduled_check_bindings c USING (owner,name)
                  WHERE s.owner=?1 AND s.state!='cancelled' ORDER BY s.name LIMIT 64",
             )?;

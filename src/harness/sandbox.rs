@@ -1,5 +1,8 @@
 use super::*;
-use std::process::{ExitStatus, Stdio};
+use std::{
+    collections::BTreeMap,
+    process::{ExitStatus, Stdio},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
@@ -8,6 +11,7 @@ use tokio::{
 
 const OUTPUT_LIMIT: u64 = 12 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(10);
+const CHECK_LIMIT: usize = 16;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -15,35 +19,191 @@ pub struct Check {
     pub argv: Vec<String>,
 }
 
+impl Check {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.argv.is_empty()
+                && self.argv.len() <= 32
+                && self
+                    .argv
+                    .iter()
+                    .all(|arg| clean(arg) == *arg && !arg.contains(['\n', '\t'])),
+            "expected a bounded JSON array of command arguments"
+        );
+        ensure!(
+            self.argv[0].starts_with("/usr/bin/") || self.argv[0].starts_with("/workspace/"),
+            "use an absolute /usr/bin or /workspace executable in check configuration"
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn valid_check_name(name: &str) -> bool {
+    valid(name) && name.len() <= 64 && name != "list"
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CheckConfig {
+    Legacy(Vec<String>),
+    Catalog(CatalogConfig),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogConfig {
+    default: String,
+    checks: Vec<NamedCheck>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedCheck {
+    name: String,
+    argv: Vec<String>,
+}
+
+struct Checks {
+    default: String,
+    commands: BTreeMap<String, Check>,
+}
+
+impl Checks {
+    fn load(path: &Path, root: &workspace::Root) -> Result<Self> {
+        let path = path.canonicalize()?;
+        root.reject_inside(&path)?;
+        let meta = path.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() <= 16384,
+            "use a regular check configuration file up to 16 KiB"
+        );
+        let config: CheckConfig = serde_json::from_slice(&std::fs::read(path)?)?;
+        let (default, entries) = match config {
+            CheckConfig::Legacy(argv) => (
+                "default".to_owned(),
+                vec![NamedCheck {
+                    name: "default".into(),
+                    argv,
+                }],
+            ),
+            CheckConfig::Catalog(config) => (config.default, config.checks),
+        };
+        ensure!(
+            (1..=CHECK_LIMIT).contains(&entries.len()),
+            "register one to sixteen workspace checks"
+        );
+        let mut commands = BTreeMap::new();
+        for NamedCheck { name, argv } in entries {
+            ensure!(valid_check_name(&name), "invalid registered check name");
+            let check = Check { argv };
+            check.validate()?;
+            ensure!(
+                commands.insert(name, check).is_none(),
+                "duplicate registered check name"
+            );
+        }
+        ensure!(
+            commands.contains_key(&default),
+            "the default check must name a registered command"
+        );
+        Ok(Self { default, commands })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CheckCatalog {
+    default: String,
+    names: Vec<String>,
+}
+
+pub(super) async fn list_checks(worker: &gateway::Worker) -> Result<String> {
+    ensure!(worker.check, "worker has no registered check");
+    let catalog = if worker.check_catalog {
+        let raw = worker.call(Op::CheckCatalog).await?;
+        serde_json::from_str::<CheckCatalog>(&raw)?
+    } else {
+        CheckCatalog {
+            default: "default".into(),
+            names: vec!["default".into()],
+        }
+    };
+    ensure!(
+        (1..=CHECK_LIMIT).contains(&catalog.names.len())
+            && catalog.names.iter().all(|name| valid_check_name(name))
+            && catalog.names.contains(&catalog.default),
+        "invalid worker check catalog"
+    );
+    let lines = catalog
+        .names
+        .into_iter()
+        .map(|name| {
+            if name == catalog.default {
+                format!("{name} (default)")
+            } else {
+                name
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(format!("Registered checks\n{}", lines.join("\n")))
+}
+
 pub(super) struct RegisteredCheck {
+    pub name: Option<String>,
     pub fingerprint: String,
     pub review: String,
 }
 
-pub(super) async fn registered_check(worker: &gateway::Worker) -> Result<RegisteredCheck> {
+impl RegisteredCheck {
+    pub fn operation(self) -> Op {
+        Op::CheckRun {
+            fingerprint: self.fingerprint,
+            name: self.name,
+        }
+    }
+}
+
+pub(super) async fn registered_check(
+    worker: &gateway::Worker,
+    name: Option<&str>,
+) -> Result<Option<RegisteredCheck>> {
     ensure!(worker.check, "worker has no registered check");
-    let description = worker.call(Op::CheckInfo).await?;
-    let check: Check = serde_json::from_str(&description)?;
-    ensure!(
-        !check.argv.is_empty() && description.len() <= 16384,
-        "invalid worker check"
-    );
+    let description = if let Some(name) = name {
+        ensure!(
+            valid_check_name(name),
+            "invalid check name. Use /check list"
+        );
+        ensure!(
+            worker.check_catalog,
+            "update the worker to select a named check"
+        );
+        worker.call(Op::CheckDescribe { name: name.into() }).await?
+    } else {
+        worker.call(Op::CheckInfo).await?
+    };
+    ensure!(description.len() <= 16384, "oversized check description");
+    let Some(check) = serde_json::from_str::<Option<Check>>(&description)? else {
+        return Ok(None);
+    };
+    check.validate()?;
     let fingerprint = hash(&serde_json::to_string(&check)?);
+    let label = name.map_or_else(String::new, |name| format!("Registered check {name}\n"));
     let review = format!(
-        "Working directory /workspace (read only)\nNetwork disabled\n{}",
+        "{label}Working directory /workspace (read only)\nNetwork disabled\n{}",
         serde_json::to_string_pretty(&check)?,
     );
     ensure!(clean(&review) == review, "check cannot be displayed safely");
-    Ok(RegisteredCheck {
+    Ok(Some(RegisteredCheck {
+        name: name.map(str::to_owned),
         fingerprint,
         review,
-    })
+    }))
 }
 
 pub struct Sandbox {
     git: bool,
     linked: Option<worktree::LinkedGit>,
-    check: Option<Check>,
+    check: Option<Checks>,
 }
 
 impl Sandbox {
@@ -54,28 +214,8 @@ impl Sandbox {
         linked: Option<worktree::LinkedGit>,
     ) -> Result<Self> {
         let check = config
-            .map(|path| {
-                let path = path.canonicalize()?;
-                root.reject_inside(&path)?;
-                ensure!(
-                    path.metadata()?.len() <= 16384,
-                    "check configuration is too large"
-                );
-                let argv: Vec<String> = serde_json::from_slice(&std::fs::read(path)?)?;
-                ensure!(
-                    !argv.is_empty()
-                        && argv.len() <= 32
-                        && argv
-                            .iter()
-                            .all(|arg| clean(arg) == *arg && !arg.contains(['\n', '\t'])),
-                    "expected a bounded JSON array of command arguments"
-                );
-                ensure!(
-                    argv[0].starts_with("/usr/bin/") || argv[0].starts_with("/workspace/"),
-                    "use an absolute /usr/bin or /workspace executable in check configuration"
-                );
-                Ok::<_, anyhow::Error>(Check { argv })
-            })
+            .as_deref()
+            .map(|path| Checks::load(path, root))
             .transpose()?;
         let sandbox = Self { git, check, linked };
         if sandbox.git || sandbox.check.is_some() {
@@ -163,17 +303,38 @@ impl Sandbox {
                 })
             }
             Op::CheckInfo => {
-                let check = self
+                let checks = self
                     .check
                     .as_ref()
                     .context("worker has no registered check")?;
-                Ok(serde_json::to_string(check)?)
+                Ok(serde_json::to_string(&checks.commands[&checks.default])?)
             }
-            Op::CheckRun { fingerprint } => {
-                let check = self
+            Op::CheckCatalog => {
+                let checks = self
                     .check
                     .as_ref()
                     .context("worker has no registered check")?;
+                Ok(serde_json::to_string(&CheckCatalog {
+                    default: checks.default.clone(),
+                    names: checks.commands.keys().cloned().collect(),
+                })?)
+            }
+            Op::CheckDescribe { name } => {
+                let checks = self
+                    .check
+                    .as_ref()
+                    .context("worker has no registered check")?;
+                Ok(serde_json::to_string(&checks.commands.get(name))?)
+            }
+            Op::CheckRun { fingerprint, name } => {
+                let checks = self
+                    .check
+                    .as_ref()
+                    .context("worker has no registered check")?;
+                let check = checks
+                    .commands
+                    .get(name.as_deref().unwrap_or(&checks.default))
+                    .context("no such registered check")?;
                 ensure!(
                     hash(&serde_json::to_string(check)?) == *fingerprint,
                     "check arguments changed since review"
@@ -363,7 +524,8 @@ mod tests {
                 .handle(
                     &root,
                     &Op::CheckRun {
-                        fingerprint: hash("incorrect")
+                        fingerprint: hash("incorrect"),
+                        name: None,
                     }
                 )
                 .await
@@ -374,6 +536,7 @@ mod tests {
                 &root,
                 &Op::CheckRun {
                     fingerprint: hash(&advertised),
+                    name: None,
                 },
             )
             .await?;

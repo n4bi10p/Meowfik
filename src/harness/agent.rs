@@ -125,7 +125,13 @@ enum Tool {
     GitStaged {
         path: String,
     },
-    Check {},
+    CheckList {},
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckInput {
+    name: Option<String>,
 }
 
 fn tools(worker: &Worker) -> Vec<Value> {
@@ -167,21 +173,30 @@ fn tools(worker: &Worker) -> Vec<Value> {
             "Request approval to run the worker's registered sandboxed check.",
             &[][..],
         ),
+        (
+            "check_list",
+            "List registered workspace checks and the default.",
+            &[][..],
+        ),
     ] {
         let enabled = match name {
             "replace" => worker.edits,
             "search" => worker.search,
             "git_status" | "git_diff" | "git_staged" => worker.git,
             "check" => worker.check,
+            "check_list" => worker.check_catalog,
             _ => true,
         };
         if !enabled {
             continue;
         }
-        let props = fields
+        let mut props = fields
             .iter()
             .map(|&k| (k.to_string(), json!({"type":"string"})))
             .collect::<serde_json::Map<_, _>>();
+        if name == "check" && worker.check_catalog {
+            props.insert("name".into(), json!({"type":"string","description":"A registered name from check_list. Omit to run the default."}));
+        }
         tools.push(json!({"type":"function","function":{"name":name,"description":description,
  "parameters":{"type":"object","required":fields,"additionalProperties":false,"properties":props}}}));
     }
@@ -208,7 +223,7 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
         Tool::Patch { .. } => ("patch", "."),
         Tool::GitStatus {} => ("git status", "."),
         Tool::GitDiff { path } | Tool::GitStaged { path } => ("git diff", path.as_str()),
-        Tool::Check {} => ("check", "."),
+        Tool::CheckList {} => ("check_list", "."),
     };
     db.event(
         id,
@@ -234,20 +249,26 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
             })
             .await
         }
-        Tool::Check {} => run_check(db, id, w).await,
+        Tool::CheckList {} => sandbox::list_checks(w).await,
         Tool::Replace(replacement) => edits::replace(db, id, w, vec![replacement]).await,
         Tool::Patch { replacements } => edits::replace(db, id, w, replacements).await,
     }
 }
 
-async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
-    let sandbox::RegisteredCheck {
-        fingerprint,
-        review,
-    } = sandbox::registered_check(worker).await?;
+async fn run_check(
+    db: &Db,
+    id: &str,
+    worker: &Worker,
+    check: sandbox::RegisteredCheck,
+) -> Result<String> {
+    db.event(
+        id,
+        "tool",
+        json!({"name":"check","path":".","worker":worker.device,"check":check.name}),
+    )?;
     db.request(
         id,
-        json!({"worker":worker.device,"path":"workspace check","diff":review}),
+        json!({"worker":worker.device,"path":"workspace check","check":check.name,"diff":check.review}),
     )?;
     let operation = loop {
         if let Some(operation) = db.claim(id, store::Claim::Interruptible)? {
@@ -255,12 +276,13 @@ async fn run_check(db: &Db, id: &str, worker: &Worker) -> Result<String> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    let name = check.name.clone();
     let output = worker
-        .call_named(operation.clone(), Op::CheckRun { fingerprint })
+        .call_named(operation.clone(), check.operation())
         .await?;
     db.applied(
         id,
-        json!({"operation":operation,"worker":worker.device,"tool":"check","result_sha256":hash(&output)}),
+        json!({"operation":operation,"worker":worker.device,"tool":"check","check":name,"result_sha256":hash(&output)}),
     )?;
     Ok(output)
 }
@@ -388,7 +410,18 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                     .context("use /preview or /preview click JSON")?;
                 return browser::click(db, id, worker, serde_json::from_str(click)?).await;
             }
-            "/check" if arg.is_empty() => Tool::Check {},
+            "/check" => {
+                let worker = worker.context("select an online worker with registered checks")?;
+                let name = arg.trim();
+                if name == "list" {
+                    return sandbox::list_checks(worker).await;
+                }
+                let name = (!name.is_empty()).then_some(name);
+                let check = sandbox::registered_check(worker, name)
+                    .await?
+                    .context("no such registered check. Use /check list")?;
+                return run_check(db, id, worker, check).await;
+            }
             "/undo" => {
                 return edits::undo(
                     db,
@@ -701,7 +734,20 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
         );
         let mut args: Value = serde_json::from_str(&reply.args)?;
         args.sort_all_objects();
-        let call = match guard.admit(&reply.name, &args) {
+        let check = if reply.name == "check" {
+            let worker = worker.context("select an online worker with registered checks")?;
+            let input: CheckInput = serde_json::from_value(args.clone())?;
+            let check = sandbox::registered_check(worker, input.name.as_deref())
+                .await?
+                .context("no such registered check. Use check_list")?;
+            Some((worker, check))
+        } else {
+            None
+        };
+        let check_key = check
+            .as_ref()
+            .map(|(_, check)| json!({"fingerprint":check.fingerprint}));
+        let call = match guard.admit(&reply.name, check_key.as_ref().unwrap_or(&args)) {
             Ok(call) => call,
             Err(reason) => {
                 let tool = clean(&reply.name);
@@ -710,7 +756,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             }
         };
         messages.push(json!({"role":"assistant","content":reply.text,"tool_calls":[{"id":reply.call,"type":"function","function":{"name":reply.name,"arguments":reply.args}}]}));
-        let result = if reply.name == "web_fetch" {
+        let result = if let Some((worker, check)) = check {
+            run_check(db, id, worker, check).await?
+        } else if reply.name == "web_fetch" {
             s.web.fetch(db, id, serde_json::from_value(args)?).await?
         } else if reply.name == "web_search" {
             let search = s.search.as_ref().context("web search disabled")?;

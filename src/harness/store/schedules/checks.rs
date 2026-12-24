@@ -5,6 +5,7 @@ pub(in crate::harness) struct CheckOccurrence {
     pub worker: String,
     pub workspace: String,
     pub fingerprint: String,
+    pub check_name: Option<String>,
 }
 
 impl Db {
@@ -14,7 +15,7 @@ impl Db {
         draft: &Draft,
         worker: &str,
         workspace: &str,
-        fingerprint: &str,
+        check: &sandbox::RegisteredCheck,
         now: u64,
     ) -> Result<String> {
         draft.validate()?;
@@ -42,16 +43,16 @@ impl Db {
             );
             insert_schedule(db, &owner, draft, now)?;
             db.execute(
-                "INSERT INTO scheduled_check_bindings (owner,name,worker,workspace,fingerprint)
-                 VALUES (?1,?2,?3,?4,?5)",
-                params![owner, draft.name, worker, workspace, fingerprint],
+                "INSERT INTO scheduled_check_bindings (owner,name,worker,workspace,fingerprint,check_name)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![owner, draft.name, worker, workspace, check.fingerprint, check.name],
             )?;
             emit(
                 db,
                 run,
                 "receipt",
                 &json!({"operation":operation,"tool":"schedule_check",
-                "path":draft.name,"worker":worker,"fingerprint":fingerprint}),
+                "path":draft.name,"worker":worker,"fingerprint":check.fingerprint,"check":check.name}),
             )?;
             let message = format!(
                 "Scheduled registered check {} · every {} min",
@@ -72,7 +73,7 @@ impl Db {
                 return Ok(None);
             }
             let due = db.query_row(
-                "SELECT s.owner,s.name,s.every_minutes,s.next_at,c.worker,c.workspace,c.fingerprint
+                "SELECT s.owner,s.name,s.every_minutes,s.next_at,c.worker,c.workspace,c.fingerprint,c.check_name
                  FROM goal_schedules s JOIN scheduled_check_bindings c USING(owner,name)
                  JOIN devices d ON d.id=s.owner
                  WHERE s.state='active' AND s.next_at<=?1 AND d.revoked=0 AND d.role='operator'
@@ -80,9 +81,10 @@ impl Db {
                 [now], |row| Ok((
                     row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,u64>(2)?, row.get::<_,u64>(3)?,
                     row.get::<_,String>(4)?, row.get::<_,String>(5)?, row.get::<_,String>(6)?,
+                    row.get::<_,Option<String>>(7)?,
                 )),
             ).optional()?;
-            let Some((owner, name, minutes, next_at, worker, workspace, fingerprint)) = due else {
+            let Some((owner, name, minutes, next_at, worker, workspace, fingerprint, check_name)) = due else {
                 return Ok(None);
             };
             let (tick, next, missed) = occurrence(next_at, minutes, now);
@@ -110,7 +112,7 @@ impl Db {
                      AND r.occurrence=scheduled_check_reviews.occurrence)",
                 params![owner,name],
             )?;
-            Ok(Some(CheckOccurrence { operation, worker, workspace, fingerprint }))
+            Ok(Some(CheckOccurrence { operation, worker, workspace, fingerprint, check_name }))
         })
     }
 

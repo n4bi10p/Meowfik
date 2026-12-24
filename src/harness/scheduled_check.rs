@@ -13,15 +13,19 @@ pub(super) async fn enroll(
         server.schedules_enabled(),
         "start the gateway with --run-schedules to enroll a check"
     );
-    let words = args.split_whitespace().take(5).collect::<Vec<_>>();
-    let (["check", name, minutes] | ["check", name, minutes, _]) = words.as_slice() else {
-        bail!("use /schedule check NAME MINUTES [START_AT]");
+    let words = args.split_whitespace().take(7).collect::<Vec<_>>();
+    let (positional, check_name) = match words.as_slice() {
+        [positional @ .., "--using", check] => (positional, Some(*check)),
+        positional => (positional, None),
+    };
+    let (["check", name, minutes] | ["check", name, minutes, _]) = positional else {
+        bail!("use /schedule check NAME MINUTES [START_AT] [--using CHECK]");
     };
     let draft = Draft {
         name: (*name).into(),
         thread: thread.into(),
         every_minutes: minutes.parse().context("use an interval in minutes")?,
-        starts_at: words
+        starts_at: positional
             .get(3)
             .map(|at| at.parse())
             .transpose()
@@ -31,7 +35,9 @@ pub(super) async fn enroll(
     let workspace = worker
         .registered_workspace()
         .context("worker needs a registered workspace")?;
-    let check = sandbox::registered_check(worker).await?;
+    let check = sandbox::registered_check(worker, check_name)
+        .await?
+        .context("no such registered check. Use /check list")?;
     let start = draft
         .starts_at
         .map_or_else(|| "when approved".into(), |at| format!("{at} UTC seconds"));
@@ -50,7 +56,9 @@ pub(super) async fn enroll(
             .is_some_and(|latest| worker.same_connection(&latest)),
         "worker connection changed since review"
     );
-    let current = sandbox::registered_check(worker).await?;
+    let current = sandbox::registered_check(worker, check_name)
+        .await?
+        .context("worker check was removed since review")?;
     ensure!(
         current.fingerprint == check.fingerprint,
         "worker check changed since review"
@@ -60,7 +68,7 @@ pub(super) async fn enroll(
         &draft,
         &worker.device,
         workspace,
-        &check.fingerprint,
+        &check,
         crate::now(),
     )?;
     server.wake_schedules();
@@ -110,17 +118,20 @@ async fn execute(server: &Server, job: &CheckOccurrence) -> Result<(&'static str
     let Some(worker) = server.find_worker(&job.worker) else {
         return Ok(("skipped", "The enrolled worker was offline.".into(), false));
     };
-    if worker.registered_workspace() != Some(job.workspace.as_str()) || !worker.check {
+    if worker.registered_workspace() != Some(job.workspace.as_str())
+        || !worker.check
+        || (job.check_name.is_some() && !worker.check_catalog)
+    {
         return Ok(("paused", "The enrolled worker workspace or check grant changed. Enroll a new schedule after review.".into(), true));
     }
-    let check = sandbox::registered_check(&worker).await?;
-    if check.fingerprint != job.fingerprint {
+    let check = sandbox::registered_check(&worker, job.check_name.as_deref()).await?;
+    let Some(check) = check.filter(|check| check.fingerprint == job.fingerprint) else {
         return Ok((
             "paused",
             "The registered command changed. Enroll a new schedule after review.".into(),
             true,
         ));
-    }
+    };
     if !server.db.scheduled_check_active(&job.operation)? {
         return Ok((
             "stopped",
@@ -129,12 +140,7 @@ async fn execute(server: &Server, job: &CheckOccurrence) -> Result<(&'static str
         ));
     }
     let output = worker
-        .call_named(
-            job.operation.clone(),
-            Op::CheckRun {
-                fingerprint: job.fingerprint.clone(),
-            },
-        )
+        .call_named(job.operation.clone(), check.operation())
         .await
         .context("scheduled check result unavailable")?;
     Ok(("completed", output, false))

@@ -85,7 +85,7 @@ pub enum Action {
         /// Allow reviewed worktree creation under this existing directory.
         #[arg(long, conflicts_with = "git_common_dir")]
         worktree_parent: Option<PathBuf>,
-        /// Path to a JSON argv array for a single approval-gated check.
+        /// Trusted JSON check catalog or argument array for the default check.
         #[arg(long)]
         check_config: Option<PathBuf>,
     },

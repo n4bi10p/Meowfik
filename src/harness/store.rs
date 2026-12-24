@@ -281,6 +281,12 @@ impl Db {
             migration.execute("DROP INDEX IF EXISTS active_thread", [])?;
         }
         migration.execute_batch(include_str!("schema.sql"))?;
+        if (15..17).contains(&version) {
+            migration.execute(
+                "ALTER TABLE scheduled_check_bindings ADD COLUMN check_name TEXT",
+                [],
+            )?;
+        }
         migration.pragma_update(None, "application_id", backup::APPLICATION_ID)?;
         if version < 5 {
             migration.execute(

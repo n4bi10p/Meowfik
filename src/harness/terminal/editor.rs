@@ -48,7 +48,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/browse", "Review a public page in worker Chromium"),
     ("/browser", "Open or control a retained Chromium page"),
     ("/preview", "Render the worker's registered HTML preview"),
-    ("/check", "Review and run the worker check"),
+    ("/check", "List or review a registered workspace check"),
     ("/skills", "List installed skills"),
     ("/skill", "Run a skill with a task"),
     ("/mcp", "Inspect or call an MCP tool"),
@@ -94,7 +94,7 @@ impl Editor {
             "/model" => "/model list | /model use PROFILE | /model reset",
             "/compare" => "/compare LEFT RIGHT text|tool",
             "/schedule" => {
-                "/schedule add|check NAME MINUTES [START_AT] | list | pause NAME | resume NAME | cancel NAME | reviews NAME"
+                "/schedule add|check NAME MINUTES [START_AT] [--using CHECK] | list | pause NAME | resume NAME | cancel NAME | reviews NAME"
             }
             "/inbox" => "/inbox [unread | before ID | read ID]",
             "/fork" => "/fork <new thread> [completed source run ID]",
@@ -110,6 +110,7 @@ impl Editor {
                 "/preview | /preview click {\"snapshot\":\"ID\",\"button\":\"NAME\",\"heading\":\"RESULT\"}"
             }
             "/git" => "/git status | /git diff PATH | /git staged PATH",
+            "/check" => "/check [NAME] | /check list",
             "/worktree" => "/worktree list | /worktree add NAME [REF]",
             "/delegate" => "/delegate CHILD_WORKER TASK",
             "/integrate" => "/integrate CHILD_RUN",

@@ -65,8 +65,14 @@ pub enum Op {
         input: worktree::MergeInput,
     },
     CheckInfo,
+    CheckCatalog,
+    CheckDescribe {
+        name: String,
+    },
     CheckRun {
         fingerprint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     Receipt {
         operation: String,

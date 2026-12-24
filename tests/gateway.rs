@@ -114,6 +114,25 @@ async fn agent_stops_unchanged_read_cycles_and_rechecks_a_reviewed_fix() {
                     }
                     _ => panic!("unexpected additional model step"),
                 },
+                "Run both named checks" => match step {
+                    0 => {
+                        assert!(body["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "check_list"));
+                        ("check_list", json!({}))
+                    }
+                    1 => {
+                        assert!(results[0].contains("unit (default)") && results[0].contains("lint"));
+                        ("check", json!({"name":"lint"}))
+                    }
+                    2 => {
+                        assert!(results[1].contains("lint fixture"));
+                        ("check", json!({"name":"unit"}))
+                    }
+                    3 => {
+                        assert!(results[2].starts_with("Check exit status: 0"));
+                        ("check", json!({}))
+                    }
+                    _ => panic!("unexpected additional named check"),
+                },
                 _ => panic!("unexpected fixture task"),
             };
             format!("data: {}\n\ndata: [DONE]\n\n",
@@ -146,7 +165,15 @@ async fn agent_stops_unchanged_read_cycles_and_rechecks_a_reviewed_fix() {
         std::fs::write(root.join(file), value).unwrap();
     }
     let check = fixture.path().join("check.json");
-    std::fs::write(&check, r#"["/usr/bin/grep","-qx","passed","status.txt"]"#).unwrap();
+    std::fs::write(
+        &check,
+        json!({"default":"unit","checks":[
+            {"name":"unit","argv":["/usr/bin/grep","-qx","passed","status.txt"]},
+            {"name":"lint","argv":["/usr/bin/printf","lint fixture"]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
     let cli = || command(&home, &url);
     let _gateway = launch(cli().args([
         "serve",
@@ -294,6 +321,45 @@ async fn agent_stops_unchanged_read_cycles_and_rechecks_a_reviewed_fix() {
         "alpha"
     );
     assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "beta");
+    output(cli().args([
+        "chat",
+        "--detach",
+        "--thread",
+        "named",
+        "--worker",
+        worker_id,
+        "Run both named checks",
+    ]));
+    for name in ["lint", "unit"] {
+        let mut approval = None;
+        wait(|| {
+            approval = log("named")
+                .into_iter()
+                .find(|event| event["kind"] == "approval" && event["data"]["check"] == name);
+            approval.is_some()
+        });
+        let approval = approval.unwrap();
+        output(cli().args(["approve", approval["data"]["id"].as_str().unwrap()]));
+    }
+    wait(|| log("named").iter().any(|event| event["kind"] == "failed"));
+    let events = log("named");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "approval")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "receipt")
+            .count(),
+        2
+    );
+    assert!(events.iter().any(
+        |event| event["kind"] == "tool_loop" && event["data"]["reason"] == "check_already_ran"
+    ));
     mock.abort();
 }
 
@@ -1608,6 +1674,204 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
 }
 
 #[test]
+fn named_checks_select_exact_recipes_for_terminal_and_scheduled_runs() {
+    let state = tempfile::Builder::new()
+        .prefix("meowfik-named-checks-")
+        .tempdir()
+        .unwrap();
+    let root = state.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let config = state.path().join("checks.json");
+    std::fs::write(
+        &config,
+        json!({"default":"unit","checks":[
+            {"name":"unit","argv":["/usr/bin/printf","unit fixture"]},
+            {"name":"lint","argv":["/usr/bin/printf","lint fixture"]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&state.path().join("home"), &url);
+    let _gateway = launch(cli().args([
+        "serve",
+        "--provider",
+        "offline",
+        "--run-schedules",
+        "--port",
+        &port.to_string(),
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let token = state.path().join("worker.token");
+    let pair = output(
+        cli()
+            .args(["pair", "--role", "worker", "--out"])
+            .arg(&token),
+    );
+    let worker = pair["device"].as_str().unwrap();
+    let connect = || {
+        Process(
+            cli()
+                .env("MEOWFIK_TOKEN_FILE", &token)
+                .args(["worker", "--root"])
+                .arg(&root)
+                .arg("--check-config")
+                .arg(&config)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let online = || {
+        output(cli().arg("workers"))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["device"] == worker && w["check_catalog"] == true)
+    };
+    let mut peer = connect();
+    wait(|| peer.0.try_wait().unwrap().is_some() || online());
+    if peer.0.try_wait().unwrap().is_some() {
+        let mut error = String::new();
+        std::io::Read::read_to_string(&mut peer.0.stderr.take().unwrap(), &mut error).unwrap();
+        assert!(error.contains("Bubblewrap"), "{error}");
+        return;
+    }
+    let list = chat(cli().args([
+        "chat",
+        "--thread",
+        "named-checks",
+        "--worker",
+        worker,
+        "/check list",
+    ]));
+    assert!(list.contains("unit (default)") && list.contains("lint"));
+    assert!(!list.contains("/usr/bin/printf"));
+    assert!(
+        !cli()
+            .args(["chat", "--worker", worker, "/check unknown"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for (command, expected, unexpected) in [
+        ("/check", "unit fixture", "lint fixture"),
+        ("/check lint", "lint fixture", "unit fixture"),
+        (
+            "/schedule check nightly-lint 60 --using lint",
+            "lint fixture",
+            "unit fixture",
+        ),
+    ] {
+        let run = output(cli().args([
+            "chat",
+            "--thread",
+            "named-checks",
+            "--worker",
+            worker,
+            "--detach",
+            command,
+        ]));
+        let run = run["run"].as_str().unwrap();
+        let events = || output(cli().args(["log", "named-checks"]));
+        let mut review = Value::Null;
+        wait(|| {
+            review = events()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["run"] == run && entry["kind"] == "approval")
+                .map(|entry| entry["data"].clone())
+                .unwrap_or(Value::Null);
+            !review.is_null()
+        });
+        let diff = review["diff"].as_str().unwrap();
+        assert!(diff.contains(expected) && !diff.contains(unexpected));
+        assert!(
+            !events()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["run"] == run && entry["kind"] == "receipt")
+        );
+        output(cli().args(["approve", review["id"].as_str().unwrap()]));
+        wait(|| {
+            events()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["run"] == run && entry["kind"] == "completed")
+        });
+        if command.starts_with("/schedule") {
+            wait(|| {
+                output(cli().args(["schedule", "reviews", "nightly-lint"]))
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| {
+                        entry["check"]["output"].as_str().is_some_and(|text| {
+                            text.contains(expected) && !text.contains(unexpected)
+                        })
+                    })
+            });
+        } else {
+            assert!(
+                events()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["run"] == run
+                        && entry["kind"] == "completed"
+                        && entry["data"].as_str().unwrap().contains(expected))
+            );
+        }
+    }
+    let listed = output(cli().args(["schedule", "list"]));
+    assert_eq!(listed[0]["check_name"], "lint");
+    let reviews = || output(cli().args(["schedule", "reviews", "nightly-lint"]));
+    let first_tick = reviews()[0]["occurrence"].as_u64().unwrap();
+    drop(peer);
+    wait(|| !online());
+    std::fs::write(&config, r#"["/usr/bin/printf","new default fixture"]"#).unwrap();
+    let _peer = connect();
+    wait(online);
+    output(cli().args(["schedule", "pause", "nightly-lint"]));
+    let db = rusqlite::Connection::open(state.path().join("home/gateway.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    db.execute(
+        "UPDATE goal_schedules SET next_at=?1 WHERE name='nightly-lint'",
+        [first_tick + 1],
+    )
+    .unwrap();
+    wait(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            > first_tick
+    });
+    output(cli().args(["schedule", "resume", "nightly-lint"]));
+    wait(|| reviews()[0]["check"]["state"] == "paused");
+    assert!(
+        !reviews()[0]["check"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("new default fixture")
+    );
+    assert_eq!(
+        output(cli().args(["schedule", "list"]))[0]["state"],
+        "paused"
+    );
+    assert_eq!(output(cli().arg("usage"))["requests"], 0);
+}
+
+#[test]
 fn scheduled_registered_checks_pin_review_and_never_replay_interrupted_occurrences() {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1773,6 +2037,13 @@ fn scheduled_registered_checks_pin_review_and_never_replay_interrupted_occurrenc
     drop(db);
     drop(gateway);
     drop(peer);
+    let previous = rusqlite::Connection::open(home.join("gateway.sqlite3")).unwrap();
+    previous
+        .execute_batch(
+            "ALTER TABLE scheduled_check_bindings DROP COLUMN check_name; PRAGMA user_version=16;",
+        )
+        .unwrap();
+    drop(previous);
     let _restarted = serve();
     wait(|| cli().arg("threads").output().unwrap().status.success());
     let after = reviews("slow");
