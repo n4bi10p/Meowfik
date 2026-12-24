@@ -106,7 +106,7 @@ Keep process identity, mounts, network destinations and required sandbox feature
 
 [55f4de574c17](https://github.com/OrchestratorInc/agent-orchestrator/tree/55f4de574c1727ab5145344aacfeadc7608a9f66) · Sparse · Apache-2.0 · [LICENSE](https://github.com/OrchestratorInc/agent-orchestrator/blob/55f4de574c1727ab5145344aacfeadc7608a9f66/LICENSE)
 
-Use worker-managed Git worktrees for mutating children. Track launch identity separately from a long-lived session. Keep dirty or externally managed checkouts until explicit reconciliation.
+Use worker-managed Git worktrees for mutating children. Verify the physical checkout under the managed directory before offering it for selection. Track launch identity separately from a long-lived session. Keep dirty or externally managed checkouts until explicit reconciliation.
 
 - [`workspace.go#L302`](https://github.com/OrchestratorInc/agent-orchestrator/blob/55f4de574c1727ab5145344aacfeadc7608a9f66/backend/internal/adapters/workspace/gitworktree/workspace.go#L302) — Validate configuration and branch before allocating a workspace.
 - [`workspace.go#L2732`](https://github.com/OrchestratorInc/agent-orchestrator/blob/55f4de574c1727ab5145344aacfeadc7608a9f66/backend/internal/adapters/workspace/gitworktree/workspace.go#L2732) — Resolve physical paths and reject operations outside the managed root.

@@ -41,6 +41,7 @@ pub struct Worker {
     pub worktrees: bool,
     pub worktree_merge: bool,
     pub delegation_parent: bool,
+    pub delegation_discovery: bool,
     workspace: Option<String>,
     linked_checkout: Option<String>,
 }
@@ -72,6 +73,7 @@ impl Worker {
                 | Op::WorktreePreview { .. }
                 | Op::WorktreeCreate { .. }
                 | Op::WorktreeResolve { .. }
+                | Op::WorktreeCandidates { .. }
                 | Op::WorktreeMerge { .. }
         ) {
             Duration::from_secs(25)
@@ -116,6 +118,16 @@ impl Server {
 
     pub(super) fn find_worker(&self, name: &str) -> Option<Worker> {
         self.workers.lock().unwrap().get(name).cloned()
+    }
+
+    pub(super) fn linked_workers(&self) -> Vec<Worker> {
+        self.workers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|worker| worker.linked_checkout().is_some())
+            .cloned()
+            .collect()
     }
 
     fn worker_for(&self, turn: &Turn) -> Option<Worker> {
@@ -886,6 +898,8 @@ struct Grant {
     worktree_merge: bool,
     #[serde(default)]
     delegation_parent: bool,
+    #[serde(default)]
+    delegation_discovery: bool,
     workspace: Option<String>,
     linked_checkout: Option<String>,
 }
@@ -945,6 +959,9 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 worktrees: grant.worktrees,
                 worktree_merge: grant.worktrees && grant.worktree_merge,
                 delegation_parent: grant.worktrees && grant.delegation_parent,
+                delegation_discovery: grant.worktrees
+                    && grant.delegation_parent
+                    && grant.delegation_discovery,
                 workspace: grant.workspace,
                 linked_checkout: grant.linked_checkout.filter(|_| grant.git),
             },

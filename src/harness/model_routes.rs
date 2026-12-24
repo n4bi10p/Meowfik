@@ -51,6 +51,11 @@ pub struct Catalog {
 pub const CHANGED: &str = "Model selection changed. Check the model and send again.";
 
 pub fn uses_model(text: &str) -> bool {
+    if let Some(("/delegate", arguments)) = text.trim().split_once(' ')
+        && arguments.trim() == "list"
+    {
+        return false;
+    }
     text.split_whitespace()
         .next()
         .is_some_and(|verb| !verb.starts_with('/') || matches!(verb, "/skill" | "/delegate"))

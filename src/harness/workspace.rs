@@ -61,6 +61,9 @@ pub enum Op {
         scope: String,
         checkout: String,
     },
+    WorktreeCandidates {
+        scopes: std::collections::BTreeSet<String>,
+    },
     WorktreeMerge {
         input: worktree::MergeInput,
     },

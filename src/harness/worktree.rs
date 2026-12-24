@@ -48,6 +48,15 @@ struct Entry {
     locked: bool,
 }
 
+pub(super) const DISCOVERY_LIMIT: usize = 64;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Candidate {
+    pub target: Target,
+    pub checkout: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provision {
@@ -57,7 +66,7 @@ pub struct Provision {
     commit: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
     pub path: PathBuf,
@@ -288,25 +297,37 @@ impl Enrollment {
                     .context(
                         "child checkout is outside the enrolled worktree parent or is unregistered",
                     )?;
-                let name = entry
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .context("invalid worktree name")?;
-                validate_name(name)?;
-                let branch = format!("meowfik/{name}");
-                let child = check_entry(&entry, &branch, &self.repo_path, &self.home)?;
+                let candidate = self.candidate(entry, scope)?;
                 ensure!(
-                    checkout_scope(&self.git_dir, &child)? == *checkout,
+                    candidate.checkout == *checkout,
                     "child worker is pinned to a different checkout"
                 );
-                let target = Target {
-                    path: entry.path,
-                    branch,
-                    commit: entry.head.context("worktree has no commit")?,
-                };
-                target.validate(scope)?;
-                Ok(serde_json::to_string(&target)?)
+                Ok(serde_json::to_string(&candidate.target)?)
+            }
+            Op::WorktreeCandidates { scopes } => {
+                ensure!(
+                    scopes.len() <= DISCOVERY_LIMIT,
+                    "too many worktrees to discover"
+                );
+                vet_config(&repo).await?;
+                let candidates = entries(&repo)
+                    .await?
+                    .into_iter()
+                    .filter(|entry| entry.path.parent() == Some(self.parent_path.as_path()))
+                    .filter_map(|entry| {
+                        let scope = workspace_scope(&entry.path);
+                        if !scopes.contains(&scope) {
+                            return None;
+                        }
+                        self.candidate(entry, &scope).ok()
+                    })
+                    .collect::<Vec<_>>();
+                let report = serde_json::to_string(&candidates)?;
+                ensure!(
+                    report.len() <= 64 * 1024,
+                    "linked worktree inventory exceeds 64 KiB"
+                );
+                Ok(report)
             }
             Op::WorktreeMerge { input } => {
                 vet_config(&repo).await?;
@@ -315,6 +336,27 @@ impl Enrollment {
             }
             _ => bail!("invalid worktree operation"),
         }
+    }
+
+    fn candidate(&self, entry: Entry, scope: &str) -> Result<Candidate> {
+        let name = entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid worktree name")?;
+        validate_name(name)?;
+        let branch = format!("meowfik/{name}");
+        let child = check_entry(&entry, &branch, &self.repo_path, &self.home)?;
+        let target = Target {
+            path: entry.path,
+            branch,
+            commit: entry.head.context("worktree has no commit")?,
+        };
+        target.validate(scope)?;
+        Ok(Candidate {
+            target,
+            checkout: checkout_scope(&self.git_dir, &child)?,
+        })
     }
 
     async fn merge_preview(
@@ -692,7 +734,7 @@ fn location(repo: &Path, under: &Path, name: &str, home: &Path) -> Result<PathBu
     destination(repo, &parent.descriptor_path().canonicalize()?, name)
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(super) fn validate_name(name: &str) -> Result<()> {
     ensure!(
         valid(name) && !name.starts_with('.'),
         "use a visible worktree name of letters, numbers, dashes, dots or underscores"

@@ -2,35 +2,79 @@ use super::*;
 use gateway::{Server, Worker};
 
 pub async fn command(s: &Server, run: &str, primary: &Worker, arguments: &str) -> Result<String> {
-    let (worker_id, task) = arguments
-        .trim()
-        .split_once(char::is_whitespace)
-        .context("use /delegate CHILD_WORKER TASK")?;
-    let task = task.trim();
-    ensure!(
-        valid(worker_id)
-            && !task.is_empty()
-            && task.len() <= 4096
-            && !task.starts_with('/')
-            && clean(task) == task,
-        "provide a linked worker ID and a plain coding task of up to 4096 bytes"
-    );
     ensure!(
         primary.delegation_parent,
         "selected primary worker needs delegation support and --worktree-parent"
     );
+    let arguments = arguments.trim();
+    if arguments == "list" {
+        let candidates = discover(s, primary).await?;
+        return Ok(if candidates.is_empty() {
+            "No verified linked workers are online for this primary checkout.".into()
+        } else {
+            display(&candidates)
+        });
+    }
+    let (selection, task) = arguments
+        .split_once(char::is_whitespace)
+        .context("use /delegate list or /delegate auto|worktree:NAME|CHILD_WORKER TASK")?;
+    let branch = selection
+        .strip_prefix("worktree:")
+        .map(|name| {
+            worktree::validate_name(name)?;
+            Ok::<_, anyhow::Error>(format!("meowfik/{name}"))
+        })
+        .transpose()?;
+    let task = task.trim();
     ensure!(
-        primary.device != worker_id,
-        "choose a separate linked worker for the child"
+        (branch.is_some() || valid(selection))
+            && !task.is_empty()
+            && task.len() <= 4096
+            && !task.starts_with('/')
+            && clean(task) == task,
+        "provide a linked worker selection and a plain coding task of up to 4096 bytes"
     );
     let config = &s
         .provider
         .as_ref()
         .context("delegation requires a configured inference provider")?
         .config;
-    let worker = s
-        .find_worker(worker_id)
-        .context("child worker is offline")?;
+    let (worker, discovered) = if selection == "auto" || branch.is_some() {
+        let mut candidates = discover(s, primary).await?;
+        candidates.retain(|candidate| {
+            branch
+                .as_ref()
+                .is_none_or(|branch| *branch == candidate.target.branch)
+        });
+        let mut ready = candidates.iter().filter(|candidate| candidate.ready);
+        let selected = ready.next().with_context(|| {
+            if candidates.is_empty() {
+                "no verified linked worker matches; use /delegate list".into()
+            } else {
+                format!(
+                    "matching child checkouts are busy\n\n{}",
+                    display(&candidates)
+                )
+            }
+        })?;
+        ensure!(
+            ready.next().is_none(),
+            "multiple linked workers are ready; choose worktree:NAME or a worker ID\n\n{}",
+            display(&candidates)
+        );
+        (selected.worker.clone(), Some(selected.target.clone()))
+    } else {
+        ensure!(
+            primary.device != selection,
+            "choose a separate linked worker for the child"
+        );
+        (
+            s.find_worker(selection)
+                .context("child worker is offline")?,
+            None,
+        )
+    };
+    let worker_id = &worker.device;
     let scope = worker
         .registered_workspace()
         .context("child worker needs a registered workspace")?;
@@ -38,6 +82,10 @@ pub async fn command(s: &Server, run: &str, primary: &Worker, arguments: &str) -
         .linked_checkout()
         .context("child worker needs --git-inspect and --git-common-dir")?;
     let target = resolve(primary, scope, checkout).await?;
+    ensure!(
+        discovered.is_none_or(|discovered| discovered == target),
+        "child worktree changed during selection; try again"
+    );
     let access = if worker.edits {
         "Reviewed edits enabled"
     } else {
@@ -105,6 +153,84 @@ pub async fn command(s: &Server, run: &str, primary: &Worker, arguments: &str) -
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+}
+
+struct Match {
+    worker: Worker,
+    target: worktree::Target,
+    ready: bool,
+}
+
+async fn discover(s: &Server, primary: &Worker) -> Result<Vec<Match>> {
+    ensure!(
+        primary.delegation_discovery,
+        "update the primary worker for linked worker discovery, or use /delegate CHILD_WORKER TASK"
+    );
+    let workers = s.linked_workers();
+    let scopes = workers
+        .iter()
+        .filter(|worker| worker.device != primary.device)
+        .filter_map(Worker::registered_workspace)
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    if scopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        scopes.len() <= worktree::DISCOVERY_LIMIT,
+        "too many linked workspaces to discover; use /delegate CHILD_WORKER TASK"
+    );
+    let raw = primary.call(Op::WorktreeCandidates { scopes }).await?;
+    let candidates: Vec<worktree::Candidate> =
+        serde_json::from_str(&raw).context("invalid linked worktree inventory")?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut matches = Vec::new();
+    for worktree::Candidate { target, checkout } in candidates {
+        let scope = workspace_scope(&target.path);
+        target.validate(&scope)?;
+        ensure!(
+            seen.insert(scope.clone()),
+            "duplicate linked checkout in worker inventory"
+        );
+        for worker in workers.iter().filter(|worker| {
+            worker.device != primary.device
+                && worker.registered_workspace() == Some(scope.as_str())
+                && worker.linked_checkout() == Some(checkout.as_str())
+        }) {
+            if let Some(ready) = s.db.child_checkout_status(&worker.device, &scope)? {
+                matches.push(Match {
+                    worker: worker.clone(),
+                    target: target.clone(),
+                    ready,
+                });
+            }
+        }
+    }
+    matches.sort_unstable_by(|a, b| {
+        (&a.target.branch, &a.worker.device).cmp(&(&b.target.branch, &b.worker.device))
+    });
+    Ok(matches)
+}
+
+fn display(candidates: &[Match]) -> String {
+    candidates
+        .iter()
+        .map(|candidate| {
+            format!(
+                "{} · {} · {} · {}\n{}",
+                candidate.target.branch,
+                if candidate.ready { "ready" } else { "busy" },
+                if candidate.worker.edits {
+                    "reviewed edits"
+                } else {
+                    "read-only"
+                },
+                candidate.worker.device,
+                candidate.target.path.display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 pub(super) async fn integrate(

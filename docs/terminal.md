@@ -175,7 +175,9 @@ To clean up, stop the worker and other writers in that checkout, then run `meowf
 
 ### Delegate a coding task
 
-With the primary and linked workers online and a hosted model configured, select the primary worker and enter `/delegate CHILD_WORKER Fix the failing fixture and report the check result`. Run `meowfik workers` to find the IDs. From the CLI, pass the same command to `meowfik chat --worker PRIMARY_WORKER` as one argument.
+Select the primary worker and enter `/delegate list` to see online workers with verified checkouts under its enrolled worktree directory. The list shows each branch, worker ID, path, edit access and whether the checkout is busy. Listing works without a model.
+
+With a hosted model configured, enter `/delegate auto Fix the failing fixture` when exactly one linked worker is ready. Use `/delegate worktree:feature Fix the failing fixture` to select the `meowfik/feature` branch, or `/delegate CHILD_WORKER Fix the failing fixture` to select an exact worker ID. If the selector has several ready workers, choose a more specific selector. From the CLI, pass the same command to `meowfik chat --worker PRIMARY_WORKER` as one argument. Older primary workers support selection by worker ID. Upgrade the primary worker for discovery and branch selection.
 
 Review the child worker, exact checkout, branch, commit and task. After approval, open its `child-…` thread with **Ctrl+T** or `meowfik attach CHILD_THREAD`. Review edits and checks in the child thread. The parent stays active and reports the outcome and confirmed file writes. Cancel the parent with **Ctrl+X** or `meowfik cancel PARENT_RUN` to stop the child. A dispatched file write must finish before cancellation can proceed.
 

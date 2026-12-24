@@ -97,6 +97,19 @@ pub(super) fn stop_with_parent(db: &Connection, parent: &str, reason: &str) -> R
 }
 
 impl Db {
+    pub(in crate::harness) fn child_checkout_status(
+        &self,
+        worker: &str,
+        scope: &str,
+    ) -> Result<Option<bool>> {
+        self.with(|db| {
+            if !worker_active(db, worker)? {
+                return Ok(None);
+            }
+            Ok(Some(!checkout_busy(db, scope, false)?))
+        })
+    }
+
     pub fn is_child(&self, run: &str) -> Result<bool> {
         self.with(|db| {
             Ok(db.query_row(

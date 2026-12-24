@@ -1333,6 +1333,17 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
         ]));
         result["run"].as_str().unwrap().to_owned()
     };
+    let inventory = |thread: &str| {
+        output(cli().args([
+            "chat",
+            "--worker",
+            &primary,
+            "--thread",
+            thread,
+            "--detach",
+            "/delegate list",
+        ]))
+    };
     let log = |thread: &str| output(cli().args(["log", thread]));
     let event = |thread: &str, run: &str, kind: &str| {
         let mut result = None;
@@ -1355,6 +1366,44 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
             run["run"].as_str().unwrap(),
         )
     }
+
+    let list = inventory("discover");
+    let list = event("discover", list["run"].as_str().unwrap(), "completed");
+    let list = list.as_str().unwrap();
+    assert!(list.contains(&format!("meowfik/task · ready · reviewed edits · {worker}")));
+    assert!(list.contains(&format!(
+        "meowfik/alternative · ready · reviewed edits · {alternative_worker}"
+    )));
+    assert!(!list.contains(&unlinked));
+    let ambiguous = begin("ambiguous", "auto", "Fix the fixture");
+    assert!(
+        event("ambiguous", &ambiguous, "failed")
+            .as_str()
+            .unwrap()
+            .contains("multiple linked workers are ready")
+    );
+
+    let changed = begin("changed-checkout", "worktree:task", "Fix the fixture");
+    let approval = event("changed-checkout", &changed, "approval");
+    assert_eq!(approval["worker"], worker);
+    git_fixture(&root, &["worktree", "lock", checkout.to_str().unwrap()]);
+    confirm("approve", &approval);
+    assert!(
+        event("changed-checkout", &changed, "failed")
+            .as_str()
+            .unwrap()
+            .contains("unlocked Meowfik branch")
+    );
+    let list = inventory("discover-locked");
+    let list = event(
+        "discover-locked",
+        list["run"].as_str().unwrap(),
+        "completed",
+    );
+    let list = list.as_str().unwrap();
+    assert!(list.contains(&alternative_worker));
+    assert!(!list.contains(&worker));
+    git_fixture(&root, &["worktree", "unlock", checkout.to_str().unwrap()]);
 
     let outside = begin("wrong", &unlinked, "Fix the fixture");
     assert!(
@@ -1383,6 +1432,19 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
     let child = event("cancel-parent", &cancelled, "child_started");
     let (thread, run) = child_address(&child);
     let approval = event(thread, run, "approval");
+    let list = inventory("discover-busy");
+    let list = event("discover-busy", list["run"].as_str().unwrap(), "completed");
+    assert!(
+        list.as_str()
+            .unwrap()
+            .contains(&format!("meowfik/task · busy · reviewed edits · {worker}"))
+    );
+    let automatic = begin("idle-only", "auto", "Fix the fixture");
+    let automatic_review = event("idle-only", &automatic, "approval");
+    assert_eq!(automatic_review["worker"], alternative_worker);
+    confirm("deny", &automatic_review);
+    event("idle-only", &automatic, "denied");
+    assert_eq!(inference.load(Ordering::SeqCst), 1);
     let blocked = cli()
         .args(["chat", "--thread", "other", "--worker", &unlinked, "/list"])
         .output()
@@ -1424,7 +1486,7 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
         doc("fixture before", "base tail")
     );
 
-    let parent = begin("fix-parent", &worker, "Fix the fixture");
+    let parent = begin("fix-parent", "worktree:task", "Fix the fixture");
     confirm("approve", &event("fix-parent", &parent, "approval"));
     let child = event("fix-parent", &parent, "child_started");
     let (thread, run) = child_address(&child);
@@ -1465,7 +1527,10 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
         doc("fixture after", "base tail")
     );
     assert_eq!(inference.load(Ordering::SeqCst), 3);
-    assert_eq!(begin("fix-parent", &worker, "Fix the fixture"), parent);
+    assert_eq!(
+        begin("fix-parent", "worktree:task", "Fix the fixture"),
+        parent
+    );
     assert!(
         !cli()
             .args([
