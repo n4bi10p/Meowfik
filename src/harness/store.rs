@@ -2,6 +2,7 @@ use super::*;
 mod children;
 mod forks;
 mod goals;
+pub mod lifecycle;
 mod models;
 pub mod notifications;
 mod queue;

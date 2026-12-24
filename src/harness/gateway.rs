@@ -319,6 +319,8 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/workers", get(workers))
         .route("/v1/threads/{thread}/events", get(events))
         .route("/v1/threads/{thread}/goals", get(goals))
+        .route("/v1/threads/{thread}/export", get(export_thread))
+        .route("/v1/retention/prune", post(prune_history))
         .route("/v1/schedules", get(list_schedules).post(add_schedule))
         .route("/v1/schedules/{name}/state", post(change_schedule))
         .route("/v1/schedules/{name}/reviews", get(schedule_reviews))
@@ -473,6 +475,30 @@ async fn read_notice(
     let user = auth(&s.db, &h, &["operator"])?;
     Ok(Json(
         s.db.read_notice(&user.id, id, crate::now()).map_err(bad)?,
+    ))
+}
+
+async fn export_thread(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(thread): Param<String>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.export_thread(&user.id, &thread, crate::now())
+            .map_err(bad)?,
+    ))
+}
+
+async fn prune_history(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Json(request): Json<store::lifecycle::PruneRequest>,
+) -> Api<Json<store::lifecycle::PruneReport>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.prune_owner_history(&user.id, &request, crate::now())
+            .map_err(bad)?,
     ))
 }
 

@@ -315,6 +315,18 @@ MEOWFIK_HOME=/path/to/fresh-state meowfik pair --role operator --out /path/to/fr
 
 Restore requires an unused state directory and verifies the backup before publishing it. Use the original operator token or create a new one before starting the restored gateway on an available port. The snapshot includes threads, approvals, memory, usage and device grant hashes. It excludes device token files, provider credentials, skills on disk and worker-side receipt journals. Keep the snapshot private.
 
+### Export thread data and prune history
+
+Export an operator-scoped thread bundle (`meowfik-export-v1`: events, owned goals, owned inbox notices and thread facts) to a new private `0600` JSON file without overwriting an existing destination. Prune expired terminal background records (delivered/failed/stopped deliveries, read inbox notices with no pending delivery, and non-running schedule reviews) owned by the active device. Active runs, receipts, unread notices, active goals and peer records stay untouched.
+
+```sh
+meowfik export --thread main --out ./main-export.json
+meowfik prune --older-than-days 30 --dry-run
+meowfik prune --older-than-days 30
+```
+
+Operators can also call `GET /v1/threads/{thread}/export` and `POST /v1/retention/prune` with `{"older_than_days":30,"dry_run":true}`.
+
 ## Model, profile and skills
 
 Start the gateway with a built-in provider and enter its API key when prompted. For unattended use, supply the provider's key environment variable or use `--api-key-file` with a 0600 file. Bare `serve` still starts offline when no provider is configured.

@@ -2452,6 +2452,142 @@ async fn notification_webhooks_are_reviewed_private_retried_explicitly_and_pause
 }
 
 #[test]
+fn export_writes_private_thread_bundle_and_prune_respects_ownership() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().unwrap();
+    let home = state.path().join("gateway");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home, &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port, "--provider", "offline"]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+
+    // Remember a thread fact and add a goal owned by the primary operator.
+    assert!(
+        cli()
+            .args(["chat", "--thread", "notes", "/remember exportable fact"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        cli()
+            .args([
+                "chat",
+                "--thread",
+                "notes",
+                r#"/goal add {"objective":"Keep export","acceptance":"JSON valid"}"#,
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // Export to a new file and verify 0600 permissions + contents + no-clobber.
+    let export_path = state.path().join("notes-export.json");
+    output(
+        cli()
+            .args(["export", "--thread", "notes", "--out"])
+            .arg(&export_path),
+    );
+    let mode = std::fs::metadata(&export_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let bundle: Value = serde_json::from_slice(&std::fs::read(&export_path).unwrap()).unwrap();
+    assert_eq!(bundle["format"], "meowfik-export-v1");
+    assert_eq!(bundle["thread"], "notes");
+    assert_eq!(bundle["goals"].as_array().unwrap().len(), 1);
+    assert!(
+        !cli()
+            .args(["export", "--thread", "notes", "--out"])
+            .arg(&export_path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // Peer operator sees zero goals in its own export.
+    let peer_token = state.path().join("peer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&peer_token),
+    );
+    let peer_export = state.path().join("peer-export.json");
+    output(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", &peer_token)
+            .args(["export", "--thread", "notes", "--out"])
+            .arg(&peer_export),
+    );
+    let peer_bundle: Value = serde_json::from_slice(&std::fs::read(&peer_export).unwrap()).unwrap();
+    assert_eq!(peer_bundle["goals"], json!([]));
+
+    // Viewer cannot export or prune.
+    let viewer_token = state.path().join("viewer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer_token),
+    );
+    let viewer_export = state.path().join("viewer-export.json");
+    assert!(
+        !cli()
+            .env("MEOWFIK_TOKEN_FILE", &viewer_token)
+            .args(["export", "--thread", "notes", "--out"])
+            .arg(&viewer_export)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !cli()
+            .env("MEOWFIK_TOKEN_FILE", &viewer_token)
+            .args(["prune", "--older-than-days", "30", "--dry-run"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Seed one old read inbox notice owned by the primary operator and prune via CLI.
+    let owner_id: String = rusqlite::Connection::open(home.join("gateway.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT id FROM devices WHERE role='operator' ORDER BY rowid ASC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    rusqlite::Connection::open(home.join("gateway.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO inbox_notices(owner,thread,schedule,ci_message,created_at,read_at)
+             VALUES(?1,'notes','old','done',100,100)",
+            [&owner_id],
+        )
+        .unwrap();
+    let dry = output(cli().args(["prune", "--older-than-days", "30", "--dry-run"]));
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["inbox_notices"], 1);
+    assert_eq!(output(cli().arg("inbox")).as_array().unwrap().len(), 1);
+    let real = output(cli().args(["prune", "--older-than-days", "30"]));
+    assert_eq!(real["dry_run"], false);
+    assert_eq!(real["inbox_notices"], 1);
+    assert_eq!(output(cli().arg("inbox")), json!([]));
+}
+
+#[test]
 fn named_checks_select_exact_recipes_for_terminal_and_scheduled_runs() {
     let state = tempfile::Builder::new()
         .prefix("meowfik-named-checks-")

@@ -113,6 +113,20 @@ pub enum Action {
         #[command(subcommand)]
         action: NotifyAction,
     },
+    /// Export an operator-scoped thread bundle to a new private JSON file.
+    Export {
+        #[arg(long, default_value = "main")]
+        thread: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Prune expired terminal background history owned by this device.
+    Prune {
+        #[arg(long)]
+        older_than_days: u32,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Check the worker journal for edits from an interrupted run.
     Reconcile {
         run: String,
@@ -854,6 +868,43 @@ pub async fn run(action: Action) -> Result<()> {
                 .await?
         }
         Action::Notify { action } => client()?.notify(action).await?,
+        Action::Export { thread, out } => {
+            ensure!(valid(&thread), "invalid thread");
+            let data = client()?
+                .request(&format!("threads/{thread}/export"), None)
+                .await?;
+            let directory = out
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent = directory.canonicalize()?;
+            let name = out
+                .file_name()
+                .context("export output requires a file name")?;
+            let destination = parent.join(name);
+            ensure!(!destination.exists(), "export destination already exists");
+            let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
+            let encoded = serde_json::to_vec_pretty(&data)?;
+            std::io::Write::write_all(temp.as_file_mut(), &encoded)?;
+            temp.as_file().sync_all()?;
+            temp.persist_noclobber(&destination)?;
+            std::fs::File::open(&parent)?.sync_all()?;
+            json!({"exported": destination, "thread": thread})
+        }
+        Action::Prune {
+            older_than_days,
+            dry_run,
+        } => {
+            client()?
+                .request(
+                    "retention/prune",
+                    Some(serde_json::to_value(store::lifecycle::PruneRequest {
+                        older_than_days,
+                        dry_run,
+                    })?),
+                )
+                .await?
+        }
         Action::Fork {
             source,
             thread,
