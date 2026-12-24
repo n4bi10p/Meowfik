@@ -8,13 +8,62 @@ use std::{
 
 pub const APPLICATION_ID: u32 = 0x4d454f57;
 pub const SCHEMA_VERSION: u32 = 19;
+const BACKUP_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
+const MIGRATION_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn available_bytes(path: &Path) -> Result<u64> {
+    let stat = rustix::fs::statvfs(path).context("read filesystem free space")?;
+    #[allow(clippy::unnecessary_cast)]
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+pub fn require_space(path: &Path, needed: u64, label: &str) -> Result<()> {
+    let free = available_bytes(path)?;
+    ensure!(
+        free >= needed,
+        "insufficient disk space for {label}: {} MiB free, need at least {} MiB",
+        free / (1024 * 1024),
+        needed.div_ceil(1024 * 1024)
+    );
+    Ok(())
+}
+
+pub(super) fn snapshot_before_migration(
+    home: &Path,
+    db: &Connection,
+    from_version: u32,
+) -> Result<Option<std::path::PathBuf>> {
+    if from_version == 0 || from_version >= SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let destination = home.join(format!("gateway.sqlite3.pre-v{from_version}"));
+    if destination.exists() {
+        return Ok(Some(destination));
+    }
+    let source = home.join("gateway.sqlite3");
+    let source_len = source.symlink_metadata().map(|m| m.len()).unwrap_or(0);
+    require_space(
+        home,
+        source_len.saturating_add(MIGRATION_HEADROOM_BYTES),
+        "pre-migration snapshot",
+    )?;
+    let temp = tempfile::NamedTempFile::new_in(home)?;
+    let path = temp
+        .path()
+        .to_str()
+        .context("pre-migration snapshot path must be UTF-8")?;
+    db.execute("VACUUM INTO ?1", [path])?;
+    temp.as_file().sync_all()?;
+    verify_snapshot(temp.path())?;
+    temp.persist_noclobber(&destination)?;
+    File::open(home)?.sync_all()?;
+    Ok(Some(destination))
+}
 
 pub fn create(home: &Path, out: &Path) -> Result<Value> {
     let source = home.join("gateway.sqlite3");
-    ensure!(
-        source.symlink_metadata()?.is_file(),
-        "no gateway database to back up"
-    );
+    let meta = source.symlink_metadata()?;
+    ensure!(meta.is_file(), "no gateway database to back up");
     let directory = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -25,6 +74,11 @@ pub fn create(home: &Path, out: &Path) -> Result<Value> {
         .context("backup output requires a file name")?;
     let destination = parent.join(name);
     ensure!(!destination.exists(), "backup destination already exists");
+    require_space(
+        &parent,
+        meta.len().saturating_add(BACKUP_HEADROOM_BYTES),
+        "database backup",
+    )?;
     let temp = tempfile::NamedTempFile::new_in(&parent)?;
     // Open the live database normally so SQLite includes committed WAL frames.
     // Db::open stamps and migrates snapshots from gateway versions before backup.
@@ -115,4 +169,46 @@ fn verify_snapshot(path: &Path) -> Result<u32> {
         "gateway backup failed SQLite integrity check"
     );
     Ok(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn require_space_refuses_when_below_threshold() {
+        let err = require_space(Path::new("."), u64::MAX, "test snapshot").unwrap_err();
+        assert!(err.to_string().contains("insufficient disk space"));
+    }
+
+    #[test]
+    fn migration_creates_private_pre_migration_rollback_snapshot() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let db = Db::open(&home)?;
+        drop(db);
+        {
+            let conn = Connection::open(home.join("gateway.sqlite3"))?;
+            conn.execute_batch(
+                "DROP TABLE notification_deliveries;
+                 DROP TABLE notification_subscriptions;
+                 PRAGMA user_version=18;",
+            )?;
+        }
+
+        let migrated = Db::open(&home)?;
+        drop(migrated);
+        let conn = Connection::open(home.join("gateway.sqlite3"))?;
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(conn);
+
+        let rollback = home.join("gateway.sqlite3.pre-v18");
+        assert!(rollback.is_file());
+        let mode = fs::metadata(&rollback)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(verify_snapshot(&rollback)?, 18);
+        Ok(())
+    }
 }

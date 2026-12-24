@@ -272,6 +272,19 @@ impl Db {
         let mut db = Connection::open(home.join("gateway.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        let pre_version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let pre_app: u32 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        ensure!(
+            pre_version <= backup::SCHEMA_VERSION,
+            "unsupported gateway schema"
+        );
+        ensure!(
+            pre_app == 0 || pre_app == backup::APPLICATION_ID,
+            "not a Meowfik gateway database"
+        );
+        if pre_app == backup::APPLICATION_ID {
+            backup::snapshot_before_migration(home, &db, pre_version)?;
+        }
         let migration = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version = migration.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?;
         ensure!(
