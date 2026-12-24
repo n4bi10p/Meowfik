@@ -2799,6 +2799,79 @@ fn attachments_support_large_upload_verify_sha256_and_isolate_owners() {
 }
 
 #[test]
+fn mcp_serve_exposes_only_read_only_gateway_tools_for_viewer() {
+    use std::io::Write;
+    let state = tempfile::tempdir().unwrap();
+    let home = state.path().join("gateway");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home, &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port, "--provider", "offline"]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+
+    let viewer_token = state.path().join("viewer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer_token),
+    );
+    let mut mcp = cli()
+        .env("MEOWFIK_TOKEN_FILE", &viewer_token)
+        .arg("mcp-serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"meowfik_threads","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"meowfik_sensors","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"approve","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"admin/revoke"}),
+    ];
+    for req in requests {
+        writeln!(stdin, "{req}").unwrap();
+    }
+    drop(stdin);
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 6);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    let tools: Vec<&str> = replies[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tools,
+        vec![
+            "meowfik_threads",
+            "meowfik_thread_events",
+            "meowfik_goals",
+            "meowfik_sensors"
+        ]
+    );
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(replies[3]["result"]["isError"], false);
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(replies[5]["error"]["code"], -32601);
+}
+
+#[test]
 fn named_checks_select_exact_recipes_for_terminal_and_scheduled_runs() {
     let state = tempfile::Builder::new()
         .prefix("meowfik-named-checks-")

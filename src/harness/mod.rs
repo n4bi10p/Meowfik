@@ -11,6 +11,7 @@ mod feed;
 mod gateway;
 mod github_ci;
 mod mcp;
+mod mcp_server;
 mod model_routes;
 mod notifications;
 mod pricing;

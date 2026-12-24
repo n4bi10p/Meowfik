@@ -228,6 +228,8 @@ pub enum Action {
         #[arg(long)]
         worker: Option<String>,
     },
+    /// Run a strictly read-only MCP stdio server exposing threads, events, goals, and sensor metadata.
+    McpServe,
     /// Open the live terminal client.
     Tui {
         #[arg(long, default_value = "main")]
@@ -1121,6 +1123,7 @@ pub async fn run(action: Action) -> Result<()> {
         Action::Deny { approval } => client()?.decide("deny", &approval).await?,
         Action::Cancel { run } => client()?.decide("cancel", &run).await?,
         Action::Acp { root, worker } => return acp::open(client()?, root, worker).await,
+        Action::McpServe => return mcp_server::serve_stdio(client()?).await,
         Action::Tui { thread, worker } => return terminal::open(client()?, thread, worker).await,
     };
     crate::json(result)

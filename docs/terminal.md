@@ -352,6 +352,10 @@ meowfik attachments delete ATTACHMENT_ID
 
 The upload route allows up to 2 MiB JSON bodies; every other gateway route keeps the 64 KiB body limit. In the TUI, use `/attachments` to list attachments in the active thread.
 
+### Expose a read-only MCP server
+
+Run `meowfik mcp-serve` with a `viewer` or `operator` credential (`MEOWFIK_TOKEN_FILE` and `MEOWFIK_URL`) to expose a strictly read-only MCP stdio server (`2025-06-18`) to external clients. It publishes only `meowfik_threads`, `meowfik_thread_events`, `meowfik_goals`, and `meowfik_sensors` (metadata only, no host paths). Mutations, approvals, raw terminals, credentials, and recursive agent calls are never exposed.
+
 ## Model, profile and skills
 
 Start the gateway with a built-in provider and enter its API key when prompted. For unattended use, supply the provider's key environment variable or use `--api-key-file` with a 0600 file. Bare `serve` still starts offline when no provider is configured.
