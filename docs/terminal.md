@@ -183,6 +183,12 @@ Review the child worker, exact checkout, branch, commit and task. After approval
 
 Each parent can launch one child with workspace tools from its linked worker. Both runs share the gateway's per-turn model request and output-token ceiling. Provisioning, provisioning approval and child launch are separate operator actions. A fresh approval is needed if a worker reconnects or the reviewed checkout changes before launch.
 
+### Create a workspace file
+
+Select a worker enrolled with `--allow-edits` and enter `/create {"path":"src/new.txt","contents":"hello\n"}` in the TUI or pass the command to `meowfik chat --worker WORKER_ID`. The containing directory must already exist. An updated worker advertises `file_create`, and model turns can select the `create` tool with the same review flow.
+
+The review shows the new text and requires an absent destination. Publication uses an atomic no-replace rename, so an existing file, directory or symlink causes failure. The worker journals the creation and returns its content hash. A repeated operation returns its original receipt, including after restart. Creation supports empty files and reviewable UTF-8 text up to 32 KiB. A child-created file can be reviewed and integrated with `/integrate CHILD_RUN`. Checkpoint rollback currently covers replacements of existing files.
+
 ### Integrate confirmed child edits
 
 In the completed parent thread, select the original primary worker and enter the `/integrate CHILD_RUN` command shown in the child report. The primary needs `--allow-edits` and `--worktree-parent`. Keep the linked worker online for the initial capture. In the CLI, use the same worker and thread with:

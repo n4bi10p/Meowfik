@@ -251,7 +251,7 @@ impl Db {
             for row in rows {
                 let (path, target, received, actor, operation, base) = row?;
                 let base = base
-                    .filter(|base| digest(base))
+                    .filter(|base| base == "absent" || digest(base))
                     .context("child edit is missing its reviewed base")?;
                 ensure!(
                     received && actor == worker && digest(&target),

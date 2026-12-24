@@ -22,6 +22,7 @@ pub struct Worker {
     tx: mpsc::Sender<(Job, oneshot::Sender<Reply>)>,
     pub device: String,
     pub edits: bool,
+    pub file_create: bool,
     receipts: bool,
     pub git: bool,
     pub check: bool,
@@ -772,7 +773,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"check_catalog":w.check_catalog,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"browser_scroll":w.browser_scroll,"browser_row_click":w.browser_row_click,"browser_search_fill":w.browser_search_fill,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"file_create":w.file_create,"git":w.git,"check":w.check,"check_catalog":w.check_catalog,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"browser_scroll":w.browser_scroll,"browser_row_click":w.browser_row_click,"browser_search_fill":w.browser_search_fill,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -1116,6 +1117,8 @@ async fn stream(mut socket: WebSocket, db: Db, user: Auth, mut q: Subscription) 
 }
 #[derive(Deserialize)]
 struct Grant {
+    #[serde(default)]
+    file_create: bool,
     edits: bool,
     #[serde(default)]
     receipts: bool,
@@ -1188,6 +1191,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 device: device.clone(),
                 tx,
                 edits: grant.edits,
+                file_create: grant.edits && grant.file_create,
                 receipts: grant.receipts,
                 git: grant.git,
                 check: grant.check,

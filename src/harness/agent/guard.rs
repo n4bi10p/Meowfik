@@ -81,7 +81,7 @@ impl ToolLoop {
                 _ => Ok(Call::Observe(key)),
             }
         } else if self.actions.insert(key) {
-            Ok(if matches!(name, "replace" | "patch") {
+            Ok(if matches!(name, "replace" | "patch" | "create") {
                 Call::Edit
             } else {
                 Call::Action

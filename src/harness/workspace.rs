@@ -94,6 +94,13 @@ pub enum Op {
         expected: String,
         contents: String,
     },
+    CreateProbe {
+        path: String,
+    },
+    Create {
+        path: String,
+        contents: String,
+    },
 }
 
 pub struct Root {
@@ -253,7 +260,11 @@ impl Root {
 
     pub fn handle(&self, op: Op) -> Result<String> {
         let path = match &op {
-            Op::List { path } | Op::Read { path } | Op::Apply { path, .. } => path,
+            Op::List { path }
+            | Op::Read { path }
+            | Op::Apply { path, .. }
+            | Op::CreateProbe { path }
+            | Op::Create { path, .. } => path,
             _ => bail!("operation is outside the workspace file API"),
         };
         ensure!(path.len() <= 1024 && !path.starts_with('/'), "invalid path");
@@ -275,6 +286,46 @@ impl Root {
         let (base, name) = path.rsplit_once('/').unwrap_or((".", path.as_str()));
         ensure!(allowed(name), "invalid path");
         let dir = directory(&self.dir, base)?;
+        if matches!(op, Op::CreateProbe { .. } | Op::Create { .. }) {
+            ensure!(self.edits, "worker is read-only");
+            match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => (),
+                Err(error) => return Err(error.into()),
+                Ok(_) => bail!("destination already exists"),
+            }
+            let Op::Create { contents, .. } = &op else {
+                return Ok("absent".into());
+            };
+            ensure!(
+                contents.len() <= LIMIT && !contents.contains('\0'),
+                "invalid new file contents"
+            );
+            let tmp = format!(".meowfik-{}", uuid());
+            let mut file = File::from(openat(
+                &dir,
+                &tmp,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?);
+            let result = (|| -> Result<String> {
+                file.write_all(contents.as_bytes())?;
+                file.sync_all()?;
+                rustix::fs::renameat_with(
+                    &dir,
+                    &tmp,
+                    &dir,
+                    name,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )?;
+                dir.sync_all()
+                    .context("file created, durability uncertain")?;
+                Ok(hash(contents))
+            })();
+            if result.is_err() {
+                let _ = unlinkat(&dir, &tmp, AtFlags::empty());
+            }
+            return result;
+        }
         let (before, mode) = read(&dir, name)?;
         let Op::Apply {
             ref expected,
@@ -319,6 +370,45 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn creation_never_replaces_existing_entries_or_follows_parent_links() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let project = tempfile::Builder::new()
+            .prefix("create-fixture-")
+            .tempdir()?;
+        let root = Root::open(project.path(), true, home.path())?;
+        let create = || Op::Create {
+            path: "new.txt".into(),
+            contents: "new contents".into(),
+        };
+        assert_eq!(
+            root.handle(Op::CreateProbe {
+                path: "new.txt".into()
+            })?,
+            "absent"
+        );
+        std::fs::write(project.path().join("new.txt"), "racing contents")?;
+        assert!(root.handle(create()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("new.txt"))?,
+            "racing contents"
+        );
+        std::fs::remove_file(project.path().join("new.txt"))?;
+        std::os::unix::fs::symlink(home.path().join("missing"), project.path().join("new.txt"))?;
+        assert!(root.handle(create()).is_err());
+        std::os::unix::fs::symlink(home.path(), project.path().join("outside"))?;
+        assert!(
+            root.handle(Op::Create {
+                path: "outside/file".into(),
+                contents: "no".into()
+            })
+            .is_err()
+        );
+        assert!(!home.path().join("file").exists());
+        std::fs::remove_file(project.path().join("new.txt"))?;
+        assert_eq!(root.handle(create())?, hash("new contents"));
+        Ok(())
+    }
     #[test]
     fn boundaries() -> Result<()> {
         let root = tempfile::Builder::new().prefix("safe-test").tempdir()?;

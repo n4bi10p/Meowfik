@@ -89,7 +89,7 @@ impl Journal {
                     .context("no checkpoint for this workspace and operation")?;
                 Ok(serde_json::to_string(&saved)?)
             }
-            Op::Apply { .. } => self.apply(root, job),
+            Op::Apply { .. } | Op::Create { .. } => self.apply(root, job),
             _ => root.handle(job.op),
         }
     }
@@ -153,6 +153,29 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn creation_receipt_survives_restart_and_never_recreates_a_removed_file() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let project = tempfile::Builder::new()
+            .prefix("create-receipt-")
+            .tempdir()?;
+        let root = workspace::Root::open(project.path(), true, home.path())?;
+        let job = || Job {
+            id: "create-once".into(),
+            op: Op::Create {
+                path: "new".into(),
+                contents: "hello".into(),
+            },
+        };
+        let journal = Journal::open(home.path(), "create-scope".into(), true)?;
+        assert_eq!(journal.handle(&root, job())?, hash("hello"));
+        drop(journal);
+        std::fs::remove_file(project.path().join("new"))?;
+        let journal = Journal::open(home.path(), "create-scope".into(), true)?;
+        assert_eq!(journal.handle(&root, job())?, hash("hello"));
+        assert!(!project.path().join("new").exists());
+        Ok(())
+    }
 
     #[test]
     fn retries_use_completed_receipts_and_never_replay_unknown_writes() -> Result<()> {

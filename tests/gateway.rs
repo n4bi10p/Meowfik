@@ -7520,3 +7520,168 @@ fn web_fetch_requires_an_enrolled_origin_and_an_approved_url() {
             .any(|event| event["kind"] == "receipt")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_creates_reviewed_file_and_parent_integrates_without_overwriting_a_race() {
+    use axum::{Json, Router, routing::post};
+    let api = Router::new().route("/model", post(|Json(body): Json<Value>| async move {
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let (delta, finish) = if last["role"] == "tool" {
+            assert!(last["content"].as_str().unwrap().contains("Created new.txt"));
+            (json!({"content":"Created the requested file"}), "stop")
+        } else {
+            assert!(body["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "create"));
+            (json!({"tool_calls":[{"index":0,"id":"make-file","function":{"name":"create",
+                "arguments":json!({"path":"new.txt","contents":"hello from child\n"}).to_string()}}]}), "tool_calls")
+        };
+        format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":delta,"finish_reason":finish}]}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/model", listener.local_addr().unwrap());
+    let model = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let temp = tempfile::Builder::new()
+        .prefix("create-workflow-")
+        .tempdir()
+        .unwrap();
+    let root = temp.path().join("primary");
+    let under = temp.path().join("children");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&under).unwrap();
+    git_fixture(&root, &["init", "-b", "main"]);
+    git_fixture(&root, &["commit", "--allow-empty", "-m", "Initialize"]);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&temp.path().join("state"), &url);
+    output(
+        cli()
+            .args(["worktree", "add", "feature", "--root"])
+            .arg(&root)
+            .arg("--under")
+            .arg(&under),
+    );
+    let _gateway = launch(cli().args([
+        "serve",
+        "--port",
+        &port,
+        "--model",
+        "fixture",
+        "--endpoint",
+        &endpoint,
+        "--no-api-key",
+        "--max-steps",
+        "2",
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let pair = |name| {
+        let token = temp.path().join(name);
+        let device = output(
+            cli()
+                .args(["pair", "--role", "worker", "--out"])
+                .arg(&token),
+        )["device"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (device, token)
+    };
+    let (primary, token) = pair("primary.token");
+    let _primary = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--allow-edits", "--root"])
+            .arg(&root)
+            .arg("--worktree-parent")
+            .arg(&under),
+    );
+    let (_, token) = pair("child.token");
+    let child_root = under.join("feature");
+    let _child = launch(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", token)
+            .args(["worker", "--allow-edits", "--git-inspect", "--root"])
+            .arg(&child_root)
+            .arg("--git-common-dir")
+            .arg(root.join(".git")),
+    );
+    wait(|| output(cli().arg("workers")).as_array().unwrap().len() == 2);
+    let begin = |text: &str| {
+        output(cli().args([
+            "chat", "--thread", "parent", "--worker", &primary, "--detach", text,
+        ]))["run"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let event = |thread: &str, run: &str, kind: &str| {
+        let mut found = None;
+        wait(|| {
+            found = output(cli().args(["log", thread]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["run"] == run && row["kind"] == kind)
+                .cloned();
+            found.is_some()
+        });
+        found.unwrap()["data"].clone()
+    };
+    let confirm = |review: &Value| {
+        output(cli().args(["approve", review["id"].as_str().unwrap()]));
+    };
+    let denied = begin(r#"/create {"path":"denied.txt","contents":"rejected"}"#);
+    let review = event("parent", &denied, "approval");
+    output(cli().args(["deny", review["id"].as_str().unwrap()]));
+    event("parent", &denied, "denied");
+    assert!(!root.join("denied.txt").exists());
+    let parent = begin("/delegate auto Create the fixture file");
+    confirm(&event("parent", &parent, "approval"));
+    let child = event("parent", &parent, "child_started");
+    let thread = child["thread"].as_str().unwrap();
+    let child_run = child["run"].as_str().unwrap();
+    let review = event(thread, child_run, "approval");
+    assert_eq!(review["base"], "absent");
+    assert!(
+        review["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+hello from child")
+    );
+    assert!(!child_root.join("new.txt").exists());
+    confirm(&review);
+    event("parent", &parent, "completed");
+    assert_eq!(
+        std::fs::read_to_string(child_root.join("new.txt")).unwrap(),
+        "hello from child\n"
+    );
+    let integrate = || begin(&format!("/integrate {child_run}"));
+    let stale = integrate();
+    let review = event("parent", &stale, "approval");
+    std::fs::write(root.join("new.txt"), "concurrent owner edit").unwrap();
+    confirm(&review);
+    event("parent", &stale, "failed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("new.txt")).unwrap(),
+        "concurrent owner edit"
+    );
+    std::fs::remove_file(root.join("new.txt")).unwrap();
+    let merged = integrate();
+    confirm(&event("parent", &merged, "approval"));
+    event("parent", &merged, "completed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("new.txt")).unwrap(),
+        "hello from child\n"
+    );
+    let again = integrate();
+    assert!(
+        event("parent", &again, "completed")
+            .as_str()
+            .unwrap()
+            .contains("already contains")
+    );
+    model.abort();
+}

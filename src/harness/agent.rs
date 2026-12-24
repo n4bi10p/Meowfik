@@ -115,6 +115,7 @@ enum Tool {
         query: String,
     },
     Replace(edits::Replacement),
+    Create(edits::NewFile),
     Patch {
         replacements: Vec<edits::Replacement>,
     },
@@ -154,6 +155,11 @@ fn tools(worker: &Worker) -> Vec<Value> {
             &["path", "old", "new"][..],
         ),
         (
+            "create",
+            "Request approval to create a new UTF-8 file in an existing directory.",
+            &["path", "contents"][..],
+        ),
+        (
             "git_status",
             "Inspect Git status on the selected worker.",
             &[][..],
@@ -181,6 +187,7 @@ fn tools(worker: &Worker) -> Vec<Value> {
     ] {
         let enabled = match name {
             "replace" => worker.edits,
+            "create" => worker.file_create,
             "search" => worker.search,
             "git_status" | "git_diff" | "git_staged" => worker.git,
             "check" => worker.check,
@@ -220,6 +227,7 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
         Tool::Read { path } => ("read", path.as_str()),
         Tool::Search { path, .. } => ("search", path.as_str()),
         Tool::Replace(replacement) => ("replace", replacement.path.as_str()),
+        Tool::Create(file) => ("create", file.path.as_str()),
         Tool::Patch { .. } => ("patch", "."),
         Tool::GitStatus {} => ("git status", "."),
         Tool::GitDiff { path } | Tool::GitStaged { path } => ("git diff", path.as_str()),
@@ -251,6 +259,7 @@ async fn execute(db: &Db, id: &str, w: &Worker, tool: Tool) -> Result<String> {
         }
         Tool::CheckList {} => sandbox::list_checks(w).await,
         Tool::Replace(replacement) => edits::replace(db, id, w, vec![replacement]).await,
+        Tool::Create(file) => edits::create(db, id, w, file).await,
         Tool::Patch { replacements } => edits::replace(db, id, w, replacements).await,
     }
 }
@@ -322,7 +331,7 @@ fn goal_command(db: &Db, run: &str, thread: &str, command: &str) -> Result<Strin
     db.close_goal(run, thread, id, revision, verb == "archive")
 }
 
-pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /remember-workspace KEY VALUE · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost · /compare LEFT RIGHT text|tool\n/skills · /skill name task · /mcp [tool JSON] · /mcp-resource [NAME]\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF]\n/integrate CHILD_RUN [--branch NAME]\n/delegate list · /delegate auto|worktree:NAME|WORKER_ID TASK\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
+pub const HELP: &str = "/list [dir] · /read path · /search text · /replace {\"path\":\"file\",\"old\":\"one\",\"new\":\"two\"}\n/remember FACT · /remember-workspace KEY VALUE · /memory · /recall TERMS · /correct ID REVISION FACT · /forget ID\n/goals · /goal add|revise|complete|archive · /cost · /compare LEFT RIGHT text|tool\n/skills · /skill name task · /mcp [tool JSON] · /mcp-resource [NAME]\n/create {\"path\":\"file\",\"contents\":\"text\"}\n/git status · /git diff PATH · /git staged PATH · /check · /undo OPERATION_ID · /patch JSON\n/worktree list · /worktree add NAME [REF]\n/integrate CHILD_RUN [--branch NAME]\n/delegate list · /delegate auto|worktree:NAME|WORKER_ID TASK\n/websearch QUERY · /fetch HTTPS_URL · /browse HTTPS_URL · /preview";
 pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> Result<String> {
     let text = cmd.text.trim();
     let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
@@ -581,6 +590,7 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             "/patch" => Tool::Patch {
                 replacements: serde_json::from_str(arg)?,
             },
+            "/create" => Tool::Create(serde_json::from_str(arg)?),
             "/replace" => serde_json::from_value(
                 json!({"name":"replace","arguments":serde_json::from_str::<Value>(arg)?}),
             )?,

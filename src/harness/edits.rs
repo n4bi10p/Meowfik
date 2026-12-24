@@ -14,6 +14,50 @@ pub struct Replacement {
     pub new: String,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewFile {
+    pub path: String,
+    pub contents: String,
+}
+
+pub async fn create(db: &Db, run: &str, worker: &Worker, file: NewFile) -> Result<String> {
+    ensure!(
+        worker.file_create,
+        "update and enroll an editable worker to create files"
+    );
+    ensure!(
+        file.contents.len() <= workspace::LIMIT
+            && !file.contents.contains('\0')
+            && clean(&file.contents) == file.contents
+            && clean(&file.path) == file.path
+            && !file.path.contains(['\n', '\t']),
+        "new file requires bounded reviewable text"
+    );
+    ensure!(
+        worker
+            .call(Op::CreateProbe {
+                path: file.path.clone()
+            })
+            .await?
+            == "absent",
+        "destination is unavailable"
+    );
+    let diff = similar::TextDiff::from_lines("", &file.contents)
+        .unified_diff()
+        .header("/dev/null", &format!("after/{}", file.path))
+        .to_string();
+    let prepared = Prepared {
+        path: file.path,
+        expected: "absent".into(),
+        sha256: hash(&file.contents),
+        diff: format!("Create new file\n\n{diff}"),
+        contents: file.contents,
+        three_way: false,
+    };
+    review(db, run, worker, vec![prepared], None).await
+}
+
 struct Prepared {
     path: String,
     expected: String,
@@ -97,6 +141,56 @@ pub(super) async fn integrate(
     let mut prepared = Vec::with_capacity(files.len());
     let mut conflicts = Vec::new();
     for (edit, contents) in files {
+        if edit.base == "absent" {
+            ensure!(
+                primary.file_create,
+                "primary worker needs file creation support"
+            );
+            if let Ok(current) = primary
+                .call(Op::Read {
+                    path: edit.path.clone(),
+                })
+                .await
+            {
+                if hash(&current) == edit.target {
+                    continue;
+                }
+                conflicts.push(format!(
+                    "{} · destination already exists",
+                    clean(&edit.path)
+                ));
+                continue;
+            }
+            ensure!(
+                primary
+                    .call(Op::CreateProbe {
+                        path: edit.path.clone()
+                    })
+                    .await?
+                    == "absent",
+                "new file destination unavailable"
+            );
+            ensure!(
+                clean(&contents) == contents
+                    && contents.len() <= workspace::LIMIT
+                    && clean(&edit.path) == edit.path
+                    && !edit.path.contains(['\n', '\t']),
+                "invalid child file contents or path"
+            );
+            let diff = similar::TextDiff::from_lines("", &contents)
+                .unified_diff()
+                .header("/dev/null", &format!("after/{}", edit.path))
+                .to_string();
+            prepared.push(Prepared {
+                path: edit.path,
+                expected: "absent".into(),
+                sha256: edit.target,
+                diff,
+                contents,
+                three_way: false,
+            });
+            continue;
+        }
         let current = primary
             .call(Op::Read {
                 path: edit.path.clone(),
@@ -250,8 +344,20 @@ async fn review(
     }
     // Recheck every base before the first write. Each worker write also checks
     // its own base again, so changes racing the patch cannot be overwritten.
-    if count > 1 || child.is_some() {
+    if count > 1 || child.is_some() || first.expected == "absent" {
         for edit in &prepared {
+            if edit.expected == "absent" {
+                ensure!(
+                    worker
+                        .call(Op::CreateProbe {
+                            path: edit.path.clone()
+                        })
+                        .await?
+                        == "absent",
+                    "destination changed since review"
+                );
+                continue;
+            }
             let latest = worker
                 .call(Op::Read {
                     path: edit.path.clone(),
@@ -276,15 +382,21 @@ async fn review(
     let mut completed = Vec::with_capacity(count);
     for (index, edit) in prepared.into_iter().enumerate() {
         let operation = edit_operation(&approval, index);
+        let created = edit.expected == "absent";
+        let op = if created {
+            Op::Create {
+                path: edit.path.clone(),
+                contents: edit.contents,
+            }
+        } else {
+            Op::Apply {
+                path: edit.path.clone(),
+                expected: edit.expected,
+                contents: edit.contents,
+            }
+        };
         let result = worker
-            .call_named(
-                operation.clone(),
-                Op::Apply {
-                    path: edit.path.clone(),
-                    expected: edit.expected,
-                    contents: edit.contents,
-                },
-            )
+            .call_named(operation.clone(), op)
             .await
             .with_context(|| {
                 format!(
@@ -305,7 +417,12 @@ async fn review(
                 "operation":operation,"worker":worker.device,"path":edit.path,"sha256":edit.sha256
             }),
         )?;
-        completed.push(format!("Updated {} ({})", edit.path, edit.sha256));
+        completed.push(format!(
+            "{} {} ({})",
+            if created { "Created" } else { "Updated" },
+            edit.path,
+            edit.sha256
+        ));
     }
     Ok(completed.join("\n"))
 }

@@ -37,6 +37,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/read", "Read a file on the worker"),
     ("/search", "Find literal text in the workspace"),
     ("/replace", "Propose a text replacement"),
+    ("/create", "Review creation of a new workspace file"),
     (
         "/remember-workspace",
         "Save a preference across this workspace's threads",
@@ -117,6 +118,7 @@ impl Editor {
             "/attachments" => "/attachments",
             "/fork" => "/fork <new thread> [completed source run ID]",
             "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
+            "/create" => r#"/create {"path":"file","contents":"text"}"#,
             "/undo" => "/undo <operation ID from the file receipt>",
             "/fetch" => "/fetch <HTTPS page on a configured origin>",
             "/websearch" => "/websearch <public search query>",
