@@ -105,6 +105,11 @@ pub enum Claim<'a> {
         worker: &'a str,
         edits: &'a [EditIntent<'a>],
     },
+    ChildBranch {
+        primary: &'a str,
+        child_worker: &'a str,
+        child_scope: &'a str,
+    },
     Interruptible,
     External,
 }
@@ -713,13 +718,20 @@ impl Db {
         self.write(|db| {
             let (state,operation)=approval_state(db,id)?;
             if state=="approval" {return Ok(None)}
-            if let Claim::Edits {worker,edits} = claim {
-                for (index,edit) in edits.iter().enumerate(){
-                    db.execute(
-                        "INSERT INTO file_effects (operation,run,worker,path,sha256) VALUES (?1,?2,?3,?4,?5)",
-                        params![edit_operation(&operation,index),id,worker,edit.path,edit.sha256],
-                    )?;
+            match claim {
+                Claim::Edits { worker, edits } => {
+                    for (index, edit) in edits.iter().enumerate() {
+                        db.execute(
+                            "INSERT INTO file_effects (operation,run,worker,path,sha256) VALUES (?1,?2,?3,?4,?5)",
+                            params![edit_operation(&operation, index), id, worker, edit.path, edit.sha256],
+                        )?;
+                    }
                 }
+                Claim::ChildBranch { primary, child_worker, child_scope } => {
+                    ensure!(worker_active(db, primary)? && worker_active(db, child_worker)?, "a required worker grant is unavailable");
+                    ensure!(!children::checkout_busy(db, child_scope, false)?, "wait for the active run in the child checkout");
+                }
+                Claim::External | Claim::Interruptible => (),
             }
             transition(db,id,"executing",json!({"operation":operation,"cancellable":matches!(claim,Claim::Interruptible)}))?;
             Ok(Some(operation))

@@ -113,7 +113,7 @@ impl Editor {
             "/check" => "/check [NAME] | /check list",
             "/worktree" => "/worktree list | /worktree add NAME [REF]",
             "/delegate" => "/delegate list | auto TASK | worktree:NAME TASK | WORKER_ID TASK",
-            "/integrate" => "/integrate CHILD_RUN",
+            "/integrate" => "/integrate CHILD_RUN [--branch NAME]",
             "/remember" => "/remember <fact>",
             "/remember-workspace" => "/remember-workspace <key> <value>",
             "/recall" => "/recall <search terms>",

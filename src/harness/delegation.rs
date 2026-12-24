@@ -237,12 +237,24 @@ pub(super) async fn integrate(
     s: &Server,
     run: &str,
     primary: &Worker,
-    child: &str,
+    arguments: &str,
 ) -> Result<String> {
-    let child = child.trim();
+    let mut args = arguments.split_whitespace();
+    let (child, branch) = match (args.next(), args.next(), args.next(), args.next()) {
+        (Some(child), None, None, None) => (child, None),
+        (Some(child), Some("--branch"), Some(name), None) => {
+            worktree::validate_name(name)?;
+            ensure!(
+                primary.branch_integration,
+                "select an editable primary worker with branch integration support"
+            );
+            (child, Some(name))
+        }
+        _ => bail!("use /integrate CHILD_RUN [--branch NAME]"),
+    };
     ensure!(
         uuid::Uuid::parse_str(child).is_ok(),
-        "use /integrate CHILD_RUN"
+        "use /integrate CHILD_RUN [--branch NAME]"
     );
     ensure!(
         primary.delegation_parent && primary.edits,
@@ -253,11 +265,11 @@ pub(super) async fn integrate(
         .context("primary workspace is unavailable")?;
     let plan =
         s.db.child_integration(run, child, &primary.device, workspace)?;
-    if plan.files.is_empty() {
+    if branch.is_none() && plan.files.is_empty() {
         return Ok("This child has no net confirmed edits to integrate.".into());
     }
     ensure!(
-        plan.files.len() <= edits::MAX_FILES,
+        branch.is_some() || plan.files.len() <= edits::MAX_FILES,
         "automatic integration reviews up to {} files per child run",
         edits::MAX_FILES
     );
@@ -271,6 +283,23 @@ pub(super) async fn integrate(
     let checkout = source
         .linked_checkout()
         .context("child worker needs its linked checkout grant")?;
+    if let Some(name) = branch {
+        return review_branch(
+            s,
+            run,
+            primary,
+            &source,
+            child,
+            worktree::integration::Request {
+                name: name.into(),
+                scope: plan.scope,
+                checkout: checkout.into(),
+                source_branch: plan.branch,
+                launch_commit: plan.launch_commit,
+            },
+        )
+        .await;
+    }
     let target = resolve(primary, &plan.scope, checkout).await?;
     ensure!(
         target.branch == plan.branch,
@@ -301,6 +330,76 @@ pub(super) async fn integrate(
         files,
     )
     .await
+}
+
+async fn review_branch(
+    s: &Server,
+    run: &str,
+    primary: &Worker,
+    source: &Worker,
+    child: &str,
+    request: worktree::integration::Request,
+) -> Result<String> {
+    use worktree::integration::{Preview, validate_review};
+    let raw = primary
+        .call(Op::WorktreeBranchPreview {
+            request: request.clone(),
+        })
+        .await?;
+    let Preview { plan, review } =
+        serde_json::from_str(&raw).context("invalid branch integration preview")?;
+    plan.validate()?;
+    ensure!(
+        plan.request == request,
+        "branch integration plan does not match the request"
+    );
+    validate_review(&review)?;
+    let reference = request.reference();
+    let result = plan.result.clone();
+    s.db.request(
+        run,
+        json!({
+            "worker":primary.device,"path":reference,"child_run":child,
+            "diff":format!("Create local branch {reference} at {result}.\n\n{review}"),
+        }),
+    )?;
+    while !s.db.approval_ready(run)? {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for worker in [primary, source] {
+        ensure!(
+            s.find_worker(&worker.device)
+                .is_some_and(|latest| worker.same_connection(&latest)),
+            "a worker reconnected during review; request a fresh approval"
+        );
+    }
+    let operation =
+        s.db.claim(
+            run,
+            store::Claim::ChildBranch {
+                primary: &primary.device,
+                child_worker: &source.device,
+                child_scope: &request.scope,
+            },
+        )?
+        .context("branch integration approval changed")?;
+    let receipt = primary
+        .call_named(operation.clone(), Op::WorktreeBranchApply { plan })
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}. Inspect {reference} before retrying"))?;
+    ensure!(
+        receipt == result,
+        "receipt differs from review; inspect {reference} before retrying"
+    );
+    s.db.applied(
+        run,
+        json!({"operation": operation,"tool":"worktree_branch_integration",
+        "worker":primary.device,"child_run":child,"ref":reference,"commit":result}),
+    )?;
+    Ok(format!(
+        "Created local branch meowfik-integrated/{} at {result}",
+        request.name
+    ))
 }
 
 async fn resolve(primary: &Worker, scope: &str, checkout: &str) -> Result<worktree::Target> {

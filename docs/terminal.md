@@ -195,6 +195,14 @@ Meowfik checks the child checkout and the receipts for up to four edited text fi
 
 The review lists files that merged cleanly and shows the proposed patch against the current primary working tree. Files that already contain the confirmed changes are skipped. Overlapping edits or a missing approved base stop the whole proposal before approval. After approval, Meowfik checks all destination versions again before writing and records one receipt per file. Resolve conflicts in the original checkouts, then start a fresh review.
 
+### Integrate committed child history
+
+Commit the desired changes in the child checkout. With the paired workers online, enter `/integrate CHILD_RUN --branch NAME` in the original parent thread on the primary worker. The CLI accepts the same command through `meowfik chat --thread PARENT_THREAD --worker PRIMARY_WORKER`. The primary worker needs `--allow-edits`, `--worktree-parent` and branch integration support.
+
+Meowfik previews up to 50 incoming commits and a reviewable text patch under 64 KiB. It creates `meowfik-integrated/NAME` at the child tip for a fast-forward or at a two-parent merge commit for diverging history. Diverging history requires Git 2.38 or later. Both worktrees, their indexes and the checked-out branches stay intact. The review uses committed objects. A temporary bare repository keeps previews and conflicts out of the primary object store and runs merge and diff without the primary repository's custom drivers. [Git merge-tree](https://git-scm.com/docs/git-merge-tree).
+
+Approve the new branch and exact result commit with **Ctrl+Y** or `meowfik approve APPROVAL_ID`. A changed input commit, existing destination or merge conflict requires a fresh proposal. The confirmed receipt contains the local branch and commit. If a connection drops during publication, inspect the branch locally before retrying. [Git update-ref](https://git-scm.com/docs/git-update-ref).
+
 ## Network and trust
 
 Each device uses a separate 0600 token file. Set `MEOWFIK_TOKEN_FILE` on the client or worker. Issue credentials locally and deliver them over a protected channel outside the workspace. Operator devices can read all threads, submit work and decide approvals. Viewers can read all threads and workers can only receive jobs and return results. No per-project isolation exists between operators. The worker trusts the gateway to enforce approval. A compromised gateway can use any active worker grant.

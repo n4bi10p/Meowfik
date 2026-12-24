@@ -40,6 +40,7 @@ pub struct Worker {
     pub browser_search_fill: bool,
     pub worktrees: bool,
     pub worktree_merge: bool,
+    pub branch_integration: bool,
     pub delegation_parent: bool,
     pub delegation_discovery: bool,
     workspace: Option<String>,
@@ -75,6 +76,8 @@ impl Worker {
                 | Op::WorktreeResolve { .. }
                 | Op::WorktreeCandidates { .. }
                 | Op::WorktreeMerge { .. }
+                | Op::WorktreeBranchPreview { .. }
+                | Op::WorktreeBranchApply { .. }
         ) {
             Duration::from_secs(25)
         } else {
@@ -897,6 +900,8 @@ struct Grant {
     #[serde(default)]
     worktree_merge: bool,
     #[serde(default)]
+    branch_integration: bool,
+    #[serde(default)]
     delegation_parent: bool,
     #[serde(default)]
     delegation_discovery: bool,
@@ -958,6 +963,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                     && grant.browser_search_fill,
                 worktrees: grant.worktrees,
                 worktree_merge: grant.worktrees && grant.worktree_merge,
+                branch_integration: grant.worktrees && grant.edits && grant.branch_integration,
                 delegation_parent: grant.worktrees && grant.delegation_parent,
                 delegation_discovery: grant.worktrees
                     && grant.delegation_parent

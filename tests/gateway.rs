@@ -1212,7 +1212,8 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
     git_fixture(&root, &["init", "-b", "main"]);
     std::fs::write(root.join("doc"), doc("fixture before", "base tail")).unwrap();
     std::fs::write(root.join("side"), "side before\n").unwrap();
-    git_fixture(&root, &["add", "doc", "side"]);
+    std::fs::write(root.join(".gitattributes"), "doc merge=meowfik-fixture\n").unwrap();
+    git_fixture(&root, &["add", "doc", "side", ".gitattributes"]);
     git_fixture(&root, &["commit", "-m", "Create fixture"]);
     let committed = git_fixture(&root, &["rev-parse", "HEAD"]);
     std::fs::write(root.join("doc"), doc("main work in progress", "base tail")).unwrap();
@@ -1734,6 +1735,159 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
         doc("fixture alternative", "local child tail")
     );
     assert_eq!(git_fixture(&root, &["rev-parse", "HEAD"]), committed);
+    let integrate_branch = |thread: &str, child_run: &str, name: &str| {
+        output(cli().args([
+            "chat",
+            "--worker",
+            &primary,
+            "--thread",
+            thread,
+            "--detach",
+            &format!("/integrate {child_run} --branch {name}"),
+        ]))["run"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let branch_exists = |name: &str| {
+        !git_fixture(
+            &root,
+            &["branch", "--list", &format!("meowfik-integrated/{name}")],
+        )
+        .is_empty()
+    };
+    let uncommitted = integrate_branch("fix-parent", run, "uncommitted");
+    fails_before_review(
+        "fix-parent",
+        &uncommitted,
+        "already contains the child branch commits",
+    );
+
+    git_fixture(&checkout, &["add", "doc", "side"]);
+    git_fixture(&checkout, &["commit", "-m", "Commit the child fix"]);
+    let child_commit = git_fixture(&checkout, &["rev-parse", "HEAD"]);
+    let unrelated_child = doc("uncommitted child edit", "base tail");
+    std::fs::write(checkout.join("doc"), &unrelated_child).unwrap();
+    let wrong_branch_thread = integrate_branch("wrong", run, "unauthorized");
+    fails_before_review("wrong", &wrong_branch_thread, "original parent thread");
+
+    let denied = integrate_branch("fix-parent", run, "declined");
+    let review = event("fix-parent", &denied, "approval");
+    assert_eq!(review["path"], "refs/heads/meowfik-integrated/declined");
+    assert_eq!(review["child_run"], run);
+    let diff = review["diff"].as_str().unwrap();
+    assert!(diff.contains("Commit the child fix") && diff.contains("+side after"));
+    assert!(!diff.contains("uncommitted child edit"));
+    confirm("deny", &review);
+    event("fix-parent", &denied, "denied");
+    assert!(!branch_exists("declined"));
+
+    let ff = integrate_branch("fix-parent", run, "fast-forward");
+    confirm("approve", &event("fix-parent", &ff, "approval"));
+    event("fix-parent", &ff, "completed");
+    assert_eq!(event("fix-parent", &ff, "receipt")["commit"], child_commit);
+    assert_eq!(
+        git_fixture(&root, &["rev-parse", "meowfik-integrated/fast-forward"]),
+        child_commit
+    );
+    assert_eq!(git_fixture(&root, &["rev-parse", "HEAD"]), committed);
+    let duplicate = integrate_branch("fix-parent", run, "fast-forward");
+    fails_before_review("fix-parent", &duplicate, "integration branch exists");
+
+    let stale = integrate_branch("fix-parent", run, "stale-primary");
+    let review = event("fix-parent", &stale, "approval");
+    // Both branches touch doc. The worker must merge from committed objects in
+    // its scratch repository, whose config excludes the primary's merge driver.
+    git_fixture(&root, &["config", "merge.meowfik-fixture.driver", "false"]);
+    std::fs::write(
+        root.join("doc"),
+        doc("fixture before", "committed primary tail"),
+    )
+    .unwrap();
+    git_fixture(&root, &["add", "doc"]);
+    git_fixture(&root, &["commit", "-m", "Change the primary tail"]);
+    let primary_commit = git_fixture(&root, &["rev-parse", "HEAD"]);
+    let unrelated_primary = doc("uncommitted primary edit", "committed primary tail");
+    std::fs::write(root.join("doc"), &unrelated_primary).unwrap();
+    confirm("approve", &review);
+    let failure = event("fix-parent", &stale, "failed");
+    assert!(
+        failure
+            .as_str()
+            .unwrap()
+            .contains("commit changed since review"),
+        "{failure}"
+    );
+    assert!(!branch_exists("stale-primary"));
+
+    let before_objects = git_fixture(&root, &["count-objects", "-v"]);
+    let stale = integrate_branch("fix-parent", run, "stale-child");
+    let review = event("fix-parent", &stale, "approval");
+    assert_eq!(git_fixture(&root, &["count-objects", "-v"]), before_objects);
+    git_fixture(
+        &checkout,
+        &["commit", "--allow-empty", "-m", "Advance the child tip"],
+    );
+    let new_child = git_fixture(&checkout, &["rev-parse", "HEAD"]);
+    confirm("approve", &review);
+    let failure = event("fix-parent", &stale, "failed");
+    assert!(
+        failure
+            .as_str()
+            .unwrap()
+            .contains("commit changed since review"),
+        "{failure}"
+    );
+    assert!(!branch_exists("stale-child"));
+
+    let divergent = integrate_branch("fix-parent", run, "joined");
+    let review = event("fix-parent", &divergent, "approval");
+    let diff = review["diff"].as_str().unwrap();
+    assert!(diff.contains("Advance the child tip") && diff.contains("+fixture after"));
+    assert!(!diff.contains("uncommitted"));
+    confirm("approve", &review);
+    event("fix-parent", &divergent, "completed");
+    let integrated = git_fixture(&root, &["rev-parse", "meowfik-integrated/joined"]);
+    assert_eq!(
+        event("fix-parent", &divergent, "receipt")["commit"],
+        integrated
+    );
+    assert!(diff.contains(&integrated));
+    assert_eq!(
+        git_fixture(&root, &["show", "-s", "--format=%P", &integrated]),
+        format!("{primary_commit} {new_child}")
+    );
+    assert_eq!(
+        git_fixture(&root, &["show", "meowfik-integrated/joined:doc"]),
+        doc("fixture after", "committed primary tail").trim_end()
+    );
+
+    git_fixture(&alternative, &["add", "doc"]);
+    git_fixture(
+        &alternative,
+        &["commit", "-m", "Commit the conflicting alternative"],
+    );
+    let before_conflict = git_fixture(&root, &["count-objects", "-v"]);
+    let conflict = integrate_branch("alternative-parent", second_run, "needs-resolution");
+    fails_before_review("alternative-parent", &conflict, "commits conflict");
+    assert!(!branch_exists("needs-resolution"));
+    assert_eq!(
+        git_fixture(&root, &["count-objects", "-v"]),
+        before_conflict
+    );
+    assert_eq!(git_fixture(&root, &["rev-parse", "HEAD"]), primary_commit);
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc")).unwrap(),
+        unrelated_primary
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("doc")).unwrap(),
+        unrelated_child
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes")).unwrap(),
+        "unrelated parent work\n"
+    );
     assert_eq!(inference.load(Ordering::SeqCst), 5);
     mock.abort();
 }

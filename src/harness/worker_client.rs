@@ -71,7 +71,7 @@ impl Runtime {
         let row_click = preview || public;
         let check = self.sandbox.check();
         let path = format!(
-            "worker?edits={}&receipts=true&git={}&check={check}&check_catalog={check}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}&browser_frames={public}&browser_scroll={public}&browser_row_click={row_click}&browser_search_fill={public}&worktrees={worktrees}&worktree_merge={worktrees}&delegation_parent={worktrees}&delegation_discovery={worktrees}&linked_checkout={checkout}",
+            "worker?edits={}&receipts=true&git={}&check={check}&check_catalog={check}&workspace={workspace}&checkpoints={}&project_instructions={}&search={}&preview={preview}&preview_click={preview}&public_browser={public}&browser_sessions={public}&browser_links={public}&browser_frames={public}&browser_scroll={public}&browser_row_click={row_click}&browser_search_fill={public}&worktrees={worktrees}&worktree_merge={worktrees}&branch_integration={worktrees}&delegation_parent={worktrees}&delegation_discovery={worktrees}&linked_checkout={checkout}",
             self.edits,
             self.sandbox.git(),
             self.checkpoints,
@@ -254,8 +254,19 @@ impl Runtime {
                 | Op::WorktreeCreate { .. }
                 | Op::WorktreeResolve { .. }
                 | Op::WorktreeCandidates { .. }
-                | Op::WorktreeMerge { .. } => {
+                | Op::WorktreeMerge { .. }
+                | Op::WorktreeBranchPreview { .. }
+                | Op::WorktreeBranchApply { .. } => {
                     let task = async {
+                        ensure!(
+                            self.edits
+                                || !matches!(
+                                    job.op,
+                                    Op::WorktreeBranchPreview { .. }
+                                        | Op::WorktreeBranchApply { .. }
+                                ),
+                            "branch integration needs an editable primary worker"
+                        );
                         let enrollment = self
                             .worktrees
                             .as_ref()

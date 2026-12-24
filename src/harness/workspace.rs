@@ -67,6 +67,12 @@ pub enum Op {
     WorktreeMerge {
         input: worktree::MergeInput,
     },
+    WorktreeBranchPreview {
+        request: worktree::integration::Request,
+    },
+    WorktreeBranchApply {
+        plan: worktree::integration::Plan,
+    },
     CheckInfo,
     CheckCatalog,
     CheckDescribe {

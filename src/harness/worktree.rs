@@ -7,10 +7,12 @@ use std::{
     process::{ExitStatus, Stdio},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     time::timeout,
 };
+
+pub(super) mod integration;
 
 #[derive(clap::Subcommand)]
 pub enum Action {
@@ -287,22 +289,9 @@ impl Enrollment {
             }
             Op::WorktreeResolve { scope, checkout } => {
                 vet_config(&repo).await?;
-                let entry = entries(&repo)
-                    .await?
-                    .into_iter()
-                    .find(|entry| {
-                        entry.path.parent() == Some(self.parent_path.as_path())
-                            && workspace_scope(&entry.path) == *scope
-                    })
-                    .context(
-                        "child checkout is outside the enrolled worktree parent or is unregistered",
-                    )?;
-                let candidate = self.candidate(entry, scope)?;
-                ensure!(
-                    candidate.checkout == *checkout,
-                    "child worker is pinned to a different checkout"
-                );
-                Ok(serde_json::to_string(&candidate.target)?)
+                Ok(serde_json::to_string(
+                    &self.resolve(&repo, scope, checkout).await?,
+                )?)
             }
             Op::WorktreeCandidates { scopes } => {
                 ensure!(
@@ -334,8 +323,35 @@ impl Enrollment {
                 let result = self.merge_preview(root, &repo, input).await?;
                 Ok(serde_json::to_string(&result)?)
             }
+            Op::WorktreeBranchPreview { request } => {
+                vet_config(&repo).await?;
+                Ok(serde_json::to_string(
+                    &self.preview_branch(&repo, request).await?,
+                )?)
+            }
+            Op::WorktreeBranchApply { plan } => {
+                self.apply_branch(root, &repo, plan).await?;
+                Ok(plan.result.clone())
+            }
             _ => bail!("invalid worktree operation"),
         }
+    }
+
+    async fn resolve(&self, repo: &Path, scope: &str, checkout: &str) -> Result<Target> {
+        let entry = entries(repo)
+            .await?
+            .into_iter()
+            .find(|entry| {
+                entry.path.parent() == Some(self.parent_path.as_path())
+                    && workspace_scope(&entry.path) == scope
+            })
+            .context("child checkout is outside the enrolled worktree parent or is unregistered")?;
+        let candidate = self.candidate(entry, scope)?;
+        ensure!(
+            candidate.checkout == checkout,
+            "child worker is pinned to a different checkout"
+        );
+        Ok(candidate.target)
     }
 
     fn candidate(&self, entry: Entry, scope: &str) -> Result<Candidate> {
@@ -825,7 +841,16 @@ async fn entries(repo: &Path) -> Result<Vec<Entry>> {
 }
 
 async fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let (status, out, err) = git_output(root, args).await?;
+    git_command(root, args, &[], None).await
+}
+
+async fn git_command(
+    root: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: Option<&str>,
+) -> Result<String> {
+    let (status, out, err) = git_process(root, args, env, input).await?;
     ensure!(
         status.success(),
         "Git worktree operation failed: {}",
@@ -835,6 +860,15 @@ async fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 async fn git_output(root: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    git_process(root, args, &[], None).await
+}
+
+async fn git_process(
+    root: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: Option<&str>,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut command = Command::new("/usr/bin/git");
     let mut child = command
         .current_dir(root)
@@ -849,6 +883,7 @@ async fn git_output(root: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>, 
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
+        .envs(env.iter().copied())
         .args([
             "--no-pager",
             "-c",
@@ -863,19 +898,31 @@ async fn git_output(root: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>, 
             "worktree.useRelativePaths=false",
         ])
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
     let stdout = child.stdout.take().context("Git stdout")?;
     let stderr = child.stderr.take().context("Git stderr")?;
+    let stdin = child.stdin.take();
     timeout(Duration::from_secs(30), async {
-        tokio::try_join!(
+        let (status, out, err, ()) = tokio::try_join!(
             async { Ok::<_, anyhow::Error>(child.wait().await?) },
             read_output(stdout),
-            read_output(stderr)
-        )
+            read_output(stderr),
+            async {
+                if let Some((mut stdin, input)) = stdin.zip(input) {
+                    stdin.write_all(input.as_bytes()).await?;
+                }
+                Ok(())
+            }
+        )?;
+        Ok((status, out, err))
     })
     .await
     .context("Git worktree operation timed out; inspect the checkout before retrying")?
