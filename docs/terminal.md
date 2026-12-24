@@ -21,6 +21,8 @@ In terminal B, from the same directory, start the TUI.
 
 Try `/help`, `/remember target board is ARM64`, and `/recall board`. Use `/memory` to list up to 25 available facts with their IDs, revisions and scopes. `/correct 1 1 target board is the UNO Q` updates fact 1 only if it is still at revision 1. Use `/forget 1` to delete it from recall. Search returns at most five facts. Old messages that mention a fact remain in the journal.
 
+With a registered worker selected, use `/remember-workspace target-platform ARM64` to save a preference for operator threads on that worker and workspace. The same command works through `meowfik chat --worker WORKER_ID`. Use `/recall target platform` from a new thread to see the value, revision and source. Each key has one current value per workspace. Change it with `/correct ID REVISION VALUE` and remove it with `/forget ID`. Use `/remember FACT` for information scoped to the current thread.
+
 Save project-specific facts with the worker selected. Those facts and completed model exchanges stay with the worker's registered workspace within that thread. Facts saved with **No worker** are shared across the thread. When you switch workers, `/memory` labels facts as workspace-specific or shared. Older facts with uncertain provenance remain available for explicit review with **No worker**. Use `/correct` on a reviewed legacy fact to confirm it as shared, or save a separate copy with the intended worker selected. Earlier conversations with uncertain scope stay in the transcript for manual reference.
 
 ### Terminal controls

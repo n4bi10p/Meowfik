@@ -16,7 +16,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/inbox", "Read your private review notifications"),
     ("/goal", "Add, revise, complete or archive a goal"),
     ("/remember", "Save a fact in this thread"),
-    ("/recall", "Search thread memory"),
+    ("/recall", "Search facts and workspace preferences"),
     ("/memory", "List saved facts and revisions"),
     ("/correct", "Replace a fact at its current revision"),
     ("/forget", "Remove a saved fact by ID"),
@@ -24,6 +24,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/read", "Read a file on the worker"),
     ("/search", "Find literal text in the workspace"),
     ("/replace", "Propose a text replacement"),
+    (
+        "/remember-workspace",
+        "Save a preference across this workspace's threads",
+    ),
     ("/patch", "Review a small set of file replacements"),
     ("/undo", "Review a restore from a worker checkpoint"),
     ("/git", "Inspect Git status and file diffs"),
@@ -110,6 +114,7 @@ impl Editor {
             "/delegate" => "/delegate CHILD_WORKER TASK",
             "/integrate" => "/integrate CHILD_RUN",
             "/remember" => "/remember <fact>",
+            "/remember-workspace" => "/remember-workspace <key> <value>",
             "/recall" => "/recall <search terms>",
             "/correct" => "/correct <fact ID> <revision> <replacement>",
             "/goal" => {

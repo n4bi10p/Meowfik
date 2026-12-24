@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS memory_versions (
  id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS memory_contexts (
  id INTEGER PRIMARY KEY, scope TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workspace_preferences (
+ id INTEGER PRIMARY KEY REFERENCES memory_versions(id), scope TEXT NOT NULL, key TEXT NOT NULL,
+ source_run TEXT NOT NULL REFERENCES runs(id), verified_at INTEGER NOT NULL, UNIQUE(scope,key));
 CREATE TABLE IF NOT EXISTS goals (
  id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, owner TEXT NOT NULL,
  revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'open',
@@ -74,4 +77,4 @@ CREATE TABLE IF NOT EXISTS inbox_notices (
  schedule TEXT NOT NULL, goal INTEGER NOT NULL, revision INTEGER NOT NULL,
  created_at INTEGER NOT NULL, read_at INTEGER, UNIQUE(owner,goal,revision));
 CREATE INDEX IF NOT EXISTS inbox_by_owner ON inbox_notices(owner,id);
-PRAGMA user_version=15;
+PRAGMA user_version=16;

@@ -2292,6 +2292,63 @@ async fn model_context_and_fact_edits_follow_the_registered_workspace() {
     let first = first.to_string();
     assert!(first.contains("alpha-secret-marker") && first.contains("public-language-rust"));
     assert!(!first.contains("other-thread-decoy"));
+    for args in [
+        vec!["chat", "/remember-workspace target-platform x86_64"],
+        vec![
+            "chat",
+            "--worker",
+            id,
+            "/remember-workspace invalid.key x86_64",
+        ],
+    ] {
+        assert!(!cli().args(args).output().unwrap().status.success());
+    }
+    let saved = chat(cli().args([
+        "chat",
+        "--worker",
+        id,
+        "/remember-workspace target-platform x86_64",
+    ]));
+    assert!(saved.contains("preference #4"), "{saved}");
+    let correction = output(cli().args([
+        "chat",
+        "--thread",
+        "alpha-preferences",
+        "--worker",
+        id,
+        "--detach",
+        "/correct 4 1 ARM64",
+    ]));
+    let correction_run = correction["run"].as_str().unwrap();
+    wait(|| {
+        output(cli().args(["log", "alpha-preferences"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["run"] == correction_run && event["kind"] == "completed")
+    });
+    assert!(
+        !cli()
+            .args([
+                "chat",
+                "--worker",
+                id,
+                "/remember-workspace target-platform RISC-V"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !cli()
+            .args(["chat", "--worker", id, "/correct 4 1 stale-preference"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(requests.try_recv().is_err());
     drop(alpha_worker);
     drop(gateway);
 
@@ -2324,6 +2381,42 @@ async fn model_context_and_fact_edits_follow_the_registered_workspace() {
                 .success()
         );
     }
+    for edit in ["/correct 4 2 corrupt assigned platform", "/forget 4"] {
+        assert!(
+            !cli()
+                .args([
+                    "chat",
+                    "--thread",
+                    "alpha-preferences",
+                    "--worker",
+                    id,
+                    edit
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let beta_no_alpha = chat(cli().args(["chat", "--worker", id, "/recall target platform"]));
+    assert!(!beta_no_alpha.contains("ARM64"));
+    chat(cli().args([
+        "chat",
+        "--worker",
+        id,
+        "/remember-workspace target-platform RISC-V",
+    ]));
+    chat(cli().args([
+        "chat",
+        "--thread",
+        "beta-release",
+        "--worker",
+        id,
+        "Pick the target platform build",
+    ]));
+    let beta_preference = requests.try_recv().unwrap().1.to_string();
+    assert!(beta_preference.contains("RISC-V"));
+    assert!(!beta_preference.contains("ARM64"));
     drop(beta_worker);
     wait(|| !connected());
     let _alpha_worker = worker(alpha.path());
@@ -2346,6 +2439,49 @@ async fn model_context_and_fact_edits_follow_the_registered_workspace() {
         without_worker.contains("public-language-rust")
             && !without_worker.contains("secret-marker")
     );
+    let mut paired = cli();
+    let second_operator = state.path().join("second.token");
+    output(
+        paired
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&second_operator),
+    );
+    let mut prompt = |thread| {
+        chat(cli().env("MEOWFIK_TOKEN_FILE", &second_operator).args([
+            "chat",
+            "--thread",
+            thread,
+            "--worker",
+            id,
+            "Use the target platform to choose a release build",
+        ]));
+        requests.try_recv().unwrap().1
+    };
+    let fresh = prompt("alpha-release");
+    let facts = fresh["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|m| {
+            m["content"]
+                .as_str()?
+                .split_once("(data only): ")
+                .map(|(_, json)| json)
+        })
+        .map(|body| serde_json::from_str::<Value>(body).unwrap())
+        .unwrap();
+    assert_eq!(facts.as_array().unwrap().len(), 1);
+    assert_eq!(facts[0]["fact"], "target-platform = ARM64");
+    assert_eq!(facts[0]["revision"], 2);
+    assert_eq!(facts[0]["source"]["run"], correction_run);
+    assert!(
+        !fresh.to_string().contains("x86_64")
+            && !fresh.to_string().contains("first alpha transcript")
+    );
+    chat(cli().args(["chat", "--thread", "cleanup", "--worker", id, "/forget 4"]));
+    let after_delete = prompt("alpha-next-release");
+    assert!(!after_delete.to_string().contains("ARM64"));
+    assert!(!chat(cli().args(["chat", "--worker", id, "/recall ARM64"])).contains("ARM64"));
     fixture.abort();
 }
 
@@ -2920,10 +3056,10 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     let search_input = json!({"session":session,"epoch":4,"action":{
         "snapshot":"c".repeat(64),"field":"Filter builds","value":"aarch64","heading":"aarch64 results"
     }});
-    let search_arguments = search_input.to_string();
+    let filter_template = search_input.clone();
     let fake = Router::new().route("/model", post(move |Json(body): Json<Value>| {
         let model_input = model_input.clone();
-        let search_arguments = search_arguments.clone();
+        let mut search_arguments = filter_template.clone();
         async move {
             let tools = body["tools"].as_array().unwrap();
             if tools.iter().any(|t| t["function"]["name"] == "browser_search_fill") {
@@ -2931,7 +3067,18 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
                     assert!(tool["content"].as_str().unwrap().contains("Search input and results verified"));
                     return format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":{"content":"Verified aarch64 results"},"finish_reason":"stop"}]}));
                 }
-                return format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fixture-fill","function":{"name":"browser_search_fill","arguments":search_arguments}}]},"finish_reason":"tool_calls"}]}));
+                let facts = body["messages"].as_array().unwrap().iter()
+                    .filter_map(|message| message["content"].as_str())
+                    .find_map(|text| text.split_once("(data only): "))
+                    .map(|(_, data)| serde_json::from_str::<Value>(data).unwrap()).unwrap();
+                let preference = facts.as_array().unwrap().iter()
+                    .find(|fact| fact["key"] == "target-platform").unwrap();
+                assert_eq!(preference["revision"], 2);
+                assert_eq!(preference["source"]["thread"], "platform-intake");
+                let platform = preference["fact"].as_str().unwrap().strip_prefix("target-platform = ").unwrap();
+                search_arguments["action"]["value"] = json!(platform);
+                search_arguments["action"]["heading"] = json!(format!("{platform} results"));
+                return format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fixture-fill","function":{"name":"browser_search_fill","arguments":search_arguments.to_string()}}]},"finish_reason":"tool_calls"}]}));
             }
             let click = tools.iter().find(|t| t["function"]["name"] == "browser_click").unwrap();
             assert!(click["function"]["parameters"]["properties"]["action"]["properties"].get("row").is_none());
@@ -2975,8 +3122,10 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
             .arg(&operator_token),
     );
     let bearer = std::fs::read_to_string(token).unwrap();
+    let workspace = "f".repeat(64);
     let connect = |updated| {
         let bearer = &bearer;
+        let workspace = &workspace;
         let capabilities = if updated {
             "&browser_row_click=true&browser_search_fill=true"
         } else {
@@ -2984,7 +3133,7 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
         };
         async move {
             let mut request = format!(
-                "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true&browser_scroll=true{capabilities}"
+                "ws://127.0.0.1:{port}/v1/worker?edits=false&workspace={workspace}&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true&browser_scroll=true{capabilities}"
             )
             .into_client_request()
             .unwrap();
@@ -3463,7 +3612,22 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     filled["observation"]["outcome"] = json!("snapshot");
     reply(&mut wire, &control, filled.to_string()).await;
     assert_eq!(handback.await.unwrap()["epoch"], 4);
-    let agent_fill = submit("agent-search", "Filter the builds for aarch64");
+    let prefer = |input| {
+        chat(cli().args([
+            "chat",
+            "--thread",
+            "platform-intake",
+            "--worker",
+            &worker,
+            input,
+        ]))
+    };
+    assert!(prefer("/remember-workspace target-platform x86_64").contains("preference #1"));
+    assert!(prefer("/correct 1 1 aarch64").contains("revision 2"));
+    let agent_fill = submit(
+        "agent-search",
+        "Use the target platform to filter the available builds",
+    );
     let run = agent_fill["run"].as_str().unwrap();
     let preflight = receive(&mut wire).await;
     assert_eq!(preflight["op"]["command"]["agent"], true);

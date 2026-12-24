@@ -33,7 +33,10 @@ fn help() -> Vec<Line<'static>> {
     let mut lines = vec![label("✦", "Commands", GOLD)];
     for (group, commands) in [
         ("Conversation", "/fork /model /compare /cost"),
-        ("Memory", "/remember /recall /memory /correct /forget"),
+        (
+            "Memory",
+            "/remember /remember-workspace /recall /memory /correct /forget",
+        ),
         (
             "Background",
             "/goals /goal /schedule /inbox /delegate /integrate",
@@ -69,16 +72,24 @@ struct Fact {
     revision: Option<u64>,
     scope: Option<String>,
     fact: String,
+    source: Option<FactSource>,
+}
+
+#[derive(Deserialize)]
+struct FactSource {
+    run: String,
+    thread: Option<String>,
 }
 
 fn facts(body: &str) -> Option<Vec<Line<'static>>> {
     let facts: Vec<Fact> = serde_json::from_str(body).ok()?;
-    let mut lines = vec![label("◇", "Thread memory", GOLD)];
+    let mut lines = vec![label("◇", "Memory", GOLD)];
     if facts.is_empty() {
         lines.push(Line::from("   No matching facts").fg(MUTED));
     }
     for fact in facts {
         let scope = match fact.scope.as_deref() {
+            Some("workspace") if fact.source.is_some() => " · workspace preference",
             Some("workspace") => " · this workspace",
             Some("thread") => " · shared in thread",
             Some("legacy") => " · legacy, review only",
@@ -93,6 +104,14 @@ fn facts(body: &str) -> Option<Vec<Line<'static>>> {
             .fg(MUTED),
         );
         lines.extend(message(&clean(&fact.fact), false));
+        if let Some(source) = fact.source {
+            let source_run = clean(&source.run);
+            let details = source.thread.map_or_else(
+                || source_run.clone(),
+                |thread| format!("{} · {source_run}", clean(&thread)),
+            );
+            lines.push(Line::from(format!("   Source {details}")).fg(MUTED));
+        }
     }
     Some(lines)
 }

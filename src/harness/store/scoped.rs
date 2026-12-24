@@ -1,8 +1,10 @@
 use super::*;
+use crate::now;
 
 pub struct TurnContext {
     thread: String,
     scope: Option<String>,
+    child: bool,
 }
 
 impl TurnContext {
@@ -10,6 +12,12 @@ impl TurnContext {
         self.scope
             .as_deref()
             .context("select an online registered workspace to manage its memory")
+    }
+
+    fn preference_scope(&self) -> Option<&str> {
+        self.scope
+            .as_deref()
+            .filter(|scope| !self.child && scope.starts_with("workspace:"))
     }
 }
 
@@ -123,18 +131,26 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-// A fact saved without a worker is shared by its thread. An old fact with no
-// attributable workspace is available for explicit review in that same thread.
-const FACT_SCOPE: &str = "memory.thread=?1 AND (c.scope IN ('thread',?2)
-                          OR (c.scope IS NULL AND ?2='thread' AND ?3))";
+// Ordinary facts stay in their source thread. Preferences require the exact registered workspace.
+// Old facts with ambiguous scopes are limited to manual review in their source thread.
+const FACT_SCOPE: &str = "((p.id IS NULL AND memory.thread=?1 AND
+                           (c.scope IN ('thread',?2) OR (c.scope IS NULL AND ?2='thread' AND ?3)))
+                          OR (p.scope=?4 AND c.scope=p.scope))";
 
 impl Db {
     pub fn turn_context(&self, run: &str) -> Result<TurnContext> {
         self.with(|db| {
             Ok(db.query_row(
-                "SELECT r.thread,c.scope FROM runs r LEFT JOIN run_contexts c ON c.run=r.id WHERE r.id=?1",
+                "SELECT r.thread,c.scope,EXISTS(SELECT 1 FROM child_runs WHERE run=r.id)
+                 FROM runs r LEFT JOIN run_contexts c ON c.run=r.id WHERE r.id=?1",
                 [run],
-                |row| Ok(TurnContext { thread: row.get(0)?, scope: row.get(1)? }),
+                |row| {
+                    Ok(TurnContext {
+                        thread: row.get(0)?,
+                        scope: row.get(1)?,
+                        child: row.get(2)?,
+                    })
+                },
             )?)
         })
     }
@@ -187,49 +203,96 @@ impl Db {
         include_legacy: bool,
     ) -> Result<Vec<Value>> {
         let scope = ctx.require_scope()?;
+        let preferences = ctx.preference_scope();
         self.with(|db| {
             let filter = if terms.is_some() {
-                "AND memory MATCH ?4 ORDER BY rank LIMIT 5"
+                "AND memory MATCH ?5 ORDER BY rank LIMIT 5"
             } else {
                 "ORDER BY memory.rowid DESC LIMIT 25"
             };
             let mut stmt = db.prepare_cached(&format!(
                 "SELECT memory.rowid,fact,v.revision,CASE WHEN c.scope IS NULL THEN 'legacy'
-                 WHEN c.scope='thread' THEN 'thread' ELSE 'workspace' END
+                 WHEN c.scope='thread' THEN 'thread' ELSE 'workspace' END,
+                 p.key,p.source_run,p.verified_at,s.thread
                  FROM memory JOIN memory_versions v ON v.id=memory.rowid
-                 LEFT JOIN memory_contexts c ON c.id=memory.rowid WHERE {FACT_SCOPE} {filter}"
+                 LEFT JOIN memory_contexts c ON c.id=memory.rowid
+                 LEFT JOIN workspace_preferences p ON p.id=memory.rowid
+                 LEFT JOIN runs s ON s.id=p.source_run WHERE {FACT_SCOPE} {filter}"
             ))?;
             let mut rows = if let Some(terms) = terms {
-                stmt.query(params![ctx.thread, scope, include_legacy, terms])?
+                stmt.query(params![ctx.thread, scope, include_legacy, preferences, terms])?
             } else {
-                stmt.query(params![ctx.thread, scope, include_legacy])?
+                stmt.query(params![ctx.thread, scope, include_legacy, preferences])?
             };
             let mut facts = Vec::new();
             while let Some(row) = rows.next()? {
-                facts.push(
-                    json!({"id":row.get::<_,i64>(0)?,"fact":row.get::<_,String>(1)?,
-                    "revision":row.get::<_,u64>(2)?,"scope":row.get::<_,String>(3)?}),
-                );
+                let mut fact = json!({"id":row.get::<_,i64>(0)?,"fact":row.get::<_,String>(1)?,
+                    "revision":row.get::<_,u64>(2)?,"scope":row.get::<_,String>(3)?});
+                if let Some(key) = row.get::<_, Option<String>>(4)? {
+                    fact["key"] = json!(key);
+                    fact["source"] = json!({"run":row.get::<_, String>(5)?,"at":row.get::<_, u64>(6)?,
+                        "thread":row.get::<_, Option<String>>(7)?});
+                }
+                facts.push(fact);
             }
             Ok(facts)
         })
     }
 
-    pub fn remember(&self, run: &str, ctx: &TurnContext, fact: &str) -> Result<String> {
+    pub fn remember(
+        &self,
+        run: &str,
+        ctx: &TurnContext,
+        fact: &str,
+        key: Option<&str>,
+    ) -> Result<String> {
         let fact = bounded_fact(fact)?;
         let scope = ctx.require_scope()?;
+        if let Some(key) = key {
+            ensure!(
+                ctx.preference_scope().is_some(),
+                "select an online registered workspace to save a workspace preference"
+            );
+            ensure!(
+                !key.is_empty()
+                    && key.len() <= 64
+                    && key.bytes().all(|b| b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || b"-_".contains(&b))
+                    && key.bytes().any(|b| b.is_ascii_alphanumeric()),
+                "use a preference key of up to 64 lowercase letters, digits, hyphens or underscores"
+            );
+        }
         self.write(|db| {
             ensure!(phase(db, run)? == "running", "run stopped");
+            if let Some(key) = key {
+                let current = db.query_row(
+                    "SELECT p.id,v.revision FROM workspace_preferences p JOIN memory_versions v USING(id)
+                     WHERE p.scope=?1 AND p.key=?2",
+                    params![scope, key],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?)),
+                ).optional()?;
+                if let Some((id, revision)) = current {
+                    bail!("preference {key} already exists; use /correct {id} {revision} VALUE");
+                }
+            }
             db.execute("INSERT INTO memory_versions DEFAULT VALUES", [])?;
             let id = db.last_insert_rowid();
             db.execute(
                 "INSERT INTO memory(rowid,thread,fact) VALUES(?1,?2,?3)",
-                params![id, ctx.thread, fact],
+                params![id, ctx.thread, indexed_fact(key, fact)],
             )?;
             db.execute(
                 "INSERT INTO memory_contexts(id,scope) VALUES(?1,?2)",
                 params![id, scope],
             )?;
+            if let Some(key) = key {
+                db.execute(
+                    "INSERT INTO workspace_preferences(id,scope,key,source_run,verified_at) VALUES(?1,?2,?3,?4,?5)",
+                    params![id, scope, key, run, now()],
+                )?;
+                return Ok(format!("Saved workspace preference #{id} (revision 1)"));
+            }
             Ok(format!("Saved fact #{id} (revision 1)"))
         })
     }
@@ -237,8 +300,9 @@ impl Db {
     pub fn forget(&self, run: &str, ctx: &TurnContext, id: i64) -> Result<String> {
         self.write(|db| {
             ensure!(phase(db, run)? == "running", "run stopped");
-            ensure!(fact_visible(db, ctx, id)?, "no such memory in this scope");
+            preference_key(db, ctx, id)?;
             db.execute("DELETE FROM memory WHERE rowid=?1", [id])?;
+            db.execute("DELETE FROM workspace_preferences WHERE id=?1", [id])?;
             db.execute("DELETE FROM memory_versions WHERE id=?1", [id])?;
             db.execute("DELETE FROM memory_contexts WHERE id=?1", [id])?;
             Ok("Forgot fact.".into())
@@ -256,7 +320,7 @@ impl Db {
         let fact = bounded_fact(fact)?;
         self.write(|db| {
             ensure!(phase(db, run)? == "running", "run stopped");
-            ensure!(fact_visible(db, ctx, id)?, "no such memory in this scope");
+            let key = preference_key(db, ctx, id)?;
             ensure!(
                 db.execute(
                     "UPDATE memory_versions SET revision=revision+1 WHERE id=?1 AND revision=?2",
@@ -266,8 +330,14 @@ impl Db {
             );
             db.execute(
                 "UPDATE memory SET fact=?2 WHERE rowid=?1",
-                params![id, fact],
+                params![id, indexed_fact(key.as_deref(), fact)],
             )?;
+            if key.is_some() {
+                db.execute(
+                    "UPDATE workspace_preferences SET source_run=?2,verified_at=?3 WHERE id=?1",
+                    params![id, run, now()],
+                )?;
+            }
             db.execute(
                 "INSERT OR IGNORE INTO memory_contexts(id,scope) VALUES(?1,?2)",
                 params![id, ctx.require_scope()?],
@@ -280,16 +350,27 @@ impl Db {
     }
 }
 
-fn fact_visible(db: &Connection, ctx: &TurnContext, id: i64) -> Result<bool> {
+fn preference_key(db: &Connection, ctx: &TurnContext, id: i64) -> Result<Option<String>> {
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT EXISTS(SELECT 1 FROM memory LEFT JOIN memory_contexts c ON c.id=memory.rowid
-         WHERE {FACT_SCOPE} AND memory.rowid=?4)"
+        "SELECT p.key FROM memory LEFT JOIN memory_contexts c ON c.id=memory.rowid
+         LEFT JOIN workspace_preferences p ON p.id=memory.rowid WHERE {FACT_SCOPE} AND memory.rowid=?5"
     ))?;
-    Ok(
-        stmt.query_row(params![ctx.thread, ctx.require_scope()?, true, id], |row| {
-            row.get(0)
-        })?,
+    stmt.query_row(
+        params![
+            ctx.thread,
+            ctx.require_scope()?,
+            true,
+            ctx.preference_scope(),
+            id
+        ],
+        |row| row.get(0),
     )
+    .optional()?
+    .context("no such memory in this scope")
+}
+
+fn indexed_fact(key: Option<&str>, fact: &str) -> String {
+    key.map_or_else(|| fact.to_owned(), |key| format!("{key} = {fact}"))
 }
 
 fn bounded_fact(text: &str) -> Result<&str> {
@@ -304,6 +385,36 @@ fn bounded_fact(text: &str) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_child_cannot_recall_or_edit_workspace_preferences() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let db = Db::open(&state.path().join("home"))?;
+        db.write(|db| {
+            for run in ["parent", "child"] {
+                db.execute(
+                    "INSERT INTO runs(id,thread,device,request,digest,worker,cursor,phase)
+                     VALUES(?1,?1,'operator',?1,'unused','fixture-worker',0,'running')",
+                    [run],
+                )?;
+                register(db, run, Some("fixture-worker"), Some(&"a".repeat(64)))?;
+            }
+            db.execute("INSERT INTO child_runs VALUES('child','parent')", [])?;
+            Ok(())
+        })?;
+        let owner = db.turn_context("parent")?;
+        db.remember("parent", &owner, "ARM64", Some("target-platform"))?;
+        assert_eq!(db.facts(&owner, "target platform", false)?.len(), 1);
+        let child = db.turn_context("child")?;
+        assert!(db.facts(&child, "target platform", false)?.is_empty());
+        assert!(db.correct("child", &child, 1, 1, "x86").is_err());
+        assert!(db.forget("child", &child, 1).is_err());
+        assert!(
+            db.remember("child", &child, "x86", Some("target-platform"))
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn migration_keeps_unambiguous_context_and_restricts_mixed_threads_to_manual_review()
@@ -348,10 +459,12 @@ mod tests {
         let clean = TurnContext {
             thread: "single".into(),
             scope: Some("thread".into()),
+            child: false,
         };
         let mixed = TurnContext {
             thread: "mixed".into(),
             scope: Some("thread".into()),
+            child: false,
         };
         assert_eq!(db.history(&clean)?.len(), 2);
         assert_eq!(db.facts(&clean, "board", false)?[0]["scope"], "thread");
