@@ -2829,6 +2829,9 @@ fn mcp_serve_exposes_only_read_only_gateway_tools_for_viewer() {
         .unwrap();
     let mut stdin = mcp.stdin.take().unwrap();
     let requests = [
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":null,"method":"initialize"}),
+        json!({"jsonrpc":"1.0","id":11,"method":"initialize"}),
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -2843,12 +2846,16 @@ fn mcp_serve_exposes_only_read_only_gateway_tools_for_viewer() {
     drop(stdin);
     let out = mcp.wait_with_output().unwrap();
     assert!(out.status.success());
-    let replies: Vec<Value> = String::from_utf8(out.stdout)
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(replies.len(), 6);
+    assert_eq!(replies.len(), 9);
+    assert_eq!(replies[0]["error"]["code"], -32002);
+    assert_eq!(replies[1]["error"]["code"], -32600);
+    assert_eq!(replies[2]["error"]["code"], -32600);
+    replies.drain(..3);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     let tools: Vec<&str> = replies[1]["result"]["tools"]
         .as_array()

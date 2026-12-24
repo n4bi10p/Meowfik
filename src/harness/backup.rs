@@ -37,8 +37,20 @@ pub(super) fn snapshot_before_migration(
         return Ok(None);
     }
     let destination = home.join(format!("gateway.sqlite3.pre-v{from_version}"));
-    if destination.exists() {
-        return Ok(Some(destination));
+    match destination.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                "pre-migration snapshot must be a regular file"
+            );
+            ensure!(
+                verify_snapshot(&destination)? == from_version,
+                "pre-migration snapshot has the wrong schema version"
+            );
+            return Ok(Some(destination));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
     }
     let source = home.join("gateway.sqlite3");
     let source_len = source.symlink_metadata().map(|m| m.len()).unwrap_or(0);
@@ -119,6 +131,14 @@ pub fn restore(home: &Path, source: &Path) -> Result<Value> {
         .open(source)
         .context("open gateway backup")?;
     ensure!(input.metadata()?.is_file(), "backup must be a regular file");
+    require_space(
+        home,
+        input
+            .metadata()?
+            .len()
+            .saturating_add(BACKUP_HEADROOM_BYTES),
+        "database restore",
+    )?;
     let mut temp = tempfile::NamedTempFile::new_in(home)?;
     std::io::copy(&mut input, temp.as_file_mut())?;
     let version = verify_snapshot(temp.path())?;
@@ -210,6 +230,30 @@ mod tests {
         let mode = fs::metadata(&rollback)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(verify_snapshot(&rollback)?, 18);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_existing_rollback_snapshot_stops_migration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        drop(Db::open(&home)?);
+        let db = Connection::open(home.join("gateway.sqlite3"))?;
+        db.execute_batch("DROP TABLE attachments; PRAGMA user_version=19;")?;
+        let rollback = home.join("gateway.sqlite3.pre-v19");
+        fs::write(&rollback, b"invalid snapshot")?;
+        assert!(Db::open(&home).is_err());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
+            19
+        );
+        fs::remove_file(&rollback)?;
+        std::os::unix::fs::symlink(home.join("gateway.sqlite3"), &rollback)?;
+        assert!(Db::open(&home).is_err());
+        fs::remove_file(&rollback)?;
+        drop(db);
+        drop(Db::open(&home)?);
+        assert_eq!(verify_snapshot(&rollback)?, 19);
         Ok(())
     }
 }

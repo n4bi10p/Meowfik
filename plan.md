@@ -48,6 +48,8 @@ The [live implementation](docs/terminal.md) now has authenticated REST and WebSo
 
 **Next backend work** covers interactive browser control, broader agent quality evaluations, background work, and live provider and board measurements.
 
+**Implementation review.** Recovery checks cover rejecting corrupted or symlinked migration rollback snapshots, keeping failed attachment deletions retryable, and completing MCP initialization before tool calls. MCP responses report oversized results explicitly. Backup and restore require disk headroom. Attachment blobs still require separate backup alongside the SQLite snapshot.
+
 **Goal.** Build a personal Rust agent that answers directly, adds no topic-based refusals of its own and keeps the same conversation available on the CLI, T3 Code and iPhone. The [default persona](templates/profile/SOUL.md) is candid and uncensored. A hosted model can still decline a request. Execution permissions stay independent of voice and model choice.
 
 ## Earlier local demo

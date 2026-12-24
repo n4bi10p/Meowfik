@@ -350,11 +350,13 @@ meowfik attachments get ATTACHMENT_ID --out ./copy.png
 meowfik attachments delete ATTACHMENT_ID
 ```
 
-The upload route allows up to 2 MiB JSON bodies; every other gateway route keeps the 64 KiB body limit. In the TUI, use `/attachments` to list attachments in the active thread.
+The upload route allows up to 2 MiB JSON bodies; every other gateway route keeps the 64 KiB body limit. In the TUI, use `/attachments` to list attachments in the active thread. If deleting a blob fails, its metadata stays available for a cleanup retry. A missing blob can still be deleted from the catalog.
 
 ### Expose a read-only MCP server
 
 Run `meowfik mcp-serve` with a `viewer` or `operator` credential (`MEOWFIK_TOKEN_FILE` and `MEOWFIK_URL`) to expose a strictly read-only MCP stdio server (`2025-06-18`) to external clients. It publishes only `meowfik_threads`, `meowfik_thread_events`, `meowfik_goals`, and `meowfik_sensors` (metadata only, no host paths). Mutations, approvals, raw terminals, credentials, and recursive agent calls are never exposed.
+
+Clients initialize the session and send `notifications/initialized` before requesting tools. Malformed JSON-RPC envelopes return protocol errors. A result exceeding 64 KiB returns an explicit tool error so the client can advance its cursor. Successful tool results contain complete JSON. [MCP base protocol](https://modelcontextprotocol.io/specification/2025-06-18/basic).
 
 ## Model, profile and skills
 

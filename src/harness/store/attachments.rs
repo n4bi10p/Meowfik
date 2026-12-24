@@ -219,8 +219,23 @@ impl Db {
 
     pub fn delete_attachment(&self, home: &Path, owner: &str, id: &str) -> Result<Value> {
         ensure!(valid(id), "invalid attachment id");
+        let path = blobs_dir(home)?.join(id);
         self.write(|db| {
             ensure!(operator_active(db, owner)?, "operator grant is unavailable");
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attachments WHERE owner=?1 AND id=?2)",
+                params![owner, id],
+                |row| row.get(0),
+            )?;
+            ensure!(exists, "no attachment with that ID for this device");
+            // Retain metadata if unlink fails so the owner can retry cleanup.
+            // A crash after unlink is recoverable because missing blobs are accepted.
+            match fs::remove_file(&path) {
+                Ok(()) => File::open(path.parent().context("attachment directory missing")?)?
+                    .sync_all()?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
             let removed = db.execute(
                 "DELETE FROM attachments WHERE owner=?1 AND id=?2",
                 params![owner, id],
@@ -228,12 +243,6 @@ impl Db {
             ensure!(removed == 1, "no attachment with that ID for this device");
             Ok(())
         })?;
-        let path = blobs_dir(home)?.join(id);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
         Ok(json!({"deleted": id}))
     }
 }
@@ -313,6 +322,35 @@ mod tests {
         db.delete_attachment(&home, owner, &saved.id)?;
         assert!(!blob_path.exists());
         assert!(db.list_attachments(owner, "notes")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_unlink_preserves_metadata_for_retry_and_missing_blob_can_be_deleted() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let db = Db::open(&home)?;
+        let paired = db.pair("operator", &home.join("owner.token"))?;
+        let owner = paired["device"].as_str().unwrap();
+        let saved = db.save_attachment(
+            &home,
+            owner,
+            "files",
+            &UploadRequest {
+                name: "note.txt".into(),
+                media_type: "text/plain".into(),
+                content_base64: STANDARD.encode(b"saved"),
+            },
+            100,
+        )?;
+        let path = home.join("attachments").join(&saved.id);
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(db.delete_attachment(&home, owner, &saved.id).is_err());
+        assert_eq!(db.list_attachments(owner, "files")?.len(), 1);
+        fs::remove_dir(path)?;
+        db.delete_attachment(&home, owner, &saved.id)?;
+        assert!(db.list_attachments(owner, "files")?.is_empty());
         Ok(())
     }
 }

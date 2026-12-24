@@ -80,10 +80,11 @@ fn tool_error(message: &str) -> Value {
 }
 
 fn tool_json(value: &Value) -> Result<Value> {
-    let mut text = serde_json::to_string(value)?;
-    if text.len() > MAX_RESULT_BYTES {
-        text.truncate(text.floor_char_boundary(MAX_RESULT_BYTES));
-    }
+    let text = serde_json::to_string(value)?;
+    ensure!(
+        text.len() <= MAX_RESULT_BYTES,
+        "MCP result exceeds 64 KiB; request a narrower page using the tool's cursor"
+    );
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
         "isError": false
@@ -143,23 +144,68 @@ fn resolve_get_path(name: &str, arguments: &Value) -> Result<String> {
     }
 }
 
-async fn handle_request(client: &client::Client, req: &Value) -> Option<Value> {
-    let method = req.get("method").and_then(Value::as_str)?;
-    // Notifications omit `id` and never produce a response.
-    let id = req.get("id")?.clone();
+#[derive(Default)]
+struct Session {
+    negotiated: bool,
+    ready: bool,
+}
+
+async fn handle_request(
+    client: &client::Client,
+    session: &mut Session,
+    req: &Value,
+) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(Value::as_str);
+    if !req.is_object()
+        || req["jsonrpc"] != "2.0"
+        || method.is_none()
+        || id
+            .as_ref()
+            .is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+    {
+        return Some(rpc_err(Value::Null, -32600, "invalid MCP JSON-RPC request"));
+    }
+    let method = method?;
+    if id.is_none() {
+        if method == "notifications/initialized" && session.negotiated {
+            session.ready = true;
+        }
+        return None;
+    }
+    let id = id?;
+    if req.get("params").is_some_and(|params| !params.is_object()) {
+        return Some(rpc_err(id, -32602, "params must be an object"));
+    }
+    if method != "initialize" && method != "ping" && !session.ready {
+        return Some(rpc_err(
+            id,
+            -32002,
+            "initialize the MCP session before calling tools",
+        ));
+    }
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
     let response = match method {
-        "initialize" => rpc_ok(
-            id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "meowfik",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        ),
+        "initialize" => {
+            if session.negotiated {
+                return Some(rpc_err(id, -32600, "MCP session is already initialized"));
+            }
+            if !params.get("protocolVersion").is_some_and(Value::is_string) {
+                return Some(rpc_err(id, -32602, "protocolVersion is required"));
+            }
+            session.negotiated = true;
+            rpc_ok(
+                id,
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "meowfik",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+        }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => rpc_ok(id, tool_definitions()),
         "tools/call" => {
@@ -188,6 +234,7 @@ async fn handle_request(client: &client::Client, req: &Value) -> Option<Value> {
 }
 
 pub async fn serve_stdio(client: client::Client) -> Result<()> {
+    let mut session = Session::default();
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let mut buf = Vec::new();
@@ -223,7 +270,7 @@ pub async fn serve_stdio(client: client::Client) -> Result<()> {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_request(&client, &req).await,
+            Ok(req) => handle_request(&client, &mut session, &req).await,
             Err(_) => Some(rpc_err(Value::Null, -32700, "parse error")),
         };
         if let Some(response) = reply {
@@ -238,6 +285,17 @@ pub async fn serve_stdio(client: client::Client) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_tool_results_return_an_error_instead_of_partial_json() {
+        let value = json!({"events": "x".repeat(MAX_RESULT_BYTES)});
+        assert!(tool_json(&value).is_err());
+        let value = json!({"events":[{"text":"complete ✓"}]});
+        let result = tool_json(&value).unwrap();
+        let decoded: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded, value);
+    }
 
     #[test]
     fn tool_catalog_is_strictly_read_only_and_rejects_privileged_calls() {
