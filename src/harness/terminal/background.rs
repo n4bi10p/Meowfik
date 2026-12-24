@@ -12,7 +12,10 @@ pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
     match words.next()? {
         "/schedule" => {
             let args = words.collect::<Vec<_>>();
-            if args.first() == Some(&"check") {
+            if args
+                .first()
+                .is_some_and(|verb| matches!(*verb, "check" | "ci"))
+            {
                 return None;
             }
             Some(schedule(&args, thread).map(Command::Schedule))
@@ -87,7 +90,10 @@ impl Command {
                 let result = client.schedule(action).await?;
                 if list {
                     let schedules: Vec<Schedule> = serde_json::from_value(result)?;
-                    let title = if schedules.iter().any(|item| item.check_worker.is_some()) {
+                    let title = if schedules
+                        .iter()
+                        .any(|item| item.check_worker.is_some() || item.ci.is_some())
+                    {
                         "Schedules"
                     } else {
                         "Goal schedules"
@@ -111,8 +117,8 @@ impl Command {
                     Ok(render(
                         "Private inbox",
                         notices.iter().map(|n| {
-                            format!(
-                                "#{} · {} · {} goal #{} revision {}\n{}",
+                            let item = format!(
+                                "#{} · {} · {}",
                                 n.id,
                                 if n.read_at.is_none() {
                                     "Unread"
@@ -120,10 +126,17 @@ impl Command {
                                     "Read"
                                 },
                                 n.thread,
-                                n.goal,
-                                n.revision,
-                                n.checkpoint.as_deref().unwrap_or("Earlier goal revision"),
-                            )
+                            );
+                            if let Some(report) = &n.ci_message {
+                                format!("{item} · CI watch {}\n{}", n.schedule, clean(report))
+                            } else if let (Some(goal), Some(revision)) = (n.goal, n.revision) {
+                                format!(
+                                    "{item} goal #{goal} revision {revision}\n{}",
+                                    n.checkpoint.as_deref().unwrap_or("Earlier goal revision")
+                                )
+                            } else {
+                                item
+                            }
                         }),
                     ))
                 }
@@ -133,7 +146,9 @@ impl Command {
 }
 
 fn schedule_line(s: &Schedule) -> String {
-    let kind = if s.check_worker.is_some() {
+    let kind = if s.ci.is_some() {
+        "observation"
+    } else if s.check_worker.is_some() {
         "check"
     } else {
         "review"
@@ -144,6 +159,12 @@ fn schedule_line(s: &Schedule) -> String {
     );
     if let Some(name) = &s.check_name {
         base.push_str(&format!(" · check {}", clean(name)));
+    }
+    if let Some(target) = &s.ci {
+        base.push_str(&format!(
+            " · GitHub CI {} {}",
+            target.repository, target.reference
+        ));
     }
     if s.state == "active" {
         format!(
@@ -156,6 +177,16 @@ fn schedule_line(s: &Schedule) -> String {
 }
 
 fn review_line(review: &Review) -> String {
+    if let Some(ci) = &review.ci {
+        let title = format!(
+            "{} UTC seconds · CI {} · {} notifications · {} missed ticks coalesced",
+            review.occurrence, ci.state, review.notifications, review.coalesced
+        );
+        return match &ci.output {
+            Some(output) => format!("{title}\n{}", clean(output)),
+            None => title,
+        };
+    }
     if let Some(check) = &review.check {
         let title = format!(
             "{} UTC seconds · Check {} · {} missed ticks coalesced",

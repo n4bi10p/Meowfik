@@ -1,6 +1,7 @@
 use super::*;
 
 mod checks;
+mod ci;
 pub(in crate::harness) use checks::CheckOccurrence;
 
 const REVIEW_BATCH: u32 = 16;
@@ -48,6 +49,8 @@ pub struct Schedule {
     pub check_worker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<github_ci::Target>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -58,6 +61,8 @@ pub struct Review {
     pub notifications: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<CheckReport>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -72,14 +77,26 @@ pub struct Notice {
     pub id: u64,
     pub thread: String,
     pub schedule: String,
-    pub goal: u64,
-    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     pub created_at: u64,
     pub read_at: Option<u64>,
     pub checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_message: Option<String>,
 }
 
 fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
+    let ci = if let Some(repository) = row.get(8)? {
+        Some(github_ci::Target {
+            repository,
+            reference: row.get(9)?,
+        })
+    } else {
+        None
+    };
     Ok(Schedule {
         name: row.get(0)?,
         thread: row.get(1)?,
@@ -89,14 +106,16 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         state: row.get(5)?,
         check_worker: row.get(6)?,
         check_name: row.get(7)?,
+        ci,
     })
 }
 
 fn read_schedule(db: &Connection, owner: &str, name: &str) -> Result<Option<Schedule>> {
     Ok(db
         .query_row(
-            "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker,c.check_name
+            "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker,c.check_name,i.repository,i.ref
          FROM goal_schedules s LEFT JOIN scheduled_check_bindings c USING (owner,name)
+          LEFT JOIN scheduled_ci_bindings i USING (owner,name)
          WHERE s.owner=?1 AND s.name=?2",
             params![owner, name],
             schedule_row,
@@ -109,6 +128,11 @@ pub(super) fn retire_device(db: &Connection, owner: &str) -> Result<()> {
         "UPDATE goal_schedules SET state='cancelled' WHERE state!='cancelled'
           AND (owner=?1 OR EXISTS(SELECT 1 FROM scheduled_check_bindings c
             WHERE c.owner=goal_schedules.owner AND c.name=goal_schedules.name AND c.worker=?1))",
+        [owner],
+    )?;
+    db.execute(
+        "UPDATE scheduled_ci_reviews SET state='stopped',output='The schedule owner was revoked.'
+         WHERE owner=?1 AND state='running'",
         [owner],
     )?;
     Ok(())
@@ -151,6 +175,7 @@ impl Db {
             if let Some(existing) = read_schedule(db, owner, &draft.name)? {
                 ensure!(
                     existing.check_worker.is_none()
+                        && existing.ci.is_none()
                         && existing.thread == draft.thread
                         && existing.every_minutes == draft.every_minutes
                         && existing.starts_at == draft.starts_at,
@@ -166,8 +191,9 @@ impl Db {
     pub fn schedules(&self, owner: &str) -> Result<Vec<Schedule>> {
         self.with(|db| {
             let mut stmt = db.prepare_cached(
-                "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker,c.check_name
+                "SELECT s.name,s.thread,s.every_minutes,s.requested_start,s.next_at,s.state,c.worker,c.check_name,i.repository,i.ref
                  FROM goal_schedules s LEFT JOIN scheduled_check_bindings c USING (owner,name)
+                 LEFT JOIN scheduled_ci_bindings i USING (owner,name)
                  WHERE s.owner=?1 AND s.state!='cancelled' ORDER BY s.name LIMIT 64",
             )?;
             Ok(stmt
@@ -208,6 +234,10 @@ impl Db {
                 "UPDATE goal_schedules SET state=?3,next_at=?4 WHERE owner=?1 AND name=?2",
                 params![owner, name, state, next_at],
             )?;
+            if state != "active" && old.ci.is_some() {
+                db.execute("UPDATE scheduled_ci_reviews SET state='stopped',output='The CI watch was stopped.'
+                    WHERE owner=?1 AND name=?2 AND state='running'", params![owner,name])?;
+            }
             Ok(Schedule {
                 state: state.into(),
                 next_at,
@@ -226,17 +256,16 @@ impl Db {
         self.with(|db| {
             ensure!(read_schedule(db, owner, name)?.is_some(), "no schedule with that name for this device");
             let mut stmt = db.prepare_cached(
-                "SELECT r.occurrence,r.reviewed_at,r.coalesced,r.notifications,c.operation,c.state,c.output
+                "SELECT r.occurrence,r.reviewed_at,r.coalesced,r.notifications,c.operation,c.state,c.output,
+                        i.operation,i.state,i.output
                  FROM schedule_reviews r LEFT JOIN scheduled_check_reviews c USING (owner,name,occurrence)
+                 LEFT JOIN scheduled_ci_reviews i USING (owner,name,occurrence)
                  WHERE r.owner=?1 AND r.name=?2 AND (?3 IS NULL OR r.occurrence<?3) ORDER BY r.occurrence DESC LIMIT ?4",
             )?;
             Ok(stmt.query_map(params![owner,name,before,PAGE], |row| {
-                let check = if let Some(operation) = row.get::<_, Option<String>>(4)? {
-                    Some(CheckReport { operation, state: row.get(5)?, output: row.get(6)? })
-                } else { None };
                 Ok(Review {
                 occurrence:row.get(0)?, reviewed_at:row.get(1)?, coalesced:row.get(2)?, notifications:row.get(3)?,
-                check,
+                    check: review_report(row, 4)?, ci: review_report(row, 7)?,
             })})?.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -247,6 +276,7 @@ impl Db {
                 "SELECT s.owner,s.name,s.thread,s.every_minutes,s.next_at FROM goal_schedules s
                  JOIN devices d ON d.id=s.owner WHERE s.state='active' AND s.next_at<=?1 AND d.revoked=0 AND d.role='operator'
                    AND NOT EXISTS(SELECT 1 FROM scheduled_check_bindings c WHERE c.owner=s.owner AND c.name=s.name)
+                   AND NOT EXISTS(SELECT 1 FROM scheduled_ci_bindings i WHERE i.owner=s.owner AND i.name=s.name)
                  ORDER BY s.next_at,s.owner,s.name LIMIT ?2",
             )?;
             let due = stmt.query_map(params![now,REVIEW_BATCH], |row| Ok((
@@ -285,14 +315,14 @@ impl Db {
         self.with(|db| {
             let direction = if after.is_some() { "ASC" } else { "DESC" };
             let mut stmt = db.prepare_cached(&format!(
-                "SELECT n.id,n.thread,n.schedule,n.goal,n.revision,n.created_at,n.read_at,g.checkpoint
+                "SELECT n.id,n.thread,n.schedule,n.goal,n.revision,n.created_at,n.read_at,g.checkpoint,n.ci_message
                  FROM inbox_notices n LEFT JOIN goals g ON g.id=n.goal AND g.revision=n.revision AND g.state='open'
                  WHERE n.owner=?1 AND (?2 IS NULL OR n.id>?2) AND (?3 IS NULL OR n.id<?3) AND (NOT ?4 OR n.read_at IS NULL)
                  ORDER BY n.id {direction} LIMIT ?5"
             ))?;
             Ok(stmt.query_map(params![owner,after,before,unread,PAGE], |row| Ok(Notice {
                 id:row.get(0)?,thread:row.get(1)?,schedule:row.get(2)?,goal:row.get(3)?,revision:row.get(4)?,
-                created_at:row.get(5)?,read_at:row.get(6)?,checkpoint:row.get(7)?,
+                created_at:row.get(5)?,read_at:row.get(6)?,checkpoint:row.get(7)?,ci_message:row.get(8)?,
             }))?.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -307,6 +337,17 @@ impl Db {
             Ok(json!({"id":id,"read_at":read}))
         })
     }
+}
+
+fn review_report(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<CheckReport>> {
+    let Some(operation) = row.get(column)? else {
+        return Ok(None);
+    };
+    Ok(Some(CheckReport {
+        operation,
+        state: row.get(column + 1)?,
+        output: row.get(column + 2)?,
+    }))
 }
 
 fn notice_due(
@@ -326,7 +367,7 @@ fn notice_due(
     if added > 0 {
         db.execute(
             "INSERT OR IGNORE INTO goal_checkpoints(goal,revision,noticed_at)
-             SELECT goal,revision,created_at FROM inbox_notices WHERE owner=?1 AND schedule=?2 AND created_at=?3",
+             SELECT goal,revision,created_at FROM inbox_notices WHERE owner=?1 AND schedule=?2 AND created_at=?3 AND goal IS NOT NULL",
             params![owner,schedule,now],
         )?;
     }
@@ -336,6 +377,59 @@ fn notice_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_inbox_migrates_with_existing_ids_and_keeps_its_cursor() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let db = Db::open(&home)?;
+        let device = db.pair("operator", &home.join("operator.token"))?;
+        let owner = device["device"].as_str().unwrap();
+        db.write(|conn| {
+            conn.execute_batch(
+                "DROP TABLE inbox_notices;
+                CREATE TABLE inbox_notices (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  owner TEXT NOT NULL,thread TEXT NOT NULL,schedule TEXT NOT NULL,
+                  goal INTEGER NOT NULL,revision INTEGER NOT NULL,created_at INTEGER NOT NULL,
+                  read_at INTEGER,UNIQUE(owner,goal,revision));
+                CREATE INDEX inbox_by_owner ON inbox_notices(owner,id);
+                PRAGMA user_version=17;",
+            )?;
+            conn.execute(
+                "INSERT INTO inbox_notices VALUES(7,?1,'project','review',1,2,100,120)",
+                [owner],
+            )?;
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq=11 WHERE name='inbox_notices'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        drop(db);
+        let db = Db::open(&home)?;
+        let saved = db.inbox(owner, None, None, false)?;
+        assert_eq!(
+            (
+                saved[0].id,
+                saved[0].goal,
+                saved[0].revision,
+                saved[0].read_at
+            ),
+            (7, Some(1), Some(2), Some(120))
+        );
+        db.write(|conn| {
+            conn.execute(
+                "INSERT INTO inbox_notices(owner,thread,schedule,ci_message,created_at)
+                VALUES(?1,'project','watch','CI observation',130)",
+                [owner],
+            )?;
+            Ok(())
+        })?;
+        let new = db.inbox(owner, Some(7), None, true)?;
+        assert_eq!(new[0].id, 12);
+        assert_eq!(new[0].ci_message.as_deref(), Some("CI observation"));
+        Ok(())
+    }
 
     #[test]
     fn missed_ticks_coalesce_and_overlapping_schedules_notify_once_per_goal_revision() -> Result<()>
@@ -393,7 +487,7 @@ mod tests {
         let newer = db.inbox(owner, Some(1), None, true)?;
         assert_eq!(newer.len(), 1);
         assert_eq!(newer[0].checkpoint.as_deref(), Some("New review"));
-        assert_eq!(newer[0].revision, 2);
+        assert_eq!(newer[0].revision, Some(2));
         assert_eq!(
             db.read_notice(owner, newer[0].id, 1561)?,
             db.read_notice(owner, newer[0].id, 1562)?

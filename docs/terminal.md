@@ -274,6 +274,16 @@ meowfik schedule pause build
 
 Use `/schedule reviews build` in the TUI to see the check's exit status and bounded output. Review history is private to the schedule owner. The gateway coalesces missed ticks and runs one scheduled check at a time with zero model calls. An offline worker skips the occurrence. A changed workspace or registered command pauses the schedule and requires a new enrollment review. Revoking the owner or bound worker cancels the schedule. A restart marks an unfinished occurrence interrupted before dispatching any later occurrences. Restoring a backup pauses the copied schedule.
 
+### Watch GitHub CI
+
+Start the gateway with `serve --run-schedules --github-ci`. In the TUI, enter `/schedule ci build 15 OWNER/REPO heads/main` or use a full commit ID in place of `heads/main`. The CLI accepts the same command through `meowfik chat --thread project`. Approve the repository, ref, cadence and destination once to start the watch. The first observation is due at approval unless you supply a UTC Unix timestamp. Watches use intervals of at least five minutes.
+
+Public repositories work without a token. For a private repository, set `--github-ci-token-env VARIABLE` to an existing credential with read access to Checks and Commit statuses. Branch watches also need Contents read access. The gateway reads check runs and legacy statuses for one resolved commit per observation, with a maximum of 100 entries per source. [GitHub check runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [Commit statuses](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference) · [Git references](https://docs.github.com/en/rest/git/refs#get-a-reference).
+
+Use `/schedule reviews build` to see each observation and `/inbox unread` to see changes. The first successful observation and later changes in commit or check state create a private inbox item. Reordered results leave the inbox alone. Failed or incomplete responses stay in review history. Pausing, cancelling or revoking the owner stops future requests. Gateway restart retires an unfinished observation and coalesces missed ticks into a later observation. The gateway limits CI polling to 16 observations per rolling hour across its watches and honors GitHub's rate-limit cooldowns. [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
+
+CI observation uses zero model requests. It performs read-only GETs and stores results on the gateway. Each watch keeps the approved API origin and credential source. Disabling GitHub CI or changing that configuration leaves the watch waiting for its original configuration or a fresh enrollment. `--github-ci-api` accepts an unauthenticated loopback fixture for local tests.
+
 ## Back up gateway state
 
 Run the backup command on the gateway host while the gateway is running or stopped. It publishes a private, consistent [SQLite snapshot](https://www.sqlite.org/lang_vacuum.html) and refuses an existing destination.

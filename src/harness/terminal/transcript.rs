@@ -363,14 +363,16 @@ impl View {
         let Some(data) = &self.approval else {
             return vec![];
         };
+        let path = field(data, "path");
+        let worker = field(data, "worker");
+        let target = if worker.is_empty() {
+            path
+        } else {
+            format!("{path}  ·  {worker}")
+        };
         let mut lines = vec![
             label("◇", "Approval required", GOLD),
-            Line::from(format!(
-                "   {}  ·  {}",
-                field(data, "path"),
-                field(data, "worker")
-            ))
-            .bold(),
+            Line::from(format!("   {target}")).bold(),
             Line::from(format!("   Request  {}", field(data, "id"))).fg(MUTED),
             Line::default(),
         ];

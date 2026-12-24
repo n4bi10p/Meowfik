@@ -285,7 +285,25 @@ impl Db {
         if version < 9 {
             migration.execute("DROP INDEX IF EXISTS active_thread", [])?;
         }
+        let legacy_inbox: bool = version < 18 && migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='inbox_notices')
+                 AND NOT EXISTS(SELECT 1 FROM pragma_table_info('inbox_notices') WHERE name='ci_message')",
+            [], |row| row.get(0),
+        )?;
+        if legacy_inbox {
+            migration.execute_batch(
+                "ALTER TABLE inbox_notices RENAME TO inbox_notices_v17;
+                 DROP INDEX IF EXISTS inbox_by_owner;",
+            )?;
+        }
         migration.execute_batch(include_str!("schema.sql"))?;
+        if legacy_inbox {
+            migration.execute_batch("INSERT INTO inbox_notices(id,owner,thread,schedule,goal,revision,created_at,read_at)
+                SELECT id,owner,thread,schedule,goal,revision,created_at,read_at FROM inbox_notices_v17;
+                UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence
+                  WHERE name='inbox_notices_v17'),seq)) WHERE name='inbox_notices';
+                DROP TABLE inbox_notices_v17;")?;
+        }
         if (15..17).contains(&version) {
             migration.execute(
                 "ALTER TABLE scheduled_check_bindings ADD COLUMN check_name TEXT",
@@ -409,6 +427,12 @@ impl Db {
             db.execute(
                 "UPDATE scheduled_check_reviews SET state='interrupted',
                     output='Gateway restarted before the check result was recorded.'
+                 WHERE state='running'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE scheduled_ci_reviews SET state='interrupted',
+                    output='Gateway restarted before the CI observation was recorded.'
                  WHERE state='running'",
                 [],
             )?;

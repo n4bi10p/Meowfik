@@ -72,9 +72,19 @@ CREATE TABLE IF NOT EXISTS scheduled_check_bindings (
 CREATE TABLE IF NOT EXISTS scheduled_check_reviews (
  owner TEXT NOT NULL, name TEXT NOT NULL, occurrence INTEGER NOT NULL, operation TEXT NOT NULL UNIQUE,
  state TEXT NOT NULL, output TEXT, PRIMARY KEY(owner,name,occurrence));
+CREATE TABLE IF NOT EXISTS scheduled_ci_bindings (
+ owner TEXT NOT NULL, name TEXT NOT NULL, repository TEXT NOT NULL, ref TEXT NOT NULL,
+ binding TEXT NOT NULL, last_signature TEXT, PRIMARY KEY(owner,name));
+CREATE TABLE IF NOT EXISTS scheduled_ci_reviews (
+ owner TEXT NOT NULL, name TEXT NOT NULL, occurrence INTEGER NOT NULL, operation TEXT NOT NULL UNIQUE,
+ state TEXT NOT NULL, output TEXT, PRIMARY KEY(owner,name,occurrence));
+CREATE TABLE IF NOT EXISTS scheduled_ci_cooldowns (
+ binding TEXT PRIMARY KEY, retry_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox_notices (
  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, thread TEXT NOT NULL,
- schedule TEXT NOT NULL, goal INTEGER NOT NULL, revision INTEGER NOT NULL,
- created_at INTEGER NOT NULL, read_at INTEGER, UNIQUE(owner,goal,revision));
+ schedule TEXT NOT NULL, goal INTEGER, revision INTEGER, ci_message TEXT,
+ created_at INTEGER NOT NULL, read_at INTEGER, UNIQUE(owner,goal,revision),
+ CHECK ((goal IS NOT NULL AND revision IS NOT NULL AND ci_message IS NULL)
+     OR (goal IS NULL AND revision IS NULL AND ci_message IS NOT NULL)));
 CREATE INDEX IF NOT EXISTS inbox_by_owner ON inbox_notices(owner,id);
-PRAGMA user_version=17;
+PRAGMA user_version=18;

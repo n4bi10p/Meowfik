@@ -1892,6 +1892,236 @@ async fn parent_run_owns_child_approvals_and_merges_confirmed_edits() {
     mock.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_ci_watch_is_reviewed_private_and_deduplicated_across_restarts() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode, Uri},
+        response::IntoResponse,
+        routing::get,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let phase = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", mock.local_addr().unwrap());
+    let fixture = {
+        let phase = phase.clone();
+        let calls = calls.clone();
+        Router::new().route("/{*path}", get(move |uri: Uri, headers: HeaderMap| {
+            let phase = phase.load(Ordering::SeqCst);
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert!(headers.get("authorization").is_none());
+                assert_eq!(headers["x-github-api-version"], "2026-03-10");
+                let reference = "/repos/fixture/widget/git/ref/heads/feature/ci";
+                let sha = if phase < 2 { A } else { B };
+                if phase == 3 {
+                    assert_eq!(uri.path(), reference);
+                    return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "300")]).into_response();
+                }
+                let body = if uri.path() == reference {
+                    json!({"ref":"refs/heads/feature/ci","object":{"type":"commit","sha":sha}})
+                } else if uri.path() == format!("/repos/fixture/widget/commits/{sha}/check-runs") {
+                    assert_eq!(uri.query(), Some("filter=latest&per_page=100"));
+                    let check = |name, conclusion| json!({"head_sha":sha,"name":name,"app":{"slug":"fixture-ci"},"status":"completed","conclusion":conclusion});
+                    let mut runs = vec![check("unit tests", if phase < 2 { "failure" } else { "success" }), check("lint", "success")];
+                    if phase == 1 { runs.reverse(); }
+                    json!({"total_count":2,"check_runs":runs})
+                } else {
+                    assert_eq!(uri.path(), format!("/repos/fixture/widget/commits/{sha}/status"));
+                    json!({"sha":sha,"total_count":1,"statuses":[{"context":"legacy-build","state":if phase < 2 { "pending" } else { "success" }}]})
+                };
+                Json(body).into_response()
+            }
+        }))
+    };
+    let mock = tokio::spawn(async move { axum::serve(mock, fixture).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let home = state.path().join("gateway");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home, &url);
+    let start = |enabled| {
+        let mut serve = cli();
+        serve.args([
+            "serve",
+            "--port",
+            &port,
+            "--provider",
+            "offline",
+            "--run-schedules",
+        ]);
+        if enabled {
+            serve.args(["--github-ci", "--github-ci-api", &endpoint]);
+        }
+        let process = launch(&mut serve);
+        wait(|| cli().arg("threads").output().unwrap().status.success());
+        process
+    };
+    let start_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 30;
+    let gateway = start(true);
+    let begin = |name: &str| {
+        let result = output(cli().args([
+            "chat",
+            "--thread",
+            "shipping",
+            "--detach",
+            &format!("/schedule ci {name} 5 fixture/widget heads/feature/ci {start_at}"),
+        ]));
+        let run = result["run"].as_str().unwrap();
+        let mut review = None;
+        wait(|| {
+            review = output(cli().args(["log", "shipping"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["run"] == run && row["kind"] == "approval")
+                .cloned();
+            review.is_some()
+        });
+        review.unwrap()["data"]["id"].as_str().unwrap().to_owned()
+    };
+    let denied = begin("declined");
+    output(cli().args(["deny", &denied]));
+    let approval = begin("build");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(output(cli().args(["schedule", "list"])), json!([]));
+    output(cli().args(["approve", &approval]));
+    wait(|| output(cli().args(["schedule", "list"]))[0]["name"] == "build");
+
+    let reviews = || output(cli().args(["schedule", "reviews", "build"]));
+    let wait_for = |count, status| {
+        wait(|| {
+            let records = reviews();
+            records.as_array().unwrap().len() == count && records[0]["ci"]["state"] == status
+        })
+    };
+    wait_for(1, "completed");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(reviews()[0]["notifications"], 1);
+    let inbox = output(cli().arg("inbox"));
+    let summary = inbox[0]["ci_message"].as_str().unwrap();
+    assert!(summary.contains("1 failed · 1 pending · 1 passed") && summary.contains(A));
+    assert!(inbox[0].get("goal").is_none());
+    let notice = inbox[0]["id"].to_string();
+    let peer_token = state.path().join("peer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&peer_token),
+    );
+    let peer = || {
+        let mut c = cli();
+        c.env("MEOWFIK_TOKEN_FILE", &peer_token);
+        c
+    };
+    assert_eq!(output(peer().arg("inbox")), json!([]));
+    assert!(
+        !peer()
+            .args(["schedule", "reviews", "build"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !peer()
+            .args(["inbox", "read", &notice])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    output(cli().args(["inbox", "read", &notice]));
+
+    let next_due = |last: &Value| {
+        let next = last.as_u64().unwrap() + 1;
+        rusqlite::Connection::open(home.join("gateway.sqlite3"))
+            .unwrap()
+            .execute(
+                "UPDATE goal_schedules SET next_at=?1 WHERE name='build'",
+                [next],
+            )
+            .unwrap();
+    };
+    let last = reviews()[0]["occurrence"].clone();
+    drop(gateway);
+    next_due(&last);
+    let offline = start(false);
+    assert_eq!(reviews().as_array().unwrap().len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    drop(offline);
+
+    phase.store(1, Ordering::SeqCst);
+    let gateway = start(true);
+    wait_for(2, "completed");
+    assert_eq!(reviews()[0]["notifications"], 0);
+    assert_eq!(output(cli().args(["inbox", "list", "--unread"])), json!([]));
+    let last = reviews()[0]["occurrence"].clone();
+    drop(gateway);
+    next_due(&last);
+
+    phase.store(2, Ordering::SeqCst);
+    let gateway = start(true);
+    wait_for(3, "completed");
+    let inbox = output(cli().args(["inbox", "list", "--unread"]));
+    assert_eq!(inbox.as_array().unwrap().len(), 1);
+    assert!(inbox[0]["ci_message"].as_str().unwrap().contains(B));
+    assert!(
+        inbox[0]["ci_message"]
+            .as_str()
+            .unwrap()
+            .contains("3 passed")
+    );
+    let last = reviews()[0]["occurrence"].clone();
+    drop(gateway);
+    next_due(&last);
+
+    phase.store(3, Ordering::SeqCst);
+    let gateway = start(true);
+    wait_for(4, "failed");
+    assert!(
+        reviews()[0]["ci"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("rate limited")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
+    let last = reviews()[0]["occurrence"].clone();
+    drop(gateway);
+    next_due(&last);
+    let _gateway = start(true);
+    // Enrollment wakes the schedule loop. Its due work remains deferred by the persisted cooldown.
+    let approval = begin("cooldown");
+    output(cli().args(["approve", &approval]));
+    wait(|| {
+        output(cli().args(["schedule", "list"]))
+            .as_array()
+            .unwrap()
+            .len()
+            == 2
+    });
+    assert_eq!(reviews().as_array().unwrap().len(), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 10);
+    mock.abort();
+}
+
 #[test]
 fn named_checks_select_exact_recipes_for_terminal_and_scheduled_runs() {
     let state = tempfile::Builder::new()

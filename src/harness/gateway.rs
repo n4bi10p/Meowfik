@@ -107,6 +107,7 @@ pub struct Server {
     pub mcp: Option<Arc<mcp::Registry>>,
     pub web: Arc<web_fetch::Web>,
     pub search: Option<Arc<web_search::Search>>,
+    pub(super) github_ci: Option<Arc<github_ci::GitHub>>,
 }
 impl Server {
     pub(super) fn schedules_enabled(&self) -> bool {
@@ -210,6 +211,8 @@ pub struct ServeOptions {
     inference: providers::Options,
     #[command(flatten)]
     search: web_search::SearchOptions,
+    #[command(flatten)]
+    github_ci: github_ci::GitHubOptions,
 }
 
 pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
@@ -224,6 +227,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         enabled_profiles,
         inference,
         search,
+        github_ci,
     } = config;
     let db = Db::open(&home)?;
     let lock = std::fs::File::create(home.join("serve.lock"))?;
@@ -280,6 +284,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         mcp,
         web,
         search,
+        github_ci: github_ci.open()?.map(Arc::new),
         workers: Default::default(),
     };
     if let Some(wake) = &server.schedules_wake {
@@ -330,6 +335,9 @@ async fn run_schedules_loop(server: Server, wake: Arc<Notify>) {
         }
         if let Err(error) = scheduled_check::dispatch(&server) {
             eprintln!("Could not dispatch a scheduled check: {error}");
+        }
+        if let Err(error) = scheduled_ci::dispatch(&server) {
+            eprintln!("Could not dispatch a CI watch: {error}");
         }
     }
 }
@@ -421,6 +429,7 @@ async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(json!({
         "model": s.provider.as_ref().map(|p| &p.config.model),
         "schedules_enabled": s.schedules_wake.is_some(),
+        "github_ci_enabled": s.github_ci.is_some(),
         "provider": s.provider.as_ref().map(|p| p.config.kind),
         "inference_profile":s.provider.as_ref().and_then(|p|p.config.profile.as_deref()),
         "model_selection": true,
