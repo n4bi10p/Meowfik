@@ -953,13 +953,14 @@ impl Provider {
                 if data == "[DONE]" {
                     db.settle_inference(id, reservation, out.usage.0, out.usage.1)?;
                     if publish_text {
+                        if sent < out.text.len() {
+                            db.event(id, "delta", json!(&out.text[sent..]))?;
+                        }
+                        ensure!(out.finish != "content_filter", "provider declined");
                         ensure!(
                             out.valid_finish(),
                             "incomplete or unsupported model response"
                         );
-                        if sent < out.text.len() {
-                            db.event(id, "delta", json!(&out.text[sent..]))?;
-                        }
                     }
                     return Ok(out);
                 }
@@ -979,7 +980,7 @@ impl Provider {
                     "unexpected model choice"
                 );
                 let delta = &choice["delta"];
-                let refused = !delta["refusal"].is_null();
+                let refused = refusal_delta(delta);
                 ensure!(!publish_text || !refused, "provider declined");
                 out.declined |= refused;
                 let text = delta["content"].as_str().filter(|text| !text.is_empty());
@@ -1041,5 +1042,29 @@ impl Completion {
             }
             _ => false,
         }
+    }
+}
+
+fn refusal_delta(delta: &Value) -> bool {
+    match &delta["refusal"] {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn ignores_empty_refusal_placeholders_and_flags_structured_refusals() {
+        assert!(!refusal_delta(&json!({})));
+        assert!(!refusal_delta(&json!({"refusal": null})));
+        assert!(!refusal_delta(&json!({"refusal": ""})));
+        assert!(!refusal_delta(&json!({"refusal": "   "})));
+        assert!(!refusal_delta(&json!({"refusal": false})));
+        assert!(refusal_delta(&json!({"refusal": "cannot comply"})));
+        assert!(refusal_delta(&json!({"refusal": true})));
     }
 }
