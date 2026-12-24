@@ -2588,6 +2588,114 @@ fn export_writes_private_thread_bundle_and_prune_respects_ownership() {
 }
 
 #[test]
+fn gateway_sensors_work_without_worker_hide_paths_and_require_approval_in_chat() {
+    let state = tempfile::tempdir().unwrap();
+    let home = state.path().join("gateway");
+    let sensor_file = state.path().join("board_temp");
+    std::fs::write(&sensor_file, "51250\n").unwrap();
+    let sensor_cfg = state.path().join("sensors.json");
+    std::fs::write(
+        &sensor_cfg,
+        json!({
+            "sensors": [
+                {
+                    "name": "board_temp",
+                    "kind": "sysfs_milli",
+                    "path": sensor_file,
+                    "unit": "C",
+                    "min": 0.0,
+                    "max": 100.0,
+                    "min_interval_secs": 5
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home, &url);
+    let _gateway = launch(cli().args([
+        "serve",
+        "--port",
+        &port,
+        "--provider",
+        "offline",
+        "--sensor-config",
+        sensor_cfg.to_str().unwrap(),
+    ]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+
+    // No worker connected (laptop asleep). Catalog hides host filesystem path.
+    assert_eq!(output(cli().arg("workers")), json!([]));
+    let list = output(cli().args(["sensors", "list"]));
+    assert_eq!(list[0]["name"], "board_temp");
+    assert!(list[0].get("path").is_none());
+
+    // Viewer can list sensors but cannot read values.
+    let viewer_token = state.path().join("viewer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "viewer", "--out"])
+            .arg(&viewer_token),
+    );
+    let viewer_list = output(
+        cli()
+            .env("MEOWFIK_TOKEN_FILE", &viewer_token)
+            .args(["sensors", "list"]),
+    );
+    assert_eq!(viewer_list[0]["name"], "board_temp");
+    assert!(
+        !cli()
+            .env("MEOWFIK_TOKEN_FILE", &viewer_token)
+            .args(["sensors", "read", "board_temp"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Operator reads value directly and hits rate limit on immediate repeat.
+    let reading = output(cli().args(["sensors", "read", "board_temp"]));
+    assert_eq!(reading["value"], json!(51.25));
+    assert_eq!(reading["unit"], "C");
+    assert!(
+        !cli()
+            .args(["sensors", "read", "board_temp"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Chat turn `/sensor board_temp` requires explicit approval before reading.
+    let detached = output(cli().args([
+        "chat",
+        "--thread",
+        "board",
+        "--detach",
+        "/sensor board_temp",
+    ]));
+    let run = detached["run"].as_str().unwrap().to_owned();
+    let mut approval_id = None;
+    wait(|| {
+        approval_id = output(cli().args(["log", "board"]))
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run"] == run && row["kind"] == "approval")
+            .and_then(|row| row["data"]["id"].as_str().map(str::to_owned));
+        approval_id.is_some()
+    });
+    output(cli().args(["deny", approval_id.as_deref().unwrap()]));
+}
+
+#[test]
 fn named_checks_select_exact_recipes_for_terminal_and_scheduled_runs() {
     let state = tempfile::Builder::new()
         .prefix("meowfik-named-checks-")

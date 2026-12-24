@@ -347,6 +347,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             "/notify" => {
                 return notifications::enroll(s, id, &cmd.thread, arg).await;
             }
+            "/sensor" => {
+                return sensors::review_read(s, id, arg.trim()).await;
+            }
             "/schedule" => {
                 return scheduled_check::enroll(
                     s,

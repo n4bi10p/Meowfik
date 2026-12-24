@@ -6,6 +6,7 @@ pub(super) enum Command {
     Schedule(ScheduleAction),
     Inbox(InboxAction),
     Notify(NotifyAction),
+    Sensors,
 }
 
 pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
@@ -29,6 +30,7 @@ pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
             }
             Some(notify(&args).map(Command::Notify))
         }
+        "/sensors" => Some(Ok(Command::Sensors)),
         _ => None,
     }
 }
@@ -259,6 +261,24 @@ impl Command {
                         ))
                     }
                 }
+            }
+            Self::Sensors => {
+                let result = client.request("sensors", None).await?;
+                let items: Vec<sensors::SensorSummary> = serde_json::from_value(result)?;
+                Ok(render(
+                    "Gateway sensors",
+                    items.iter().map(|s| {
+                        format!(
+                            "{} · {:?}{} · min {}s",
+                            s.name,
+                            s.kind,
+                            s.unit
+                                .as_deref()
+                                .map_or_else(String::new, |u| format!(" ({u})")),
+                            s.min_interval_secs
+                        )
+                    }),
+                ))
             }
         }
     }

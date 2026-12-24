@@ -19,6 +19,7 @@ mod receipts;
 mod sandbox;
 mod scheduled_check;
 mod scheduled_ci;
+mod sensors;
 mod store;
 mod terminal;
 mod web_fetch;

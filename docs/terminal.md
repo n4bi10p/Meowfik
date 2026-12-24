@@ -327,6 +327,18 @@ meowfik prune --older-than-days 30
 
 Operators can also call `GET /v1/threads/{thread}/export` and `POST /v1/retention/prune` with `{"older_than_days":30,"dry_run":true}`.
 
+### Read gateway sensors (offline worker safe)
+
+Start the gateway with `--sensor-config /path/to/sensors.json` to expose up to 16 read-only gateway-local sensors (for example, Linux sysfs thermal files or bounded status text). Because the broker runs on the gateway, sensor reads work even when the laptop worker is offline. Host filesystem paths are never exposed in API responses, symlinks are rejected with `O_NOFOLLOW`, numeric `sysfs_milli` readings are validated against configured bounds, and per-sensor rate limits apply.
+
+```sh
+meowfik sensors list
+meowfik sensors read cpu_temp
+meowfik chat --thread board '/sensor cpu_temp'
+```
+
+`GET /v1/sensors` lists sensor metadata for operators and viewers; `GET /v1/sensors/{name}` reads a value for operators only. In the TUI, use `/sensors` to list configured sensors and `/sensor NAME` to request an approval-gated read.
+
 ## Model, profile and skills
 
 Start the gateway with a built-in provider and enter its API key when prompted. For unattended use, supply the provider's key environment variable or use `--api-key-file` with a 0600 file. Bare `serve` still starts offline when no provider is configured.

@@ -110,6 +110,7 @@ pub struct Server {
     pub search: Option<Arc<web_search::Search>>,
     pub(super) github_ci: Option<Arc<github_ci::GitHub>>,
     pub(super) notifier: Option<Arc<notifications::Notifier>>,
+    pub(super) sensors: Option<Arc<sensors::Broker>>,
 }
 impl Server {
     pub(super) fn schedules_enabled(&self) -> bool {
@@ -219,6 +220,9 @@ pub struct ServeOptions {
     inference: providers::Options,
     #[command(flatten)]
     search: web_search::SearchOptions,
+    /// Trusted JSON configuration for read-only gateway sensors.
+    #[arg(long)]
+    sensor_config: Option<PathBuf>,
     #[command(flatten)]
     github_ci: github_ci::GitHubOptions,
     #[command(flatten)]
@@ -237,6 +241,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         enabled_profiles,
         inference,
         search,
+        sensor_config,
         github_ci,
         notifications,
     } = config;
@@ -256,6 +261,10 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
     };
     let web = Arc::new(web_fetch::Web::from_origins(web_origins)?);
     let search = search.open()?.map(Arc::new);
+    let sensors = sensor_config
+        .as_deref()
+        .map(sensors::Broker::load)
+        .transpose()?;
     let credentials = home.join("operator.token");
     if db.devices()?.as_array().is_some_and(Vec::is_empty) {
         db.pair("operator", &credentials)?;
@@ -300,6 +309,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         search,
         github_ci: github_ci.open()?.map(Arc::new),
         notifier,
+        sensors,
         workers: Default::default(),
     };
     if let Some(wake) = &server.schedules_wake {
@@ -326,6 +336,8 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/schedules/{name}/reviews", get(schedule_reviews))
         .route("/v1/inbox", get(inbox))
         .route("/v1/inbox/{id}/read", post(read_notice))
+        .route("/v1/sensors", get(list_sensors))
+        .route("/v1/sensors/{name}", get(read_sensor))
         .route(
             "/v1/notifications/destinations",
             get(notification_destinations),
@@ -574,6 +586,31 @@ async fn retry_notification_delivery(
     s.wake_notifications();
     Ok(Json(delivery))
 }
+async fn read_sensor(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(name): Param<String>,
+) -> Api<Json<sensors::Reading>> {
+    auth(&s.db, &h, &["operator"])?;
+    let broker = s
+        .sensors
+        .as_ref()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "sensor broker is not enabled".into()))?;
+    Ok(Json(broker.read(&name, crate::now()).map_err(bad)?))
+}
+
+async fn list_sensors(
+    State(s): State<Server>,
+    h: HeaderMap,
+) -> Api<Json<Vec<sensors::SensorSummary>>> {
+    auth(&s.db, &h, READ)?;
+    Ok(Json(
+        s.sensors
+            .as_ref()
+            .map_or_else(Vec::new, |broker| broker.summaries()),
+    ))
+}
+
 async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;
     Ok(Json(json!({
@@ -581,6 +618,7 @@ async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
         "schedules_enabled": s.schedules_wake.is_some(),
         "github_ci_enabled": s.github_ci.is_some(),
         "notifications_enabled": s.notifier.is_some(),
+        "sensors_enabled": s.sensors.is_some(),
         "provider": s.provider.as_ref().map(|p| p.config.kind),
         "inference_profile":s.provider.as_ref().and_then(|p|p.config.profile.as_deref()),
         "model_selection": true,

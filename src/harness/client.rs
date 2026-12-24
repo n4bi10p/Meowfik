@@ -127,6 +127,11 @@ pub enum Action {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Inspect or read gateway-hosted read-only sensors.
+    Sensors {
+        #[command(subcommand)]
+        action: SensorAction,
+    },
     /// Check the worker journal for edits from an interrupted run.
     Reconcile {
         run: String,
@@ -258,6 +263,12 @@ pub enum NotifyAction {
     Retry {
         id: u64,
     },
+}
+
+#[derive(clap::Subcommand)]
+pub enum SensorAction {
+    List,
+    Read { name: String },
 }
 
 #[derive(clap::Subcommand)]
@@ -905,6 +916,13 @@ pub async fn run(action: Action) -> Result<()> {
                 )
                 .await?
         }
+        Action::Sensors { action } => match action {
+            SensorAction::List => client()?.request("sensors", None).await?,
+            SensorAction::Read { name } => {
+                ensure!(valid(&name), "invalid sensor name");
+                client()?.request(&format!("sensors/{name}"), None).await?
+            }
+        },
         Action::Fork {
             source,
             thread,

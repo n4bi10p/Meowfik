@@ -21,6 +21,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "/notify",
         "Manage reviewed webhook delivery for inbox notices",
     ),
+    ("/sensors", "List gateway-hosted read-only sensors"),
+    ("/sensor", "Request an approved read of a gateway sensor"),
     ("/goal", "Add, revise, complete or archive a goal"),
     ("/remember", "Save a fact in this thread"),
     ("/recall", "Search facts and workspace preferences"),
@@ -107,6 +109,7 @@ impl Editor {
             "/notify" => {
                 "/notify subscribe NAME DEST [SCHEDULE] | destinations | list | pause | resume | cancel | deliveries [STATE] | retry ID"
             }
+            "/sensor" => "/sensor NAME",
             "/fork" => "/fork <new thread> [completed source run ID]",
             "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
             "/undo" => "/undo <operation ID from the file receipt>",
