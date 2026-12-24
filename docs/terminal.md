@@ -284,6 +284,25 @@ Use `/schedule reviews build` to see each observation and `/inbox unread` to see
 
 CI observation uses zero model requests. It performs read-only GETs and stores results on the gateway. Each watch keeps the approved API origin and credential source. Disabling GitHub CI or changing that configuration leaves the watch waiting for its original configuration or a fresh enrollment. `--github-ci-api` accepts an unauthenticated loopback fixture for local tests.
 
+### Deliver inbox notices by webhook
+
+Start the gateway with one or more `--notify-webhook NAME=HTTPS_URL` destinations. Add `--notify-secret-env NAME=ENV_VAR` to attach an HMAC-SHA256 signing secret sent as `x-meowfik-signature: sha256=<hex>` without storing the secret in SQLite. `--notify-webhook-test NAME=http://127.0.0.1:PORT/path` registers an unauthenticated loopback fixture for local tests.
+
+```sh
+meowfik chat --thread project '/notify subscribe ops alerts'
+meowfik notify destinations
+meowfik notify subscriptions
+meowfik notify deliveries --state failed
+meowfik notify retry 1
+meowfik notify pause ops
+```
+
+In the TUI, run `/notify subscribe ops alerts` (or add a schedule name at the end to filter to one schedule), approve once, and use `/notify destinations`, `/notify list`, `/notify deliveries [STATE]`, `/notify retry ID`, `/notify pause NAME`, `/notify resume NAME` or `/notify cancel NAME`.
+
+Every outbound POST carries `x-meowfik-delivery-id`, disables redirects and proxies, pins resolved public IPs for HTTPS destinations, enforces a 10-second timeout and caps attempts at 60 per rolling hour. Deliveries are recorded in a SQLite outbox scoped to the subscribing operator. Failed or restart-interrupted deliveries stay `failed` until an operator explicitly runs retry. Changing a destination URL or signing source defers pending deliveries until the original configuration returns or a fresh subscription is approved. Restoring a backup pauses copied subscriptions and stops pending deliveries.
+
+Operators can call `GET /v1/notifications/destinations`, `GET /v1/notifications/subscriptions`, `POST /v1/notifications/subscriptions/{name}/state`, `GET /v1/notifications/deliveries?after=ID&state=STATE`, and `POST /v1/notifications/deliveries/{id}/retry`.
+
 ## Back up gateway state
 
 Run the backup command on the gateway host while the gateway is running or stopped. It publishes a private, consistent [SQLite snapshot](https://www.sqlite.org/lang_vacuum.html) and refuses an existing destination.

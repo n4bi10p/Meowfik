@@ -108,6 +108,11 @@ pub enum Action {
         #[command(subcommand)]
         action: Option<InboxAction>,
     },
+    /// Manage reviewed outbound webhook delivery for inbox notices.
+    Notify {
+        #[command(subcommand)]
+        action: NotifyAction,
+    },
     /// Check the worker journal for edits from an interrupted run.
     Reconcile {
         run: String,
@@ -213,6 +218,32 @@ pub enum ModelAction {
     List,
     Use { profile: String },
     Reset,
+}
+
+#[derive(clap::Subcommand)]
+pub enum NotifyAction {
+    Destinations,
+    Subscriptions,
+    Pause {
+        name: String,
+    },
+    Resume {
+        name: String,
+    },
+    Cancel {
+        name: String,
+    },
+    Deliveries {
+        #[arg(long)]
+        after: Option<u64>,
+        #[arg(long)]
+        before: Option<u64>,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    Retry {
+        id: u64,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -361,6 +392,73 @@ impl Client {
                     path.push_str(&format!("&before={id}"));
                 }
                 self.request(&path, None).await
+            }
+        }
+    }
+
+    pub async fn notify(&self, action: NotifyAction) -> Result<Value> {
+        match action {
+            NotifyAction::Destinations => self.request("notifications/destinations", None).await,
+            NotifyAction::Subscriptions => self.request("notifications/subscriptions", None).await,
+            NotifyAction::Pause { name } => {
+                ensure!(valid(&name), "invalid subscription name");
+                self.request(
+                    &format!("notifications/subscriptions/{name}/state"),
+                    Some(serde_json::to_value(schedules::Change::Pause)?),
+                )
+                .await
+            }
+            NotifyAction::Resume { name } => {
+                ensure!(valid(&name), "invalid subscription name");
+                self.request(
+                    &format!("notifications/subscriptions/{name}/state"),
+                    Some(serde_json::to_value(schedules::Change::Resume)?),
+                )
+                .await
+            }
+            NotifyAction::Cancel { name } => {
+                ensure!(valid(&name), "invalid subscription name");
+                self.request(
+                    &format!("notifications/subscriptions/{name}/state"),
+                    Some(serde_json::to_value(schedules::Change::Cancel)?),
+                )
+                .await
+            }
+            NotifyAction::Deliveries {
+                after,
+                before,
+                state,
+            } => {
+                let mut query = Vec::new();
+                if let Some(id) = after {
+                    query.push(format!("after={id}"));
+                }
+                if let Some(id) = before {
+                    query.push(format!("before={id}"));
+                }
+                if let Some(state) = state {
+                    ensure!(
+                        matches!(
+                            state.as_str(),
+                            "pending" | "sending" | "delivered" | "failed" | "stopped"
+                        ),
+                        "invalid delivery state"
+                    );
+                    query.push(format!("state={state}"));
+                }
+                let path = if query.is_empty() {
+                    "notifications/deliveries".to_owned()
+                } else {
+                    format!("notifications/deliveries?{}", query.join("&"))
+                };
+                self.request(&path, None).await
+            }
+            NotifyAction::Retry { id } => {
+                self.request(
+                    &format!("notifications/deliveries/{id}/retry"),
+                    Some(json!({})),
+                )
+                .await
             }
         }
     }
@@ -755,6 +853,7 @@ pub async fn run(action: Action) -> Result<()> {
                 .inbox(action.unwrap_or_else(InboxAction::recent))
                 .await?
         }
+        Action::Notify { action } => client()?.notify(action).await?,
         Action::Fork {
             source,
             thread,

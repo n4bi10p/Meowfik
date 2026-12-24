@@ -17,6 +17,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "Manage goal reviews, registered checks and CI watches",
     ),
     ("/inbox", "Read your private review notifications"),
+    (
+        "/notify",
+        "Manage reviewed webhook delivery for inbox notices",
+    ),
     ("/goal", "Add, revise, complete or archive a goal"),
     ("/remember", "Save a fact in this thread"),
     ("/recall", "Search facts and workspace preferences"),
@@ -100,6 +104,9 @@ impl Editor {
                 "/schedule ci NAME MINUTES OWNER/REPO heads/BRANCH|COMMIT [START_AT] | add | check | list | pause | resume | cancel | reviews"
             }
             "/inbox" => "/inbox [unread | before ID | read ID]",
+            "/notify" => {
+                "/notify subscribe NAME DEST [SCHEDULE] | destinations | list | pause | resume | cancel | deliveries [STATE] | retry ID"
+            }
             "/fork" => "/fork <new thread> [completed source run ID]",
             "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
             "/undo" => "/undo <operation ID from the file receipt>",

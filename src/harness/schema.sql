@@ -87,4 +87,15 @@ CREATE TABLE IF NOT EXISTS inbox_notices (
  CHECK ((goal IS NOT NULL AND revision IS NOT NULL AND ci_message IS NULL)
      OR (goal IS NULL AND revision IS NULL AND ci_message IS NOT NULL)));
 CREATE INDEX IF NOT EXISTS inbox_by_owner ON inbox_notices(owner,id);
-PRAGMA user_version=18;
+CREATE TABLE IF NOT EXISTS notification_subscriptions (
+ owner TEXT NOT NULL, name TEXT NOT NULL, destination TEXT NOT NULL,
+ binding TEXT NOT NULL, schedule_filter TEXT, state TEXT NOT NULL DEFAULT 'active',
+ created_at INTEGER NOT NULL, PRIMARY KEY(owner,name));
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, delivery_id TEXT NOT NULL UNIQUE,
+ owner TEXT NOT NULL, subscription TEXT NOT NULL, notice_id INTEGER NOT NULL,
+ destination TEXT NOT NULL, binding TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+ attempts INTEGER NOT NULL DEFAULT 0, output TEXT, created_at INTEGER NOT NULL,
+ updated_at INTEGER NOT NULL, UNIQUE(owner,subscription,notice_id));
+CREATE INDEX IF NOT EXISTS deliveries_by_owner ON notification_deliveries(owner,id);
+PRAGMA user_version=19;

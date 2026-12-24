@@ -344,6 +344,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             "/schedule" if arg.split_whitespace().next() == Some("ci") => {
                 return scheduled_ci::enroll(s, id, &cmd.thread, arg).await;
             }
+            "/notify" => {
+                return notifications::enroll(s, id, &cmd.thread, arg).await;
+            }
             "/schedule" => {
                 return scheduled_check::enroll(
                     s,

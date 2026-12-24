@@ -12,6 +12,7 @@ mod gateway;
 mod github_ci;
 mod mcp;
 mod model_routes;
+mod notifications;
 mod pricing;
 mod providers;
 mod receipts;

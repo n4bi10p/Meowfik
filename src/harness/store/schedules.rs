@@ -370,6 +370,15 @@ fn notice_due(
              SELECT goal,revision,created_at FROM inbox_notices WHERE owner=?1 AND schedule=?2 AND created_at=?3 AND goal IS NOT NULL",
             params![owner,schedule,now],
         )?;
+        let mut stmt = db.prepare_cached(
+            "SELECT id FROM inbox_notices WHERE owner=?1 AND schedule=?2 AND created_at=?3 AND goal IS NOT NULL",
+        )?;
+        let ids = stmt
+            .query_map(params![owner, schedule, now], |row| row.get::<_, u64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for notice_id in ids {
+            notifications::enqueue_for_notice(db, owner, schedule, notice_id, now)?;
+        }
     }
     Ok(added)
 }

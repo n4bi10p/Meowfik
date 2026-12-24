@@ -82,6 +82,7 @@ pub(super) fn dispatch(server: &Server) -> Result<()> {
             );
         }
         server.wake_schedules();
+        server.wake_notifications();
     });
     Ok(())
 }

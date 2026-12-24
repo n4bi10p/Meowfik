@@ -1,10 +1,11 @@
 use super::*;
-use client::{InboxAction, ScheduleAction};
+use client::{InboxAction, NotifyAction, ScheduleAction};
 use store::schedules::{Notice, Review, Schedule};
 
 pub(super) enum Command {
     Schedule(ScheduleAction),
     Inbox(InboxAction),
+    Notify(NotifyAction),
 }
 
 pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
@@ -21,6 +22,13 @@ pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
             Some(schedule(&args, thread).map(Command::Schedule))
         }
         "/inbox" => Some(inbox(words.collect::<Vec<_>>().as_slice()).map(Command::Inbox)),
+        "/notify" => {
+            let args = words.collect::<Vec<_>>();
+            if args.first() == Some(&"subscribe") {
+                return None;
+            }
+            Some(notify(&args).map(Command::Notify))
+        }
         _ => None,
     }
 }
@@ -78,6 +86,38 @@ fn inbox(words: &[&str]) -> Result<InboxAction> {
             id: id.parse().context("use an inbox item ID")?,
         },
         _ => bail!("Use /inbox, /inbox unread, /inbox before ID, or /inbox read ID"),
+    })
+}
+
+fn notify(words: &[&str]) -> Result<NotifyAction> {
+    Ok(match words {
+        [] | ["list"] | ["subscriptions"] => NotifyAction::Subscriptions,
+        ["destinations"] => NotifyAction::Destinations,
+        ["pause", name] => NotifyAction::Pause {
+            name: (*name).into(),
+        },
+        ["resume", name] => NotifyAction::Resume {
+            name: (*name).into(),
+        },
+        ["cancel", name] => NotifyAction::Cancel {
+            name: (*name).into(),
+        },
+        ["deliveries"] => NotifyAction::Deliveries {
+            after: None,
+            before: None,
+            state: None,
+        },
+        ["deliveries", state] => NotifyAction::Deliveries {
+            after: None,
+            before: None,
+            state: Some((*state).into()),
+        },
+        ["retry", id] => NotifyAction::Retry {
+            id: id.parse().context("use a delivery ID")?,
+        },
+        _ => bail!(
+            "Use /notify destinations, list, subscribe NAME DEST [SCHEDULE], pause NAME, resume NAME, cancel NAME, deliveries [STATE], or retry ID"
+        ),
     })
 }
 
@@ -139,6 +179,85 @@ impl Command {
                             }
                         }),
                     ))
+                }
+            }
+            Self::Notify(action) => {
+                let kind = match &action {
+                    NotifyAction::Destinations => "destinations",
+                    NotifyAction::Subscriptions => "subscriptions",
+                    NotifyAction::Deliveries { .. } => "deliveries",
+                    NotifyAction::Retry { .. } => "retry",
+                    NotifyAction::Pause { .. }
+                    | NotifyAction::Resume { .. }
+                    | NotifyAction::Cancel { .. } => "subscription",
+                };
+                let result = client.notify(action).await?;
+                match kind {
+                    "destinations" => {
+                        let items: Vec<notifications::DestinationSummary> =
+                            serde_json::from_value(result)?;
+                        Ok(render(
+                            "Notification destinations",
+                            items.iter().map(|d| {
+                                format!(
+                                    "{} · {} · {}",
+                                    d.name,
+                                    d.endpoint,
+                                    if d.signed { "signed" } else { "unsigned" }
+                                )
+                            }),
+                        ))
+                    }
+                    "subscriptions" => {
+                        let items: Vec<store::notifications::Subscription> =
+                            serde_json::from_value(result)?;
+                        Ok(render(
+                            "Notification subscriptions",
+                            items.iter().map(|s| {
+                                format!(
+                                    "{} · {} · {} · {}",
+                                    s.name,
+                                    s.destination,
+                                    s.state,
+                                    s.schedule_filter.as_deref().unwrap_or("all inbox notices")
+                                )
+                            }),
+                        ))
+                    }
+                    "deliveries" => {
+                        let items: Vec<store::notifications::Delivery> =
+                            serde_json::from_value(result)?;
+                        Ok(render(
+                            "Notification deliveries",
+                            items.iter().map(|d| {
+                                let base = format!(
+                                    "#{} · {} · {} → {} · notice #{} · attempts {}",
+                                    d.id,
+                                    d.state,
+                                    d.subscription,
+                                    d.destination,
+                                    d.notice_id,
+                                    d.attempts
+                                );
+                                match &d.output {
+                                    Some(out) => format!("{base}\n{}", clean(out)),
+                                    None => base,
+                                }
+                            }),
+                        ))
+                    }
+                    "retry" => {
+                        let item: store::notifications::Delivery = serde_json::from_value(result)?;
+                        Ok(format!("Queued delivery #{} for retry", item.id))
+                    }
+                    _ => {
+                        let item: store::notifications::Subscription =
+                            serde_json::from_value(result)?;
+                        Ok(format!(
+                            "{} · {} · {}",
+                            item.name, item.destination, item.state
+                        ))
+                    }
                 }
             }
         }

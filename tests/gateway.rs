@@ -2122,6 +2122,335 @@ async fn github_ci_watch_is_reviewed_private_and_deduplicated_across_restarts() 
     mock.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notification_webhooks_are_reviewed_private_retried_explicitly_and_paused_on_restore() {
+    use axum::{
+        Json, Router,
+        body::Bytes,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/hook", mock.local_addr().unwrap());
+    let alt_endpoint = format!("http://{}/other", mock.local_addr().unwrap());
+    let hook_app = {
+        let fail_next = fail_next.clone();
+        let received = received.clone();
+        Router::new().route(
+            "/hook",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let fail_next = fail_next.clone();
+                let received = received.clone();
+                async move {
+                    let delivery_id = headers["x-meowfik-delivery-id"]
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    let payload: Value = serde_json::from_slice(&body).unwrap();
+                    received.lock().unwrap().push((delivery_id, payload));
+                    if fail_next.swap(false, Ordering::SeqCst) {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+                    }
+                    (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+                }
+            }),
+        )
+    };
+    let mock = tokio::spawn(async move { axum::serve(mock, hook_app).await.unwrap() });
+    let state = tempfile::tempdir().unwrap();
+    let home = state.path().join("gateway");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home, &url);
+    let start = |hook: &str| {
+        let mut serve = cli();
+        serve.args([
+            "serve",
+            "--port",
+            &port,
+            "--provider",
+            "offline",
+            "--run-schedules",
+            "--notify-webhook-test",
+            &format!("alerts={hook}"),
+        ]);
+        let process = launch(&mut serve);
+        wait(|| cli().arg("threads").output().unwrap().status.success());
+        process
+    };
+
+    let gateway = start(&endpoint);
+    let destinations = output(cli().args(["notify", "destinations"]));
+    assert_eq!(destinations[0]["name"], "alerts");
+    assert_eq!(destinations[0]["signed"], false);
+    assert_eq!(destinations[0]["loopback_test"], true);
+
+    let begin_sub = |name: &str, filter: Option<&str>| {
+        let text = match filter {
+            Some(schedule) => format!("/notify subscribe {name} alerts {schedule}"),
+            None => format!("/notify subscribe {name} alerts"),
+        };
+        let result = output(cli().args(["chat", "--thread", "shipping", "--detach", &text]));
+        let run = result["run"].as_str().unwrap().to_owned();
+        let mut review = None;
+        wait(|| {
+            review = output(cli().args(["log", "shipping"]))
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["run"] == run && row["kind"] == "approval")
+                .cloned();
+            review.is_some()
+        });
+        review.unwrap()["data"]["id"].as_str().unwrap().to_owned()
+    };
+
+    let denied = begin_sub("nope", None);
+    output(cli().args(["deny", &denied]));
+    assert_eq!(output(cli().args(["notify", "subscriptions"])), json!([]));
+
+    let approved = begin_sub("ops", Some("progress"));
+    output(cli().args(["approve", &approved]));
+    wait(|| output(cli().args(["notify", "subscriptions"]))[0]["name"] == "ops");
+
+    // Add a due goal and schedule matching the subscription filter.
+    assert!(
+        cli()
+            .args([
+                "chat",
+                "--thread",
+                "shipping",
+                r#"/goal add {"objective":"Ship M5 webhook","acceptance":"Verified delivery","checkpoint":{"summary":"Check webhook","due_in_minutes":0}}"#,
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    output(cli().args([
+        "schedule",
+        "add",
+        "progress",
+        "--thread",
+        "shipping",
+        "--every-minutes",
+        "5",
+        "--starts-at",
+        "0",
+    ]));
+
+    // Trigger first delivery (HTTP 200).
+    wait(|| {
+        output(cli().args(["notify", "deliveries", "--state", "delivered"]))
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    });
+    let deliveries = output(cli().args(["notify", "deliveries"]));
+    let first_id = deliveries[0]["delivery_id"].as_str().unwrap().to_owned();
+    {
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, first_id);
+        assert_eq!(got[0].1["kind"], "goal_checkpoint");
+        assert_eq!(got[0].1["schedule"], "progress");
+        assert_eq!(got[0].1["checkpoint"], "Check webhook");
+    }
+
+    // Peer operator cannot see subscriptions or deliveries.
+    let peer_token = state.path().join("peer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&peer_token),
+    );
+    let peer = || {
+        let mut c = cli();
+        c.env("MEOWFIK_TOKEN_FILE", &peer_token);
+        c
+    };
+    assert_eq!(output(peer().args(["notify", "subscriptions"])), json!([]));
+    assert_eq!(output(peer().args(["notify", "deliveries"])), json!([]));
+    assert!(
+        !peer()
+            .args(["notify", "pause", "ops"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Second notice hits HTTP 500 -> recorded as failed, no auto-retry, explicit retry succeeds with same delivery_id.
+    fail_next.store(true, Ordering::SeqCst);
+    assert!(
+        cli()
+            .args([
+                "chat",
+                "--thread",
+                "shipping",
+                r#"/goal revise 1 1 {"objective":"Ship M5 webhook v2","acceptance":"Verified retry","checkpoint":{"summary":"Check retry","due_in_minutes":0}}"#,
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let next_due = || {
+        let last: u64 = rusqlite::Connection::open(home.join("gateway.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT max(occurrence) FROM schedule_reviews WHERE name='progress'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        rusqlite::Connection::open(home.join("gateway.sqlite3"))
+            .unwrap()
+            .execute(
+                "UPDATE goal_schedules SET next_at=?1 WHERE name='progress'",
+                [last + 1],
+            )
+            .unwrap();
+    };
+    drop(gateway);
+    next_due();
+    let gateway = start(&endpoint);
+    wait(|| {
+        output(cli().args(["notify", "deliveries", "--state", "failed"]))
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    });
+    let failed = output(cli().args(["notify", "deliveries", "--state", "failed"]));
+    let failed_row_id = failed[0]["id"].to_string();
+    let failed_uuid = failed[0]["delivery_id"].as_str().unwrap().to_owned();
+    assert!(failed[0]["output"].as_str().unwrap().contains("500"));
+    assert!(
+        !peer()
+            .args(["notify", "retry", &failed_row_id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Pausing subscription blocks retrying its failed delivery.
+    output(cli().args(["notify", "pause", "ops"]));
+    assert!(
+        !cli()
+            .args(["notify", "retry", &failed_row_id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    output(cli().args(["notify", "resume", "ops"]));
+    output(cli().args(["notify", "retry", &failed_row_id]));
+    wait(|| {
+        output(cli().args(["notify", "deliveries", "--state", "delivered"]))
+            .as_array()
+            .unwrap()
+            .len()
+            == 2
+    });
+    {
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1].0, failed_uuid);
+        assert_eq!(got[2].0, failed_uuid);
+    }
+
+    // Cannot retry an already delivered item.
+    assert!(
+        !cli()
+            .args(["notify", "retry", &failed_row_id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Changed destination URL defers pending deliveries without sending to the new URL.
+    let backup_path = state.path().join("backup.sqlite3");
+    output(cli().args(["backup", "--out"]).arg(&backup_path));
+    assert!(
+        cli()
+            .args([
+                "chat",
+                "--thread",
+                "shipping",
+                r#"/goal revise 1 2 {"objective":"Ship M5 webhook v3","acceptance":"Deferred on binding change","checkpoint":{"summary":"Check defer","due_in_minutes":0}}"#,
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    drop(gateway);
+    next_due();
+    let _alt = start(&alt_endpoint);
+    wait(|| {
+        output(cli().args(["notify", "deliveries", "--state", "pending"]))
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    });
+    assert_eq!(received.lock().unwrap().len(), 3);
+    drop(_alt);
+
+    // Backup restore pauses copied subscriptions.
+    let restored_home = state.path().join("restored");
+    output(
+        command(&restored_home, &url)
+            .args(["restore", "--from"])
+            .arg(&backup_path),
+    );
+    let restored_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let restored_url = format!("http://127.0.0.1:{restored_port}");
+    let mut restored_serve = command(&restored_home, &restored_url);
+    restored_serve.args([
+        "serve",
+        "--port",
+        &restored_port,
+        "--provider",
+        "offline",
+        "--run-schedules",
+        "--notify-webhook-test",
+        &format!("alerts={endpoint}"),
+    ]);
+    let _restored = launch(&mut restored_serve);
+    let rcli = || {
+        let mut c = command(&restored_home, &restored_url);
+        c.env("MEOWFIK_TOKEN_FILE", home.join("operator.token"));
+        c
+    };
+    wait(|| rcli().arg("threads").output().unwrap().status.success());
+    let subs = output(rcli().args(["notify", "subscriptions"]));
+    assert_eq!(subs[0]["state"], "paused");
+    mock.abort();
+}
+
 #[test]
 fn named_checks_select_exact_recipes_for_terminal_and_scheduled_runs() {
     let state = tempfile::Builder::new()

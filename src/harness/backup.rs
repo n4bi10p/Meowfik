@@ -7,7 +7,7 @@ use std::{
 };
 
 pub const APPLICATION_ID: u32 = 0x4d454f57;
-pub const SCHEMA_VERSION: u32 = 18;
+pub const SCHEMA_VERSION: u32 = 19;
 
 pub fn create(home: &Path, out: &Path) -> Result<Value> {
     let source = home.join("gateway.sqlite3");
@@ -78,6 +78,9 @@ pub fn restore(home: &Path, source: &Path) -> Result<Value> {
         store::retire_restored(&tx)?;
         if version >= 12 {
             store::schedules::pause_restored(&tx)?;
+        }
+        if version >= 19 {
+            store::notifications::pause_restored(&tx)?;
         }
         tx.commit()?;
     }

@@ -3,6 +3,7 @@ mod children;
 mod forks;
 mod goals;
 mod models;
+pub mod notifications;
 mod queue;
 pub mod schedules;
 mod scoped;
@@ -374,6 +375,7 @@ impl Db {
             );
             queue::retire_device(db, id)?;
             schedules::retire_device(db, id)?;
+            notifications::retire_device(db, id, crate::now())?;
             Ok(json!({"revoked":id}))
         })
     }
@@ -434,6 +436,12 @@ impl Db {
                 "UPDATE scheduled_ci_reviews SET state='interrupted',
                     output='Gateway restarted before the CI observation was recorded.'
                  WHERE state='running'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE notification_deliveries SET state='failed',
+                    output='Gateway restarted before webhook delivery was acknowledged; outcome unknown.'
+                 WHERE state='sending'",
                 [],
             )?;
             let mut stmt = db.prepare(

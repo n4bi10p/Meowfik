@@ -132,6 +132,8 @@ impl Db {
                          SELECT owner,thread,name,?3,?4 FROM goal_schedules WHERE owner=?1 AND name=?2",
                         params![owner,name,output,now],
                     )?;
+                    let notice_id = db.last_insert_rowid() as u64;
+                    notifications::enqueue_for_notice(db, &owner, &name, notice_id, now)?;
                     db.execute(
                         "UPDATE schedule_reviews SET notifications=1 WHERE owner=?1 AND name=?2 AND occurrence=?3",
                         params![owner,name,occurrence],

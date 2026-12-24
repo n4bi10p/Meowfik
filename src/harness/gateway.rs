@@ -102,12 +102,14 @@ pub struct Server {
     pub provider: Option<Arc<agent::Provider>>,
     pub(super) models: Arc<model_routes::Registry>,
     schedules_wake: Option<Arc<Notify>>,
+    notify_wake: Option<Arc<Notify>>,
     pub profile: Arc<String>,
     pub skills: Arc<agent::Skills>,
     pub mcp: Option<Arc<mcp::Registry>>,
     pub web: Arc<web_fetch::Web>,
     pub search: Option<Arc<web_search::Search>>,
     pub(super) github_ci: Option<Arc<github_ci::GitHub>>,
+    pub(super) notifier: Option<Arc<notifications::Notifier>>,
 }
 impl Server {
     pub(super) fn schedules_enabled(&self) -> bool {
@@ -116,6 +118,12 @@ impl Server {
 
     pub(super) fn wake_schedules(&self) {
         if let Some(wake) = &self.schedules_wake {
+            wake.notify_one();
+        }
+    }
+
+    pub(super) fn wake_notifications(&self) {
+        if let Some(wake) = &self.notify_wake {
             wake.notify_one();
         }
     }
@@ -213,6 +221,8 @@ pub struct ServeOptions {
     search: web_search::SearchOptions,
     #[command(flatten)]
     github_ci: github_ci::GitHubOptions,
+    #[command(flatten)]
+    notifications: notifications::NotifyOptions,
 }
 
 pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
@@ -228,6 +238,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         inference,
         search,
         github_ci,
+        notifications,
     } = config;
     let db = Db::open(&home)?;
     let lock = std::fs::File::create(home.join("serve.lock"))?;
@@ -274,21 +285,28 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         home.display()
     );
     let schedules_wake = run_schedules.then(|| Arc::new(Notify::new()));
+    let notifier = notifications.open()?.map(Arc::new);
+    let notify_wake = notifier.as_ref().map(|_| Arc::new(Notify::new()));
     let server = Server {
         db,
         provider,
         models,
         schedules_wake,
+        notify_wake,
         profile,
         skills,
         mcp,
         web,
         search,
         github_ci: github_ci.open()?.map(Arc::new),
+        notifier,
         workers: Default::default(),
     };
     if let Some(wake) = &server.schedules_wake {
         tokio::spawn(run_schedules_loop(server.clone(), wake.clone()));
+    }
+    if let Some(wake) = &server.notify_wake {
+        tokio::spawn(run_notifications_loop(server.clone(), wake.clone()));
     }
     tokio::spawn(dispatch_queue(server.clone()));
     let app = Router::new()
@@ -306,6 +324,23 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/schedules/{name}/reviews", get(schedule_reviews))
         .route("/v1/inbox", get(inbox))
         .route("/v1/inbox/{id}/read", post(read_notice))
+        .route(
+            "/v1/notifications/destinations",
+            get(notification_destinations),
+        )
+        .route(
+            "/v1/notifications/subscriptions",
+            get(notification_subscriptions),
+        )
+        .route(
+            "/v1/notifications/subscriptions/{name}/state",
+            post(change_notification_subscription),
+        )
+        .route("/v1/notifications/deliveries", get(notification_deliveries))
+        .route(
+            "/v1/notifications/deliveries/{id}/retry",
+            post(retry_notification_delivery),
+        )
         .route("/v1/turns", post(start))
         .route("/v1/browser/{worker}/control", post(browser_control))
         .route("/v1/browser/{worker}/scroll", post(browser_scroll))
@@ -332,12 +367,28 @@ async fn run_schedules_loop(server: Server, wake: Arc<Notify>) {
         }
         if let Err(error) = server.db.review_due_schedules(crate::now()) {
             eprintln!("Scheduled goal review failed: {error}");
+        } else {
+            server.wake_notifications();
         }
         if let Err(error) = scheduled_check::dispatch(&server) {
             eprintln!("Could not dispatch a scheduled check: {error}");
         }
         if let Err(error) = scheduled_ci::dispatch(&server) {
             eprintln!("Could not dispatch a CI watch: {error}");
+        }
+    }
+}
+
+async fn run_notifications_loop(server: Server, wake: Arc<Notify>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(15));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = timer.tick() => {},
+            _ = wake.notified() => {},
+        }
+        if let Err(error) = notifications::dispatch(&server) {
+            eprintln!("Could not dispatch notification delivery: {error}");
         }
     }
 }
@@ -424,12 +475,86 @@ async fn read_notice(
         s.db.read_notice(&user.id, id, crate::now()).map_err(bad)?,
     ))
 }
+
+#[derive(Deserialize)]
+struct DeliveryCursor {
+    after: Option<u64>,
+    before: Option<u64>,
+    state: Option<String>,
+}
+
+async fn notification_destinations(
+    State(s): State<Server>,
+    h: HeaderMap,
+) -> Api<Json<Vec<notifications::DestinationSummary>>> {
+    auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.notifier
+            .as_ref()
+            .map_or_else(Vec::new, |notifier| notifier.summaries()),
+    ))
+}
+
+async fn notification_subscriptions(
+    State(s): State<Server>,
+    h: HeaderMap,
+) -> Api<Json<Vec<store::notifications::Subscription>>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.notification_subscriptions(&user.id).map_err(bad)?,
+    ))
+}
+
+async fn change_notification_subscription(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(name): Param<String>,
+    Json(change): Json<schedules::Change>,
+) -> Api<Json<store::notifications::Subscription>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let subscription =
+        s.db.change_notification_subscription(&user.id, &name, change, crate::now())
+            .map_err(bad)?;
+    s.wake_notifications();
+    Ok(Json(subscription))
+}
+
+async fn notification_deliveries(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Query(cursor): Query<DeliveryCursor>,
+) -> Api<Json<Vec<store::notifications::Delivery>>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.notification_deliveries(
+            &user.id,
+            cursor.after,
+            cursor.before,
+            cursor.state.as_deref(),
+        )
+        .map_err(bad)?,
+    ))
+}
+
+async fn retry_notification_delivery(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(id): Param<u64>,
+) -> Api<Json<store::notifications::Delivery>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    let delivery =
+        s.db.retry_notification_delivery(&user.id, id, crate::now())
+            .map_err(bad)?;
+    s.wake_notifications();
+    Ok(Json(delivery))
+}
 async fn session(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     auth(&s.db, &h, READ)?;
     Ok(Json(json!({
         "model": s.provider.as_ref().map(|p| &p.config.model),
         "schedules_enabled": s.schedules_wake.is_some(),
         "github_ci_enabled": s.github_ci.is_some(),
+        "notifications_enabled": s.notifier.is_some(),
         "provider": s.provider.as_ref().map(|p| p.config.kind),
         "inference_profile":s.provider.as_ref().and_then(|p|p.config.profile.as_deref()),
         "model_selection": true,
