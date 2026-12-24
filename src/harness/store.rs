@@ -1,4 +1,5 @@
 use super::*;
+pub mod attachments;
 mod children;
 mod forks;
 mod goals;

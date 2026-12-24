@@ -7,7 +7,7 @@ use std::{
 };
 
 pub const APPLICATION_ID: u32 = 0x4d454f57;
-pub const SCHEMA_VERSION: u32 = 19;
+pub const SCHEMA_VERSION: u32 = 20;
 const BACKUP_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 const MIGRATION_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -191,7 +191,8 @@ mod tests {
         {
             let conn = Connection::open(home.join("gateway.sqlite3"))?;
             conn.execute_batch(
-                "DROP TABLE notification_deliveries;
+                "DROP TABLE attachments;
+                 DROP TABLE notification_deliveries;
                  DROP TABLE notification_subscriptions;
                  PRAGMA user_version=18;",
             )?;

@@ -97,6 +97,7 @@ impl Worker {
 }
 #[derive(Clone)]
 pub struct Server {
+    pub home: PathBuf,
     pub db: Db,
     workers: Arc<Mutex<HashMap<String, Worker>>>,
     pub provider: Option<Arc<agent::Provider>>,
@@ -297,6 +298,7 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
     let notifier = notifications.open()?.map(Arc::new);
     let notify_wake = notifier.as_ref().map(|_| Arc::new(Notify::new()));
     let server = Server {
+        home,
         db,
         provider,
         models,
@@ -330,6 +332,11 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/threads/{thread}/events", get(events))
         .route("/v1/threads/{thread}/goals", get(goals))
         .route("/v1/threads/{thread}/export", get(export_thread))
+        .route("/v1/threads/{thread}/attachments", get(list_attachments))
+        .route(
+            "/v1/attachments/{id}",
+            get(read_attachment).delete(delete_attachment),
+        )
         .route("/v1/retention/prune", post(prune_history))
         .route("/v1/schedules", get(list_schedules).post(add_schedule))
         .route("/v1/schedules/{name}/state", post(change_schedule))
@@ -366,8 +373,12 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
         .route("/v1/control", get(control))
         .route("/v1/worker", get(worker))
         .layer(DefaultBodyLimit::max(65536))
+        .with_state(server.clone());
+    let uploads = Router::new()
+        .route("/v1/threads/{thread}/attachments", post(upload_attachment))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(server);
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.merge(uploads)).await?;
     Ok(())
 }
 
@@ -510,6 +521,51 @@ async fn prune_history(
     let user = auth(&s.db, &h, &["operator"])?;
     Ok(Json(
         s.db.prune_owner_history(&user.id, &request, crate::now())
+            .map_err(bad)?,
+    ))
+}
+
+async fn upload_attachment(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(thread): Param<String>,
+    Json(request): Json<store::attachments::UploadRequest>,
+) -> Api<Json<store::attachments::AttachmentMeta>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.save_attachment(&s.home, &user.id, &thread, &request, crate::now())
+            .map_err(bad)?,
+    ))
+}
+
+async fn list_attachments(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(thread): Param<String>,
+) -> Api<Json<Vec<store::attachments::AttachmentMeta>>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(s.db.list_attachments(&user.id, &thread).map_err(bad)?))
+}
+
+async fn read_attachment(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(id): Param<String>,
+) -> Api<Json<store::attachments::AttachmentBundle>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.read_attachment(&s.home, &user.id, &id).map_err(bad)?,
+    ))
+}
+
+async fn delete_attachment(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Param(id): Param<String>,
+) -> Api<Json<Value>> {
+    let user = auth(&s.db, &h, &["operator"])?;
+    Ok(Json(
+        s.db.delete_attachment(&s.home, &user.id, &id)
             .map_err(bad)?,
     ))
 }

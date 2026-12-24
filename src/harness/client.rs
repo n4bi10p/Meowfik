@@ -132,6 +132,11 @@ pub enum Action {
         #[command(subcommand)]
         action: SensorAction,
     },
+    /// Manage bounded, owner-scoped thread attachments.
+    Attachments {
+        #[command(subcommand)]
+        action: AttachmentAction,
+    },
     /// Check the worker journal for edits from an interrupted run.
     Reconcile {
         run: String,
@@ -262,6 +267,30 @@ pub enum NotifyAction {
     },
     Retry {
         id: u64,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum AttachmentAction {
+    Upload {
+        #[arg(long, default_value = "main")]
+        thread: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value = "application/octet-stream")]
+        media_type: String,
+    },
+    List {
+        #[arg(long, default_value = "main")]
+        thread: String,
+    },
+    Get {
+        id: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Delete {
+        id: String,
     },
 }
 
@@ -518,6 +547,21 @@ impl Client {
             self.http.get(url)
         };
         let response = req
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("gateway unavailable")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("gateway {status} · {}", clean(&response.text().await?))
+        }
+        Ok(response.json().await?)
+    }
+    pub(super) async fn delete_request(&self, path: &str) -> Result<Value> {
+        let url = self.url.join(&format!("/v1/{path}"))?;
+        let response = self
+            .http
+            .delete(url)
             .bearer_auth(&self.token)
             .send()
             .await
@@ -921,6 +965,79 @@ pub async fn run(action: Action) -> Result<()> {
             SensorAction::Read { name } => {
                 ensure!(valid(&name), "invalid sensor name");
                 client()?.request(&format!("sensors/{name}"), None).await?
+            }
+        },
+        Action::Attachments { action } => match action {
+            AttachmentAction::Upload {
+                thread,
+                file,
+                media_type,
+            } => {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                ensure!(valid(&thread), "invalid thread");
+                let meta = file.symlink_metadata().context("attachment file missing")?;
+                ensure!(
+                    meta.is_file()
+                        && meta.len() > 0
+                        && meta.len() <= store::attachments::MAX_ATTACHMENT_BYTES as u64,
+                    "attachment file must be a regular file up to 1 MiB"
+                );
+                let name = file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("attachment requires a valid UTF-8 file name")?
+                    .to_owned();
+                let bytes = std::fs::read(&file)?;
+                client()?
+                    .request(
+                        &format!("threads/{thread}/attachments"),
+                        Some(serde_json::to_value(store::attachments::UploadRequest {
+                            name,
+                            media_type,
+                            content_base64: STANDARD.encode(bytes),
+                        })?),
+                    )
+                    .await?
+            }
+            AttachmentAction::List { thread } => {
+                ensure!(valid(&thread), "invalid thread");
+                client()?
+                    .request(&format!("threads/{thread}/attachments"), None)
+                    .await?
+            }
+            AttachmentAction::Get { id, out } => {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                ensure!(valid(&id), "invalid attachment id");
+                let data = client()?
+                    .request(&format!("attachments/{id}"), None)
+                    .await?;
+                let bundle: store::attachments::AttachmentBundle = serde_json::from_value(data)?;
+                let bytes = STANDARD.decode(&bundle.content_base64)?;
+                let directory = out
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let parent = directory.canonicalize()?;
+                let name = out
+                    .file_name()
+                    .context("attachment output requires a file name")?;
+                let destination = parent.join(name);
+                ensure!(
+                    !destination.exists(),
+                    "attachment destination already exists"
+                );
+                let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
+                std::io::Write::write_all(temp.as_file_mut(), &bytes)?;
+                temp.as_file().sync_all()?;
+                temp.persist_noclobber(&destination)?;
+                std::fs::File::open(&parent)?.sync_all()?;
+                json!({"saved": destination, "id": bundle.meta.id, "sha256": bundle.meta.sha256})
+            }
+            AttachmentAction::Delete { id } => {
+                ensure!(valid(&id), "invalid attachment id");
+                client()?
+                    .delete_request(&format!("attachments/{id}"))
+                    .await?
             }
         },
         Action::Fork {

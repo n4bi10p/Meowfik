@@ -2696,6 +2696,109 @@ fn gateway_sensors_work_without_worker_hide_paths_and_require_approval_in_chat()
 }
 
 #[test]
+fn attachments_support_large_upload_verify_sha256_and_isolate_owners() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().unwrap();
+    let home = state.path().join("gateway");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home, &url);
+    let _gateway = launch(cli().args(["serve", "--port", &port, "--provider", "offline"]));
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+
+    // Payload > 64 KiB proves the upload route's scoped 2 MiB body limit works.
+    let src = state.path().join("payload.bin");
+    let payload: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src, &payload).unwrap();
+
+    let uploaded = output(
+        cli()
+            .args([
+                "attachments",
+                "upload",
+                "--thread",
+                "files",
+                "--media-type",
+                "application/octet-stream",
+                "--file",
+            ])
+            .arg(&src),
+    );
+    let id = uploaded["id"].as_str().unwrap().to_owned();
+    assert_eq!(uploaded["size_bytes"], payload.len() as u64);
+
+    let list = output(cli().args(["attachments", "list", "--thread", "files"]));
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    let out_file = state.path().join("copy.bin");
+    output(
+        cli()
+            .args(["attachments", "get", &id, "--out"])
+            .arg(&out_file),
+    );
+    assert_eq!(std::fs::read(&out_file).unwrap(), payload);
+    assert_eq!(
+        std::fs::metadata(&out_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // Refuses to overwrite existing destination.
+    assert!(
+        !cli()
+            .args(["attachments", "get", &id, "--out"])
+            .arg(&out_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Peer operator and viewer cannot list, read, or delete.
+    let peer_token = state.path().join("peer.token");
+    output(
+        cli()
+            .args(["pair", "--role", "operator", "--out"])
+            .arg(&peer_token),
+    );
+    let peer = || {
+        let mut c = cli();
+        c.env("MEOWFIK_TOKEN_FILE", &peer_token);
+        c
+    };
+    assert_eq!(
+        output(peer().args(["attachments", "list", "--thread", "files"])),
+        json!([])
+    );
+    assert!(
+        !peer()
+            .args(["attachments", "get", &id, "--out"])
+            .arg(state.path().join("peer.bin"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !peer()
+            .args(["attachments", "delete", &id])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    output(cli().args(["attachments", "delete", &id]));
+    assert_eq!(
+        output(cli().args(["attachments", "list", "--thread", "files"])),
+        json!([])
+    );
+}
+
+#[test]
 fn named_checks_select_exact_recipes_for_terminal_and_scheduled_runs() {
     let state = tempfile::Builder::new()
         .prefix("meowfik-named-checks-")

@@ -339,6 +339,19 @@ meowfik chat --thread board '/sensor cpu_temp'
 
 `GET /v1/sensors` lists sensor metadata for operators and viewers; `GET /v1/sensors/{name}` reads a value for operators only. In the TUI, use `/sensors` to list configured sensors and `/sensor NAME` to request an approval-gated read.
 
+### Attach bounded files to a thread
+
+Operators can upload owner-scoped attachments up to 1 MiB per file (64 per operator device) under `attachments/` inside the gateway state directory. Files are stored privately (`0600`), verified with SHA-256 on download, isolated from viewers and peer operators, and checked against available disk headroom before writing. Attachment blobs are kept outside the SQLite snapshot.
+
+```sh
+meowfik attachments upload --thread main --file ./diagram.png --media-type image/png
+meowfik attachments list --thread main
+meowfik attachments get ATTACHMENT_ID --out ./copy.png
+meowfik attachments delete ATTACHMENT_ID
+```
+
+The upload route allows up to 2 MiB JSON bodies; every other gateway route keeps the 64 KiB body limit. In the TUI, use `/attachments` to list attachments in the active thread.
+
 ## Model, profile and skills
 
 Start the gateway with a built-in provider and enter its API key when prompted. For unattended use, supply the provider's key environment variable or use `--api-key-file` with a 0600 file. Bare `serve` still starts offline when no provider is configured.

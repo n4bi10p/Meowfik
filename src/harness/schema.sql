@@ -98,4 +98,9 @@ CREATE TABLE IF NOT EXISTS notification_deliveries (
  attempts INTEGER NOT NULL DEFAULT 0, output TEXT, created_at INTEGER NOT NULL,
  updated_at INTEGER NOT NULL, UNIQUE(owner,subscription,notice_id));
 CREATE INDEX IF NOT EXISTS deliveries_by_owner ON notification_deliveries(owner,id);
-PRAGMA user_version=19;
+CREATE TABLE IF NOT EXISTS attachments (
+ id TEXT PRIMARY KEY, owner TEXT NOT NULL, thread TEXT NOT NULL,
+ name TEXT NOT NULL, media_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+ sha256 TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS attachments_by_thread ON attachments(owner,thread,created_at);
+PRAGMA user_version=20;

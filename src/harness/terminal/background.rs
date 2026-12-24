@@ -7,6 +7,7 @@ pub(super) enum Command {
     Inbox(InboxAction),
     Notify(NotifyAction),
     Sensors,
+    Attachments(String),
 }
 
 pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
@@ -31,6 +32,7 @@ pub(super) fn parse(text: &str, thread: &str) -> Option<Result<Command>> {
             Some(notify(&args).map(Command::Notify))
         }
         "/sensors" => Some(Ok(Command::Sensors)),
+        "/attachments" => Some(Ok(Command::Attachments(thread.into()))),
         _ => None,
     }
 }
@@ -276,6 +278,25 @@ impl Command {
                                 .as_deref()
                                 .map_or_else(String::new, |u| format!(" ({u})")),
                             s.min_interval_secs
+                        )
+                    }),
+                ))
+            }
+            Self::Attachments(thread) => {
+                let result = client
+                    .request(&format!("threads/{thread}/attachments"), None)
+                    .await?;
+                let items: Vec<store::attachments::AttachmentMeta> =
+                    serde_json::from_value(result)?;
+                Ok(render(
+                    "Thread attachments",
+                    items.iter().map(|a| {
+                        format!(
+                            "{} · {} · {} bytes · {}",
+                            a.id,
+                            clean(&a.name),
+                            a.size_bytes,
+                            clean(&a.media_type)
                         )
                     }),
                 ))

@@ -23,6 +23,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/sensors", "List gateway-hosted read-only sensors"),
     ("/sensor", "Request an approved read of a gateway sensor"),
+    (
+        "/attachments",
+        "List bounded attachments owned in this thread",
+    ),
     ("/goal", "Add, revise, complete or archive a goal"),
     ("/remember", "Save a fact in this thread"),
     ("/recall", "Search facts and workspace preferences"),
@@ -110,6 +114,7 @@ impl Editor {
                 "/notify subscribe NAME DEST [SCHEDULE] | destinations | list | pause | resume | cancel | deliveries [STATE] | retry ID"
             }
             "/sensor" => "/sensor NAME",
+            "/attachments" => "/attachments",
             "/fork" => "/fork <new thread> [completed source run ID]",
             "/patch" => r#"/patch [{"path":"file","old":"before","new":"after"}, ...]"#,
             "/undo" => "/undo <operation ID from the file receipt>",
