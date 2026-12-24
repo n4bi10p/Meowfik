@@ -8,7 +8,7 @@ pub use navigation::{Open, open_page};
 pub use scroll::{Direction, ScrollReply, ScrollRequest};
 pub use session::{
     Control, ControlCommand, LiveSession, SessionCommand, State, advisor_snapshot, click_page,
-    control, follow_link, open_session, scroll,
+    control, fill_search, follow_link, open_session, scroll,
 };
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, process::Stdio, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,21 +47,10 @@ pub struct Click {
 
 impl Click {
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.snapshot.len() == 64 && self.snapshot.bytes().all(|b| b.is_ascii_hexdigit()),
-            "use the current preview snapshot ID"
-        );
-        for label in [&self.button, &self.heading].into_iter().chain(&self.row) {
-            ensure!(
-                !label.trim().is_empty()
-                    && label.len() <= 256
-                    && label.trim() == label
-                    && !label.chars().any(char::is_control)
-                    && clean(label) == *label,
-                "browser click labels must be nonempty, at most 256 bytes and on one line"
-            );
-        }
-        Ok(())
+        validate_labels(
+            &self.snapshot,
+            [&self.button, &self.heading].into_iter().chain(&self.row),
+        )
     }
 
     fn check_worker(&self, worker: &gateway::Worker) -> Result<()> {
@@ -80,6 +69,46 @@ impl Click {
         }
         target
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchFill {
+    snapshot: String,
+    field: String,
+    value: String,
+    heading: String,
+}
+
+impl SearchFill {
+    fn validate(&self) -> Result<()> {
+        validate_labels(&self.snapshot, [&self.field, &self.heading])?;
+        ensure!(
+            self.value.len() <= 512
+                && !self.value.chars().any(char::is_control)
+                && clean(&self.value) == self.value,
+            "search text must be a single public query of at most 512 bytes"
+        );
+        Ok(())
+    }
+}
+
+fn validate_labels<'a>(snapshot: &str, labels: impl IntoIterator<Item = &'a String>) -> Result<()> {
+    ensure!(
+        snapshot.len() == 64 && snapshot.bytes().all(|b| b.is_ascii_hexdigit()),
+        "use the current browser snapshot ID"
+    );
+    for label in labels {
+        ensure!(
+            !label.is_empty()
+                && label.len() <= 256
+                && label.trim() == label
+                && !label.chars().any(char::is_control)
+                && clean(label) == *label,
+            "browser labels must be nonempty, at most 256 bytes and on one line"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -442,9 +442,9 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             "/browser" => {
                 let worker =
                     worker.context("select a worker with retained browser sessions enabled")?;
-                let (action, tail) = arg.split_once(' ').context(
-                    "use /browser open URL, /browser click JSON or /browser follow JSON",
-                )?;
+                let (action, tail) = arg
+                    .split_once(' ')
+                    .context("use /browser open URL, click JSON, fill JSON or follow JSON")?;
                 return match action {
                     "open" => {
                         browser::open_session(
@@ -465,8 +465,12 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                         browser::follow_link(db, id, worker, serde_json::from_str(tail)?, false)
                             .await
                     }
+                    "fill" => {
+                        browser::fill_search(db, id, worker, serde_json::from_str(tail)?, false)
+                            .await
+                    }
                     _ => bail!(
-                        "use /browser open URL, /browser click JSON, /browser follow JSON, or browser controls in the terminal"
+                        "use /browser open URL, click JSON, fill JSON, follow JSON or terminal browser controls"
                     ),
                 };
             }
@@ -638,6 +642,15 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
                     "required":["snapshot","link","url"],"additionalProperties":false,"properties":{
                         "snapshot":{"type":"string"},"link":{"type":"string"},"url":{"type":"string"}}}}}}}));
     }
+    if !child && worker.is_some_and(|w| w.browser_search_fill) {
+        definitions.push(json!({"type":"function","function":{"name":"browser_search_fill",
+            "description":"Request approval to enter a public query in one named native search field on the retained page. Supply a newly visible result heading to verify. The query is recorded in the thread.",
+            "parameters":{"type":"object","required":["session","epoch","action"],"additionalProperties":false,"properties":{
+                "session":{"type":"string"},"epoch":{"type":"integer"},"action":{"type":"object",
+                "required":["snapshot","field","value","heading"],"additionalProperties":false,"properties":{
+                    "snapshot":{"type":"string"},"field":{"type":"string","maxLength":256},
+                    "value":{"type":"string","maxLength":512},"heading":{"type":"string","maxLength":256}}}}}}}));
+    }
     let definitions =
         (!definitions.is_empty() && provider.config.tools_enabled).then(|| json!(definitions));
     let schemas = serde_json::to_vec(&definitions)?.len();
@@ -727,6 +740,15 @@ pub async fn run(s: &Server, id: &str, cmd: &Turn, worker: Option<&Worker>) -> R
             .await?
         } else if reply.name == "browser_click" {
             browser::click_page(
+                db,
+                id,
+                worker.context("select the retained browser worker")?,
+                serde_json::from_value(args)?,
+                true,
+            )
+            .await?
+        } else if reply.name == "browser_search_fill" {
+            browser::fill_search(
                 db,
                 id,
                 worker.context("select the retained browser worker")?,

@@ -432,6 +432,14 @@ For repeated button names, set the optional `action.row` to an exact visible cel
 /browser click {"session":"SESSION_ID","epoch":2,"action":{"snapshot":"SNAPSHOT_ID","row":"ARM64","button":"Download","heading":"ARM64 downloads"}}
 ```
 
+Use `/browser fill` to filter a page that updates as a native search field changes. Take control first and use the current epoch and snapshot. The approval displays the page, exact accessible field name, public query and expected result heading. The query is saved in the thread. Success requires the requested field value and a newly visible heading. The worker delivers one input event. A form submission or document navigation requires a separate action.
+
+```text
+/browser fill {"session":"SESSION_ID","epoch":2,"action":{"snapshot":"SNAPSHOT_ID","field":"Filter builds","value":"ARM64","heading":"ARM64 results"}}
+```
+
+Run the same command through `meowfik chat --thread main --worker WORKER_ID` from the CLI. The model can propose the same reviewed action on an updated worker when it holds browser control.
+
 To follow a visible link on the same origin, use its exact accessible name and absolute destination from the snapshot. Review the source and destination before approving. A successful navigation returns the new URL, epoch and snapshot for the next action. The same command works in `meowfik chat --thread main --worker WORKER_ID`.
 
 ```text

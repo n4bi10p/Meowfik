@@ -176,6 +176,8 @@ enum PageInput {
     Scroll { before: u32, direction: Direction },
     Click { action: Click },
     CheckClick { action: Click },
+    CheckSearch { action: SearchFill },
+    FillSearch { action: SearchFill },
     CheckLink { action: Link },
     FollowLink { action: Link },
 }
@@ -218,6 +220,20 @@ impl Page {
 
     pub async fn check_click(&self, action: Click) -> Result<PageObservation> {
         self.command(PageInput::CheckClick { action }).await
+    }
+
+    pub async fn check_search(&self, action: SearchFill) -> Result<PageObservation> {
+        self.command(PageInput::CheckSearch { action }).await
+    }
+
+    pub async fn fill_search(&self, action: SearchFill) -> Result<PageObservation> {
+        match self.command(PageInput::FillSearch { action }).await {
+            Ok(observation) => Ok(observation),
+            Err(error) => {
+                self.task.abort();
+                Err(error.context("search input outcome unknown; reopen the retained page"))
+            }
+        }
     }
 
     pub async fn check_link(&self, action: Link) -> Result<PageObservation> {
@@ -798,6 +814,167 @@ mod tests {
             site.validate(&request("https://example.org/page", "document", "GET"))
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Node, Chromium, Playwright and a cgroup v2 systemd user manager"]
+    async fn retained_search_fills_only_the_reviewed_public_search_field() -> Result<()> {
+        use axum::{
+            Router,
+            response::Html,
+            routing::{any, get},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let requests = submissions.clone();
+        let fixture = Router::new()
+            .route(
+                "/builds",
+                get(|| async {
+                    Html(
+                        r#"
+<html lang="en"><body>
+<h1>Release builds</h1>
+<form method="post" action="/submit">
+  <label>Filter builds <input type="search" maxlength="16"></label>
+  <button>Submit</button>
+</form>
+<input aria-label="Secret" role="searchbox" type="password">
+<label>Code <input type="search" autocomplete="one-time-code"></label>
+<label>Duplicate <input type="search"></label><label>Duplicate <input type="search"></label>
+<h2 id="status">Ready</h2>
+<script>
+let inputs = 0
+document.querySelector('form input').addEventListener('input', event => {
+  document.getElementById('status').textContent = event.target.value + ' results ' + ++inputs
+  fetch('/submit', {method:'POST'}).catch(() => {})
+})
+</script>
+</body></html>"#,
+                    )
+                }),
+            )
+            .route(
+                "/submit",
+                any(move || {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    async { Html("Unexpected submission") }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = reqwest::Url::parse(&format!("http://{}/builds", listener.local_addr()?))?;
+        let service = tokio::spawn(async move { axum::serve(listener, fixture).await });
+        let browser = Browser {
+            html: None,
+            origins: web_fetch::Web::from_origins(vec!["https://example.org".into()])?,
+            node: std::env::var("MEOWFIK_TEST_NODE")?.into(),
+            playwright_core: std::env::var("MEOWFIK_TEST_PLAYWRIGHT_CORE")?.into(),
+            chromium: std::env::var("MEOWFIK_TEST_CHROMIUM")?.into(),
+        };
+        let (page, initial) = browser
+            .start_page(Site::new(url.clone(), http()?), true)
+            .await?;
+        let snapshot = initial.snapshot.clone();
+        let (mut session, _) = LiveSession::attach(page, initial, url.as_str(), "release-search")?;
+        let command = |method: &str, field: &str, value: &str, epoch: u32, agent: bool| {
+            serde_json::from_value::<SessionCommand>(json!({
+                "method":method,"epoch":epoch,"agent":agent,"action":{
+                    "snapshot":snapshot,"field":field,"value":value,"heading":"ARM64 results 1"}
+            }))
+        };
+        for field in ["Secret", "Code", "Duplicate"] {
+            assert!(
+                session
+                    .command(
+                        "operator",
+                        "check-sensitive",
+                        command("check_search", field, "ARM64", 1, true)?
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            session
+                .command(
+                    "operator",
+                    "too-long",
+                    command(
+                        "check_search",
+                        "Filter builds",
+                        "ARM64 much too long",
+                        1,
+                        true
+                    )?
+                )
+                .await
+                .is_err()
+        );
+        let before = session
+            .command(
+                "operator",
+                "propose",
+                command("check_search", "Filter builds", "ARM64", 1, true)?,
+            )
+            .await?;
+        assert!(!before.contains("ARM64 results 1"));
+        session
+            .command(
+                "operator",
+                "take",
+                SessionCommand::Control {
+                    action: ControlCommand::Take,
+                },
+            )
+            .await?;
+        assert!(
+            session
+                .command(
+                    "operator",
+                    "stale",
+                    command("fill_search", "Filter builds", "ARM64", 1, true)?
+                )
+                .await
+                .is_err()
+        );
+        let fill = command("fill_search", "Filter builds", "ARM64", 2, false)?;
+        assert!(
+            session
+                .command("other", "other-device", fill.clone())
+                .await
+                .is_err()
+        );
+        let changed = session
+            .command("operator", "approved-fill", fill.clone())
+            .await?;
+        let changed = serde_json::from_str::<Value>(&changed)?;
+        assert_eq!(changed["observation"]["outcome"], "verified");
+        assert_ne!(changed["observation"]["snapshot"], snapshot);
+        assert!(
+            changed["observation"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ARM64 results 1")
+        );
+        assert!(
+            session
+                .command("operator", "approved-fill", fill.clone())
+                .await
+                .is_err()
+        );
+        let stale = session.command("operator", "stale-snapshot", fill).await?;
+        let stale = serde_json::from_str::<Value>(&stale)?;
+        assert_eq!(stale["observation"]["outcome"], "stale");
+        assert!(
+            stale["observation"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ARM64 results 1")
+        );
+        assert_eq!(submissions.load(Ordering::SeqCst), 0);
+        service.abort();
         Ok(())
     }
 

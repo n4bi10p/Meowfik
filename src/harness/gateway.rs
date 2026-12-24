@@ -36,6 +36,7 @@ pub struct Worker {
     pub browser_frames: bool,
     pub browser_scroll: bool,
     pub browser_row_click: bool,
+    pub browser_search_fill: bool,
     pub worktrees: bool,
     pub worktree_merge: bool,
     pub delegation_parent: bool,
@@ -501,7 +502,7 @@ async fn workers(State(s): State<Server>, h: HeaderMap) -> Api<Json<Value>> {
     Ok(Json(Value::Array(
         workers
             .values()
-            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"browser_scroll":w.browser_scroll,"browser_row_click":w.browser_row_click,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
+            .map(|w| json!({"device":w.device,"edits":w.edits,"git":w.git,"check":w.check,"checkpoints":w.checkpoints,"project_instructions":w.project_instructions,"search":w.search,"preview":w.preview,"preview_click":w.preview_click,"public_browser":w.public_browser,"browser_sessions":w.browser_sessions,"browser_links":w.browser_links,"browser_frames":w.browser_frames,"browser_scroll":w.browser_scroll,"browser_row_click":w.browser_row_click,"browser_search_fill":w.browser_search_fill,"worktrees":w.worktrees,"linked_worktree":w.linked_checkout().is_some(),"workspace":w.workspace}))
             .collect(),
     )))
 }
@@ -875,6 +876,8 @@ struct Grant {
     #[serde(default)]
     browser_row_click: bool,
     #[serde(default)]
+    browser_search_fill: bool,
+    #[serde(default)]
     worktrees: bool,
     #[serde(default)]
     worktree_merge: bool,
@@ -932,6 +935,9 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                 browser_row_click: grant.browser_row_click
                     && ((grant.preview && grant.preview_click)
                         || (grant.public_browser && grant.browser_sessions)),
+                browser_search_fill: grant.public_browser
+                    && grant.browser_sessions
+                    && grant.browser_search_fill,
                 worktrees: grant.worktrees,
                 worktree_merge: grant.worktrees && grant.worktree_merge,
                 delegation_parent: grant.worktrees && grant.delegation_parent,
@@ -978,7 +984,7 @@ async fn work(mut socket: WebSocket, s: Server, user: Auth, grant: Grant) {
                     id:job.id,
                     reply,
                     cancellable:matches!(job.op,Op::CheckRun{..}|Op::Preview|Op::PreviewClick{..}|Op::Navigate{..}|Op::BrowserOpen{..}|Op::BrowserSession{..})
-                        && !matches!(job.op, Op::BrowserSession {command:browser::SessionCommand::FollowLink{..}|browser::SessionCommand::Scroll{..},..}),
+                        && !matches!(job.op, Op::BrowserSession {command:browser::SessionCommand::FollowLink{..}|browser::SessionCommand::Scroll{..}|browser::SessionCommand::FillSearch{..},..}),
                 });
             },
             msg = socket.recv() => {

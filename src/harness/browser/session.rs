@@ -54,6 +54,14 @@ pub struct LinkInput {
     action: Link,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchInput {
+    session: String,
+    epoch: u32,
+    action: SearchFill,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionCommand {
@@ -69,6 +77,16 @@ pub enum SessionCommand {
     Click {
         epoch: u32,
         action: Click,
+        agent: bool,
+    },
+    CheckSearch {
+        epoch: u32,
+        action: SearchFill,
+        agent: bool,
+    },
+    FillSearch {
+        epoch: u32,
+        action: SearchFill,
         agent: bool,
     },
     CheckLink {
@@ -409,6 +427,43 @@ impl LiveSession {
                 self.anchor = None;
                 self.page.observe(Some(action)).await?
             }
+            SessionCommand::CheckSearch {
+                epoch,
+                action,
+                agent,
+            } => {
+                self.check_controller(device, epoch, agent)?;
+                action.validate()?;
+                let snapshot = action.snapshot.clone();
+                let observation = self.page.check_search(action).await?;
+                ensure!(
+                    observation.snapshot == snapshot && observation.outcome != Outcome::Stale,
+                    "browser page changed; review a fresh snapshot"
+                );
+                ensure!(
+                    observation.outcome != Outcome::AlreadyVisible,
+                    "expected search results were already visible before input"
+                );
+                ensure!(
+                    observation.outcome == Outcome::Snapshot,
+                    "use a unique editable public search field and a new value"
+                );
+                observation
+            }
+            SessionCommand::FillSearch {
+                epoch,
+                action,
+                agent,
+            } => {
+                self.check_controller(device, epoch, agent)?;
+                action.validate()?;
+                ensure!(
+                    self.attempted.len() < 64 && self.attempted.insert(operation.into()),
+                    "browser input already dispatched or page input limit reached"
+                );
+                self.anchor = None;
+                self.page.fill_search(action).await?
+            }
             SessionCommand::CheckLink {
                 epoch,
                 action,
@@ -645,6 +700,102 @@ pub async fn click_page(
         Outcome::Unmet => bail!("click delivered; the expected browser heading was not verified"),
         Outcome::Unknown => bail!("browser click outcome unknown; inspect the retained page"),
         Outcome::Snapshot => bail!("browser returned an observation without an input outcome"),
+    }
+}
+
+pub async fn fill_search(
+    db: &Db,
+    run: &str,
+    worker: &gateway::Worker,
+    input: SearchInput,
+    agent: bool,
+) -> Result<String> {
+    ensure!(
+        worker.browser_search_fill,
+        "reviewed search entry is unavailable on the selected worker"
+    );
+    input.action.validate()?;
+    let (device, thread) = db.browser_actor(run)?;
+    let check = SessionCommand::CheckSearch {
+        epoch: input.epoch,
+        action: input.action.clone(),
+        agent,
+    };
+    let raw = worker
+        .call(session_op(&thread, &device, &input.session, check)?)
+        .await?;
+    let before: State = serde_json::from_str(&raw)?;
+    let controller = if agent { "agent" } else { "operator" };
+    ensure!(
+        before.session == input.session
+            && before.epoch == input.epoch
+            && before.controller == controller
+            && before.observation.snapshot == input.action.snapshot
+            && before.observation.outcome == Outcome::Snapshot,
+        "browser search preflight did not match the proposed action"
+    );
+    let source = web_fetch::parse(&before.source)?;
+    let review = format!(
+        "Set public search field {:?} on {source} to {:?}.\nDeliver one input event. The page may load same-origin results.\nVerify a newly visible heading {:?}.\nBrowser {} · epoch {}\nSnapshot {}",
+        input.action.field,
+        input.action.value,
+        input.action.heading,
+        input.session,
+        input.epoch,
+        input.action.snapshot,
+    );
+    db.request(
+        run,
+        json!({"worker":worker.device,"path":source.as_str(),"diff":review,
+        "browser_session":input.session,"browser_epoch":input.epoch,"browser_agent":agent}),
+    )?;
+    let operation = loop {
+        if let Some(operation) = db.claim(run, store::Claim::External)? {
+            break operation;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let command = SessionCommand::FillSearch {
+        epoch: input.epoch,
+        action: input.action,
+        agent,
+    };
+    let raw = worker
+        .call_named(
+            operation.clone(),
+            session_op(&thread, &device, &input.session, command)?,
+        )
+        .await?;
+    let state: State = serde_json::from_str(&raw)?;
+    ensure!(
+        state.session == input.session
+            && state.epoch == input.epoch
+            && state.source == before.source
+            && state.controller == controller
+            && state.observation.outcome != Outcome::Snapshot
+            && (state.observation.outcome != Outcome::Verified
+                || state.observation.snapshot != before.observation.snapshot),
+        "browser search result did not match the reviewed interaction"
+    );
+    db.applied(run, json!({"operation":operation,"tool":"browser_search_fill","session":input.session,
+        "worker":worker.device,"outcome":state.observation.outcome,"source":state.source,"result_sha256":hash(&raw)}))?;
+    match state.observation.outcome {
+        Outcome::Verified => Ok(format!(
+            "Search input and results verified\n{}",
+            state.display()
+        )),
+        Outcome::Stale => bail!("browser page changed before input; inspect a fresh snapshot"),
+        Outcome::AlreadyVisible => {
+            bail!("expected search results were already visible before input")
+        }
+        Outcome::NotActionable => {
+            bail!("the search field is missing, unchanged, ambiguous or unavailable")
+        }
+        Outcome::Unmet => bail!(
+            "search input was delivered; the field value and result heading could not both be verified"
+        ),
+        Outcome::Unknown => bail!("search input outcome unknown; inspect the retained page"),
+        Outcome::Snapshot => unreachable!("checked above"),
     }
 }
 

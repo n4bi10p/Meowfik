@@ -2917,10 +2917,22 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     let snapshot = "a".repeat(64);
     let request = |epoch| json!({"session":session,"epoch":epoch,"action":{"snapshot":snapshot,"button":"Show Linux","heading":"Linux downloads"}});
     let model_input = request(1).to_string();
+    let search_input = json!({"session":session,"epoch":4,"action":{
+        "snapshot":"c".repeat(64),"field":"Filter builds","value":"aarch64","heading":"aarch64 results"
+    }});
+    let search_arguments = search_input.to_string();
     let fake = Router::new().route("/model", post(move |Json(body): Json<Value>| {
         let model_input = model_input.clone();
+        let search_arguments = search_arguments.clone();
         async move {
             let tools = body["tools"].as_array().unwrap();
+            if tools.iter().any(|t| t["function"]["name"] == "browser_search_fill") {
+                if let Some(tool) = body["messages"].as_array().unwrap().last().filter(|m| m["role"] == "tool") {
+                    assert!(tool["content"].as_str().unwrap().contains("Search input and results verified"));
+                    return format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":{"content":"Verified aarch64 results"},"finish_reason":"stop"}]}));
+                }
+                return format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"fixture-fill","function":{"name":"browser_search_fill","arguments":search_arguments}}]},"finish_reason":"tool_calls"}]}));
+            }
             let click = tools.iter().find(|t| t["function"]["name"] == "browser_click").unwrap();
             assert!(click["function"]["parameters"]["properties"]["action"]["properties"].get("row").is_none());
             assert!(tools.iter().any(|t| t["function"]["name"] == "browser_follow_link"));
@@ -2963,16 +2975,16 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
             .arg(&operator_token),
     );
     let bearer = std::fs::read_to_string(token).unwrap();
-    let connect = |row_click| {
+    let connect = |updated| {
         let bearer = &bearer;
-        let row_capability = if row_click {
-            "&browser_row_click=true"
+        let capabilities = if updated {
+            "&browser_row_click=true&browser_search_fill=true"
         } else {
             ""
         };
         async move {
             let mut request = format!(
-                "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true&browser_scroll=true{row_capability}"
+                "ws://127.0.0.1:{port}/v1/worker?edits=false&public_browser=true&browser_sessions=true&browser_links=true&browser_frames=true&browser_scroll=true{capabilities}"
             )
             .into_client_request()
             .unwrap();
@@ -3188,6 +3200,11 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
             "chat", "--thread", "work", "--worker", &worker, "--id", id, "--detach", input,
         ]))
     };
+    let mut fill = json!({"session":session,"epoch":2,"action":{
+        "snapshot":snapshot,"field":"Filter builds","value":"ARM64","heading":"ARM64 results"
+    }});
+    let unavailable = submit("unsupported-fill", &format!("/browser fill {fill}"));
+    finished(unavailable["run"].as_str().unwrap(), "failed");
     let mut scoped = request(2);
     scoped["action"]["row"] = json!("ARM64");
     let unsupported = submit("unsupported-row", &format!("/browser click {scoped}"));
@@ -3378,6 +3395,89 @@ async fn browser_reviews_input_hands_off_control_and_never_replays_a_lost_click(
     assert_eq!(action["id"], approved);
     assert_eq!(action["op"]["command"]["action"], scoped["action"]);
     reply(&mut wire, &action, updated_report("verified")).await;
+    finished(run, "completed");
+
+    fill["epoch"] = json!(3);
+    fill["action"]["snapshot"] = json!(snapshot_2);
+    let fill_command = format!("/browser fill {fill}");
+    let fill_run = submit("search-fill", &fill_command);
+    let run = fill_run["run"].as_str().unwrap();
+    let check = receive(&mut wire).await;
+    assert_eq!(check["op"]["command"]["method"], "check_search");
+    assert_eq!(check["op"]["command"]["agent"], false);
+    assert_eq!(check["op"]["device"], operator["device"]);
+    assert_eq!(check["op"]["command"]["action"], fill["action"]);
+    reply(&mut wire, &check, updated_report("snapshot")).await;
+    let approved = approval(run);
+    let events = output(cli().args(["log", "work"]));
+    let diff = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["data"]["id"] == approved)
+        .unwrap()["data"]["diff"]
+        .as_str()
+        .unwrap();
+    for expected in ["Filter builds", "ARM64", destination, "ARM64 results"] {
+        assert!(diff.contains(expected), "{diff}");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), receive(&mut wire))
+            .await
+            .is_err()
+    );
+    output(cli().args(["approve", &approved]));
+    let action = receive(&mut wire).await;
+    assert_eq!(action["id"], approved);
+    assert_eq!(action["op"]["command"]["method"], "fill_search");
+    assert_eq!(action["op"]["command"]["action"], fill["action"]);
+    assert!(
+        !cli()
+            .args(["cancel", run])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut filled: Value = serde_json::from_str(&updated_report("verified")).unwrap();
+    filled["observation"]["snapshot"] = json!("c".repeat(64));
+    filled["observation"]["text"] = json!("ARM64 results");
+    reply(&mut wire, &action, filled.to_string()).await;
+    finished(run, "completed");
+    assert_eq!(submit("search-fill", &fill_command)["run"], run);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), receive(&mut wire))
+            .await
+            .is_err()
+    );
+
+    let mut handback = cli();
+    handback.env("MEOWFIK_TOKEN_FILE", &operator_token).args([
+        "browser", "handback", session, "--thread", "work", "--worker", &worker,
+    ]);
+    let handback = tokio::task::spawn_blocking(move || output(&mut handback));
+    let control = receive(&mut wire).await;
+    assert_eq!(control["op"]["command"]["action"], "handback");
+    filled["controller"] = json!("agent");
+    filled["epoch"] = json!(4);
+    filled["observation"]["outcome"] = json!("snapshot");
+    reply(&mut wire, &control, filled.to_string()).await;
+    assert_eq!(handback.await.unwrap()["epoch"], 4);
+    let agent_fill = submit("agent-search", "Filter the builds for aarch64");
+    let run = agent_fill["run"].as_str().unwrap();
+    let preflight = receive(&mut wire).await;
+    assert_eq!(preflight["op"]["command"]["agent"], true);
+    assert_eq!(preflight["op"]["command"]["action"], search_input["action"]);
+    reply(&mut wire, &preflight, filled.to_string()).await;
+    let approved = approval(run);
+    output(cli().args(["approve", &approved]));
+    let action = receive(&mut wire).await;
+    assert_eq!(action["id"], approved);
+    assert_eq!(action["op"]["command"]["method"], "fill_search");
+    filled["observation"]["outcome"] = json!("verified");
+    filled["observation"]["snapshot"] = json!("d".repeat(64));
+    filled["observation"]["text"] = json!("aarch64 results");
+    reply(&mut wire, &action, filled.to_string()).await;
     finished(run, "completed");
     model.abort();
 }

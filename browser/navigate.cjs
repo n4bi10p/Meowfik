@@ -131,6 +131,12 @@ async function main() {
         case 'click':
           reply = await clickButton(page, expectedDocument, document, observation, command.action)
           break
+        case 'check_search':
+          reply = { ...observation, outcome: (await inspectSearch(page, expectedDocument, observation, command.action)).outcome }
+          break
+        case 'fill_search':
+          reply = await fillSearch(page, expectedDocument, document, observation, command.action)
+          break
         case 'check_link':
         case 'follow_link': {
           const action = command.action
@@ -236,6 +242,69 @@ async function checkLink(page, source, document, before, action) {
   }
   const after = await observe(page, document)
   return { ...after, outcome: page.url() === source && after.snapshot === before.snapshot ? 'verified' : 'stale' }
+}
+
+function publicSearchField(field, { url, value, mode }) {
+  if (!(field instanceof HTMLInputElement) || !field.isConnected
+      || field.ownerDocument.URL !== url || field.type !== 'search'
+      || !['', 'on', 'off'].includes(field.autocomplete.toLowerCase())) return false
+  if (mode === 'verify') return field.value === value
+  if (field.readOnly || field.matches(':disabled') || field.value === value
+      || (field.maxLength >= 0 && value.length > field.maxLength)) return false
+  if (mode === 'fill') {
+    // Set the value and deliver one input event without focusing the field or submitting its form.
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, value)
+    field.dispatchEvent(new InputEvent('input', {
+      bubbles: true, composed: true, inputType: 'insertReplacementText', data: value,
+    }))
+  }
+  return true
+}
+
+function searchField(page, name) {
+  return visible(page.getByRole('searchbox', { name, exact: true }))
+}
+
+async function inspectSearch(page, url, before, action) {
+  if (before.snapshot !== action.snapshot || page.url() !== url) return { outcome: 'stale' }
+  const heading = visible(page.getByRole('heading', { name: action.heading, exact: true }))
+  if (await heading.count()) return { outcome: 'already_visible' }
+  const target = searchField(page, action.field)
+  const eligible = await target.count() === 1 && await target.evaluate(
+    publicSearchField, { url, value: action.value, mode: 'check' }, { timeout: 500 },
+  ).catch(() => false)
+  return eligible ? { outcome: 'snapshot', heading, target } : { outcome: 'not_actionable' }
+}
+
+async function fillSearch(page, url, document, before, action) {
+  const { target, heading, outcome } = await inspectSearch(page, url, before, action)
+  if (!target) return { ...before, outcome }
+  const selected = await target.elementHandle({ timeout: 500 }).catch(() => null)
+  if (!selected) return { ...before, outcome: 'not_actionable' }
+  try {
+    const latest = await observe(page, document)
+    if (page.url() !== url || latest.snapshot !== before.snapshot || await heading.count()) {
+      return { ...latest, outcome: 'stale' }
+    }
+    const same = await target.count() === 1 && await target.evaluate(
+      (field, expected) => field === expected, selected, { timeout: 500 },
+    ).catch(() => false)
+    if (!same) return { ...latest, outcome: 'stale' }
+    const applied = await selected.evaluate(publicSearchField, { url, value: action.value, mode: 'fill' })
+      .catch(() => null)
+    if (applied === null) return { ...latest, outcome: 'unknown' }
+    if (!applied) return { ...latest, outcome: 'stale' }
+    await heading.waitFor({ state: 'visible', timeout: 1200 }).catch(() => {})
+    if (page.url() !== url) return { ...latest, outcome: 'unmet' }
+    const after = await observe(page, document)
+    const verified = page.url() === url && after.snapshot !== before.snapshot && await heading.count() === 1
+      && await target.count() === 1 && await target.evaluate(
+        publicSearchField, { url, value: action.value, mode: 'verify' }, { timeout: 500 },
+      ).catch(() => false)
+    return { ...after, outcome: verified ? 'verified' : 'unmet' }
+  } finally {
+    await selected.dispose().catch(() => {})
+  }
 }
 
 main().catch(error => {
