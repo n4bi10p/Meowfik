@@ -284,6 +284,15 @@ pub struct Client {
     token: String,
 }
 impl Client {
+    #[cfg(test)]
+    pub(super) fn fixture(origin: &str, token_path: &Path) -> Result<Self> {
+        Ok(Self {
+            http: http()?,
+            url: endpoint(origin)?,
+            token: std::fs::read_to_string(token_path)?.trim().to_owned(),
+        })
+    }
+
     pub async fn schedule(&self, action: ScheduleAction) -> Result<Value> {
         match action {
             ScheduleAction::Add {

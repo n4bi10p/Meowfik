@@ -69,6 +69,17 @@ Viewport scrolling requires the active operator and a fresh, unused frame at the
 
 Higher frame rates for app clients, free-form input and private sign-in remain open.
 
+### Release-page acceptance test
+
+The fixture uses a real gateway and Chromium helper, two operator connections and a scripted provider. Its release site uses an ephemeral TLS certificate and a DNS pin on loopback. The test verifies the corrected preference, takeover, stale approval rejection, one approved filter and the observed link. It requires OpenSSL and the Chromium fixture setup above.
+
+```sh
+MEOWFIK_TEST_NODE="$(command -v node)" \
+MEOWFIK_TEST_PLAYWRIGHT_CORE="$PWD/browser/node_modules/playwright-core" \
+MEOWFIK_TEST_CHROMIUM=/opt/google/chrome/chrome \
+  cargo test --locked --bin meowfik corrected_workspace_preference_survives_browser_takeover -- --ignored
+```
+
 ## The interaction loop
 
 1. **Open or attach.** Create a dedicated browser context per permitted owner, workspace, trust level and task. Use an ephemeral context by default. A named persistent site profile needs separate enrollment, isolation, expiry and a clear sign-out/delete action. Never import the personal browser's cookie jar. Use one input controller per session and cap tabs.

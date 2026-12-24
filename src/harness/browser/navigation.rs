@@ -631,6 +631,9 @@ async fn send_frame(pipe: &mut tokio::process::ChildStdin, frame: &Value) -> Res
 }
 
 #[cfg(test)]
+mod journey;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
