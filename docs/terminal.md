@@ -381,8 +381,26 @@ meowfik tui
 | [OpenRouter](https://openrouter.ai/docs/quickstart) | `openrouter/auto` | `OPENROUTER_API_KEY` |
 | [OpenAI](https://developers.openai.com/api/docs/models/gpt-5.4-mini) | `gpt-5.4-mini` | `OPENAI_API_KEY` |
 | [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/) | `deepseek-flash` | `DEEPSEEK_API_KEY` |
+| [Meta Muse](https://dev.meta.ai/docs/protocols/chat-completions) | `muse-spark-1.3` | `MODEL_API_KEY` |
 
 Choose a specific model with `--model ID`. Select a service in a process manager with `MEOWFIK_PROVIDER` and override the model with `MEOWFIK_MODEL`. `--prompt-key` explicitly requests a new key and defaults to OpenRouter. `--provider offline` disables inference.
+
+### Meta Muse
+
+`meowfik serve --provider muse` prompts for a hidden key or reads `MODEL_API_KEY`. `--api-key-file` accepts a private 0600 credential file. The preset pins `https://api.meta.ai/v1/chat/completions` and sends bearer authentication. [Authentication](https://dev.meta.ai/docs/authentication).
+
+```sh
+meowfik serve --provider muse --model muse-spark-1.3 \
+  --reasoning-effort high --max-output-tokens 8192
+```
+
+Use `--model muse-wonder-1.0` or `--model muse-ember-1.1` to select another documented text model. `--reasoning-effort` accepts `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. Omit it to use the model's default. Reasoning tokens consume the output allowance and contribute to billed output. Configure your output and daily limits accordingly. [Model guide](https://dev.meta.ai/docs/choose-a-model) · [Reasoning](https://dev.meta.ai/docs/reasoning).
+
+The [Muse profile template](../templates/inference/muse.toml) offers Spark, Wonder and Ember profiles. Place a `muse.key` file beside the copied template, then select it with `--inference-config PATH --inference-profile spark`. Enroll the other names with `--enable-inference-profile wonder --enable-inference-profile ember` to switch in the CLI or TUI.
+
+Muse uses the existing SSE stream, tool review, receipt and usage paths. Meowfik requests serial function calls using `parallel_tool_calls=false`. This adapter uses Chat Completions, which replays visible messages and tool results. Meta recommends Responses for cross-turn reasoning continuity. Native Responses, hosted tools and multimodal generation require additional adapters. Live account access remains unverified until a key is supplied. [Tool calling](https://dev.meta.ai/docs/tool-calling) · [Chat Completions](https://dev.meta.ai/docs/protocols/chat-completions).
+
+### Custom endpoints
 
 For a custom gateway, use a full Chat Completions URL and model ID. HTTPS is required for non-loopback destinations. `MEOWFIK_ENDPOINT`, `MEOWFIK_MODEL` and `MEOWFIK_API_KEY` still configure a custom gateway when no provider is selected.
 

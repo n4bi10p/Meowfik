@@ -4,7 +4,7 @@
 
 The [live implementation](docs/terminal.md) now has authenticated REST and WebSocket sessions, a streaming model adapter, thread memory, opt-in Markdown skills and stdio MCP, and a workspace worker with reviewed single-file replacements. [Process tests](tests/gateway.rs) use loopback and disposable files. The physical UNO Q now runs the gateway with authenticated laptop worker calls and a verified tailnet HTTPS request. Live hosted inference and a 24-hour soak remain unverified. See [board installation](docs/uno-q.md).
 
-**Inference setup.** Built-in OpenRouter, OpenAI and DeepSeek presets accept a hidden key prompt or an existing credential. The custom adapter retains its environment configuration and accepts a full endpoint, model and request limits through CLI options. Named TOML profiles keep provider endpoints and credential sources together. See the [setup guide](docs/terminal.md#model-profile-and-skills).
+**Inference setup.** Built-in OpenRouter, OpenAI, DeepSeek and Meta Muse presets accept a hidden key prompt or an existing credential. The custom adapter retains its environment configuration and accepts a full endpoint, model and request limits through CLI options. Named TOML profiles keep provider endpoints and credential sources together. See the [setup guide](docs/terminal.md#model-profile-and-skills).
 
 **Live profile switching.** The CLI and TUI select from operator-enrolled models for future turns in a thread and workspace. Active and queued work retains its accepted route. A stale selection requires review after restart, and the TUI preserves an unsent draft when another client changes its selected model.
 

@@ -11,6 +11,7 @@ pub enum Kind {
     Openrouter,
     Openai,
     Deepseek,
+    Muse,
     Custom,
     Offline,
 }
@@ -33,18 +34,34 @@ impl Kind {
                 "deepseek-flash",
                 "DEEPSEEK_API_KEY",
             )),
+            Self::Muse => Some((
+                "https://api.meta.ai/v1/chat/completions",
+                "muse-spark-1.3",
+                "MODEL_API_KEY",
+            )),
             Self::Custom | Self::Offline => None,
         }
     }
 
     pub fn catalog() -> Value {
         json!(
-            [Self::Openrouter, Self::Openai, Self::Deepseek].map(|kind| {
+            [Self::Openrouter, Self::Openai, Self::Deepseek, Self::Muse].map(|kind| {
                 let (endpoint, model, key_env) = kind.preset().expect("built-in provider");
                 json!({"provider":kind,"endpoint":endpoint,"default_model":model,"key_env":key_env})
             })
         )
     }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
 }
 
 #[derive(clap::Args, Clone, Default)]
@@ -91,6 +108,9 @@ pub struct Options {
     /// Omit stream_options for endpoints that do not support it.
     #[arg(long)]
     no_stream_usage: bool,
+    /// Muse reasoning budget. Omit to use the selected model's default.
+    #[arg(long, value_enum)]
+    reasoning_effort: Option<ReasoningEffort>,
     #[arg(skip)]
     enrolled: bool,
 }
@@ -122,6 +142,7 @@ struct Profile {
     no_model_tools: bool,
     #[serde(default)]
     no_stream_usage: bool,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 fn read_profile(path: &Path, name: Option<String>) -> Result<(String, Profile)> {
@@ -193,6 +214,7 @@ pub struct Config {
     pub daily_spend_microusd: Option<u64>,
     pub pricing: Option<pricing::Pricing>,
     stream_usage: bool,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Options {
@@ -332,6 +354,7 @@ impl Options {
             self.no_api_key |= profile.no_api_key;
             self.no_model_tools |= profile.no_model_tools;
             self.no_stream_usage |= profile.no_stream_usage;
+            self.reasoning_effort = self.reasoning_effort.or(profile.reasoning_effort);
         } else {
             ensure!(
                 profile_name.is_none(),
@@ -360,6 +383,10 @@ impl Options {
             None => return Ok(None),
         };
         let preset = kind.preset();
+        ensure!(
+            self.reasoning_effort.is_none() || kind == Kind::Muse,
+            "--reasoning-effort is currently supported by --provider muse"
+        );
         let (url, model, key_env) = if let Some((url, model, key_env)) = preset {
             ensure!(
                 custom_url.is_none(),
@@ -435,6 +462,7 @@ impl Options {
             pricing,
             tools_enabled: !self.no_model_tools,
             stream_usage: !self.no_stream_usage,
+            reasoning_effort: self.reasoning_effort,
         }))
     }
 }
@@ -454,23 +482,24 @@ impl Config {
     }
 
     pub fn route(&self) -> String {
-        format!(
-            "v2-{}",
-            hash(
-                &json!([
-                    self.legacy_route(),
-                    self.max_steps,
-                    self.max_output_tokens,
-                    self.context_bytes,
-                    self.daily_output_tokens,
-                    self.daily_spend_microusd,
-                    self.pricing,
-                    self.tools_enabled,
-                    self.stream_usage,
-                ])
-                .to_string()
-            )
-        )
+        let mut settings = json!([
+            self.legacy_route(),
+            self.max_steps,
+            self.max_output_tokens,
+            self.context_bytes,
+            self.daily_output_tokens,
+            self.daily_spend_microusd,
+            self.pricing,
+            self.tools_enabled,
+            self.stream_usage,
+        ]);
+        if let Some(effort) = self.reasoning_effort {
+            settings
+                .as_array_mut()
+                .expect("route settings")
+                .push(json!(effort));
+        }
+        format!("v2-{}", hash(&settings.to_string()))
     }
 }
 
@@ -500,6 +529,9 @@ impl Config {
             "max_tokens"
         };
         request[token_field] = json!(output_limit);
+        if let Some(effort) = self.reasoning_effort {
+            request["reasoning_effort"] = json!(effort);
+        }
         if self.stream_usage {
             request["stream_options"] = json!({"include_usage":true});
         }
@@ -542,6 +574,7 @@ mod tests {
             ("openrouter", "OPENROUTER_API_KEY", "max_tokens"),
             ("openai", "OPENAI_API_KEY", "max_completion_tokens"),
             ("deepseek", "DEEPSEEK_API_KEY", "max_tokens"),
+            ("muse", "MODEL_API_KEY", "max_tokens"),
         ] {
             let config = options(&["--provider", name])
                 .resolve(
@@ -574,6 +607,136 @@ mod tests {
                 assert_eq!(body["parallel_tool_calls"], false);
             }
         }
+    }
+
+    #[test]
+    fn muse_presets_profiles_and_reasoning_keep_their_credential_and_route() -> Result<()> {
+        let load = |args: &[&str]| {
+            options(args).resolve(
+                |name| (name == "MODEL_API_KEY").then(|| "fixture-meta-key".into()),
+                |_| bail!("missing test key"),
+            )
+        };
+        let default = load(&["--provider", "muse"])?.unwrap();
+        assert_eq!(
+            default.url.as_str(),
+            "https://api.meta.ai/v1/chat/completions"
+        );
+        assert_eq!(default.model, "muse-spark-1.3");
+        assert!(
+            default
+                .request(&[], None, 2048)
+                .get("reasoning_effort")
+                .is_none()
+        );
+        let configured = load(&[
+            "--provider",
+            "muse",
+            "--model",
+            "muse-wonder-1.0",
+            "--reasoning-effort",
+            "max",
+        ])?
+        .unwrap();
+        assert_eq!(
+            configured.request(&[], None, 4096)["reasoning_effort"],
+            "max"
+        );
+        assert_eq!(configured.request(&[], None, 4096)["max_tokens"], 4096);
+        assert_ne!(default.route(), configured.route());
+        let high = load(&["--provider", "muse", "--reasoning-effort", "high"])?.unwrap();
+        assert_ne!(high.route(), default.route());
+        assert!(load(&["--provider", "openai", "--reasoning-effort", "high"]).is_err());
+        assert!(
+            load(&[
+                "--provider",
+                "muse",
+                "--endpoint",
+                "https://example.org/infer"
+            ])
+            .is_err()
+        );
+        assert!(load(&["--provider", "muse", "--no-api-key"]).is_err());
+        assert!(
+            Cli::try_parse_from(["serve", "--provider", "muse", "--reasoning-effort", "none"])
+                .is_err()
+        );
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("inference.toml");
+        std::fs::write(
+            &file,
+            "[profiles.ember]\nprovider='muse'\nmodel='muse-ember-1.1'\nreasoning_effort='low'\n",
+        )?;
+        let config = load(&[
+            "--inference-config",
+            file.to_str().unwrap(),
+            "--inference-profile",
+            "ember",
+        ])?
+        .unwrap();
+        assert_eq!(config.key.as_deref(), Some("fixture-meta-key"));
+        assert_eq!(config.request(&[], None, 2048)["reasoning_effort"], "low");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn muse_stream_parses_fragmented_tool_arguments_and_reported_usage() -> Result<()> {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        let api = Router::new().route("/v1/chat/completions", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-meta-key");
+            assert_eq!(body["model"], "muse-spark-1.3");
+            assert_eq!(body["max_tokens"], 2048);
+            assert_eq!(body["reasoning_effort"], "low");
+            assert_eq!(body["parallel_tool_calls"], false);
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            let frames = [
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-meta","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"README.md\"}"}}]},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":24,"completion_tokens_details":{"reasoning_tokens":16}}}),
+            ];
+            let mut output = frames.into_iter().map(|frame| format!("data: {frame}\n\n")).collect::<String>();
+            output.push_str("data: [DONE]\n\n");
+            ([("content-type","text/event-stream")], output)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+        let server = tokio::spawn(async { axum::serve(listener, api).await.unwrap() });
+        let mut config = options(&["--provider", "muse", "--reasoning-effort", "low"])
+            .resolve(
+                |name| (name == "MODEL_API_KEY").then(|| "fixture-meta-key".into()),
+                |_| bail!("missing test key"),
+            )?
+            .unwrap();
+        // Replace only the test transport destination. Production presets remain pinned.
+        config.url = endpoint.parse()?;
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("state");
+        let db = Db::open(&home)?;
+        rusqlite::Connection::open(home.join("gateway.sqlite3"))?.execute(
+            "INSERT INTO runs(id,thread,device,request,digest,cursor,phase) VALUES('muse','muse','fixture','muse','fixture',0,'running')", [],
+        )?;
+        let reservation = db.reserve_inference("muse", &config)?;
+        let provider = agent::Provider::new(config, reqwest::Client::new());
+        let tools = json!([{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]);
+        let result = provider
+            .stream(
+                &[json!({"role":"user","content":"Read the README"})],
+                Some(&tools),
+                &db,
+                "muse",
+                &reservation,
+                true,
+            )
+            .await?;
+        assert_eq!(result.name, "read");
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.args)?,
+            json!({"path":"README.md"})
+        );
+        assert_eq!(result.usage, (Some(100), Some(24)));
+        server.abort();
+        Ok(())
     }
 
     #[test]

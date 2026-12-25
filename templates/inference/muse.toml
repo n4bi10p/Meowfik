@@ -1,0 +1,22 @@
+default_profile = "spark"
+
+[profiles.spark]
+provider = "muse"
+model = "muse-spark-1.3"
+key_file = "muse.key"
+reasoning_effort = "high"
+max_output_tokens = 8192
+
+[profiles.wonder]
+provider = "muse"
+model = "muse-wonder-1.0"
+key_file = "muse.key"
+reasoning_effort = "high"
+max_output_tokens = 8192
+
+[profiles.ember]
+provider = "muse"
+model = "muse-ember-1.1"
+key_file = "muse.key"
+reasoning_effort = "low"
+max_output_tokens = 4096
