@@ -1,0 +1,23 @@
+[Unit]
+Description=Meowfik private agent gateway
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=arduino
+Group=arduino
+Environment=MEOWFIK_HOME=/home/arduino/.local/share/meowfik
+EnvironmentFile=-/home/arduino/.config/meowfik/gateway.env
+ExecStart=/home/arduino/.local/bin/meowfik serve --port 7887 --profile /home/arduino/.config/meowfik/profile
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/arduino/.local/share/meowfik
+
+[Install]
+WantedBy=multi-user.target
