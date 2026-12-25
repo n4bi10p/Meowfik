@@ -105,7 +105,7 @@ impl Editor {
     pub fn usage(&self) -> Option<&'static str> {
         let (command, _) = self.text.split_once(' ')?;
         Some(match command {
-            "/model" => "/model list | /model use PROFILE | /model reset",
+            "/model" => "/model · picker | /model refresh | /model use PROFILE | /model reset",
             "/compare" => "/compare LEFT RIGHT text|tool",
             "/schedule" => {
                 "/schedule ci NAME MINUTES OWNER/REPO heads/BRANCH|COMMIT [START_AT] | add | check | list | pause | resume | cancel | reviews"

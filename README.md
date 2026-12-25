@@ -121,3 +121,5 @@ This diagram shows the shared command path. The laptop browser helper and its se
 [Machine-readable revision and source manifest](docs/references.lock.json)
 
 The hidden, ignored `.references/` directory is research material. Keep it outside Meowfik's build graph, agent instruction search, tool roots, indexing, package discovery and deployment bundles. The references have independent Git histories and licenses. No upstream applications need to run on the board.
+
+See [model selection and endpoint discovery](docs/models.md) for the TUI picker, Muse Ember, and custom model-list endpoints.

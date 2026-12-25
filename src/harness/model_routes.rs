@@ -1,13 +1,17 @@
 use super::*;
+mod discovery;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub struct Registry {
     default: Route,
+    discovery: std::sync::RwLock<discovery::Cache>,
+    discovery_gate: tokio::sync::Mutex<()>,
     profiles: BTreeMap<String, Route>,
     pub daily_output_tokens: Option<u32>,
     pub daily_spend_microusd: Option<u64>,
 }
 
+#[derive(Clone)]
 pub struct Route {
     pub key: String,
     pub revision: String,
@@ -29,13 +33,15 @@ pub struct Change {
     pub profile: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Choice {
     pub profile: Option<String>,
     pub model: String,
     pub provider: providers::Kind,
     pub origin: String,
     pub tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +52,8 @@ pub struct Catalog {
     pub stale: bool,
     pub profiles: Vec<Choice>,
     pub revision: Option<String>,
+    #[serde(default)]
+    pub discovery_notes: Vec<String>,
 }
 
 pub const CHANGED: &str = "Model selection changed. Check the model and send again.";
@@ -102,10 +110,21 @@ impl Catalog {
                     model.profile.as_deref().unwrap_or_default(),
                     clean(&model.model),
                     model.origin,
-                    if model.tools { "" } else { " · chat only" }
+                    if model.unavailable.is_some() {
+                        " · unavailable for chat"
+                    } else if model.tools {
+                        ""
+                    } else {
+                        " · chat only"
+                    }
                 )
             }));
         }
+        lines.extend(
+            self.discovery_notes
+                .iter()
+                .map(|note| format!("Discovery · {}", clean(note))),
+        );
         lines.join("\n")
     }
 }
@@ -128,6 +147,7 @@ impl Route {
             provider: config.kind,
             origin: config.url.origin().ascii_serialization(),
             tools: config.tools_enabled,
+            unavailable: None,
         })
     }
 }
@@ -181,6 +201,8 @@ impl Registry {
         }
         Ok(Self {
             default,
+            discovery: Default::default(),
+            discovery_gate: Default::default(),
             profiles,
             daily_output_tokens: output,
             daily_spend_microusd: spend,
@@ -191,7 +213,7 @@ impl Registry {
         &self.default
     }
 
-    pub fn named(&self, name: &str) -> Option<&Route> {
+    pub fn named(&self, name: &str) -> Option<Route> {
         if self
             .default
             .provider
@@ -199,16 +221,21 @@ impl Registry {
             .and_then(|p| p.config.profile.as_deref())
             == Some(name)
         {
-            Some(&self.default)
+            Some(self.default.clone())
         } else {
-            self.profiles.get(name)
+            self.profiles
+                .get(name)
+                .cloned()
+                .or_else(|| self.discovery.read().unwrap().current.get(name).cloned())
         }
     }
 
-    pub fn route(&self, key: &str) -> Option<&Route> {
+    pub fn route(&self, key: &str) -> Option<Route> {
         std::iter::once(&self.default)
             .chain(self.profiles.values())
             .find(|route| route.key == key || route.legacy == key)
+            .cloned()
+            .or_else(|| self.discovery.read().unwrap().routes.get(key).cloned())
     }
 
     pub fn catalog(&self, selection: Option<store::ModelSelection>) -> Catalog {
@@ -216,18 +243,22 @@ impl Registry {
             Some(selected) => self
                 .named(&selected.profile)
                 .filter(|route| route.key == selected.route),
-            None => Some(&self.default),
+            None => Some(self.default.clone()),
         };
-        let profiles = self
+        let mut profiles: Vec<_> = self
             .default
             .choice()
             .filter(|choice| choice.profile.is_some())
             .into_iter()
             .chain(self.profiles.values().filter_map(Route::choice))
             .collect();
+        let cache = self.discovery.read().unwrap();
+        profiles.extend(cache.current.values().filter_map(Route::choice));
+        profiles.extend(cache.unavailable.values().cloned());
         Catalog {
-            active: active.and_then(Route::choice),
-            revision: active.map(|route| route.revision.clone()),
+            active: active.as_ref().and_then(Route::choice),
+            revision: active.as_ref().map(|route| route.revision.clone()),
+            discovery_notes: cache.notes.clone(),
             default: self.default.choice(),
             stale: active.is_none(),
             selected: selection.map(|s| s.profile),

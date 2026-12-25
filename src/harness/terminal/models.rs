@@ -11,9 +11,10 @@ pub(super) fn parse(text: &str) -> Option<Result<ModelAction>> {
         (Some("use"), Some(profile), None) => Ok(ModelAction::Use {
             profile: profile.into(),
         }),
+        (Some("refresh"), None, None) => Ok(ModelAction::Refresh),
         (Some("reset"), None, None) => Ok(ModelAction::Reset),
         _ => Err(anyhow::anyhow!(
-            "use /model list, /model use PROFILE or /model reset"
+            "use /model list, /model use PROFILE, /model refresh or /model reset"
         )),
     })
 }
@@ -25,7 +26,7 @@ pub(super) async fn call(
     action: ModelAction,
 ) -> Result<model_routes::Catalog> {
     tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(12),
         client.models(
             action,
             model_routes::Target {
@@ -51,4 +52,13 @@ pub(super) async fn refresh(view: &mut View, client: &Client, thread: &str, work
             view.model_revision = None;
         }
     }
+}
+
+pub(super) fn open_picker(view: &mut View, catalog: model_routes::Catalog) -> Result<()> {
+    let current = catalog.selected.clone().unwrap_or_default();
+    let rows = serde_json::to_value(&catalog.profiles)?;
+    view.notice = catalog.discovery_notes.join(" · ");
+    apply(view, catalog);
+    view.picker = Some(Picker::new(Kind::Models, rows, current));
+    Ok(())
 }

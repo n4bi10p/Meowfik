@@ -143,6 +143,7 @@ impl View {
             (Esc, _) | (Char('c'), true) => return Exit,
             (Char('t'), true) => return Pick(Kind::Threads),
             (Char('w'), true) => return Pick(Kind::Workers),
+            (F(4), false) => return Pick(Kind::Models),
             (PageUp | PageDown, _) => {
                 let forward = (key.code == PageDown) == review;
                 self.scroll = if forward {
@@ -378,7 +379,21 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 if let Some(choice) = picker.key(key.code) {
                     let kind = picker.kind;
                     view.picker = None;
-                    if kind == Kind::Workers {
+                    if kind == Kind::Models {
+                        let action = if choice.id.is_empty() {
+                            client::ModelAction::Reset
+                        } else {
+                            client::ModelAction::Use { profile: choice.id }
+                        };
+                        match models::call(&client, &thread, worker.as_deref(), action).await {
+                            Ok(catalog) => {
+                                models::apply(&mut view, catalog);
+                                pending = None;
+                                view.notice = "Model selected for future turns".into();
+                            }
+                            Err(error) => view.notice = clean(&error.to_string()),
+                        }
+                    } else if kind == Kind::Workers {
                         if worker != choice.worker {
                             worker = choice.worker;
                             pending = None;
@@ -443,10 +458,27 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 Action::Exit => return Ok(()),
                 Action::Continue => continue,
                 Action::Pick(kind) => {
+                    if kind == Kind::Models {
+                        match models::call(
+                            &client,
+                            &thread,
+                            worker.as_deref(),
+                            client::ModelAction::List,
+                        )
+                        .await
+                        {
+                            Ok(catalog) => {
+                                models::open_picker(&mut view, catalog)?;
+                            }
+                            Err(error) => view.notice = clean(&error.to_string()),
+                        }
+                        continue;
+                    }
                     let records = tokio::time::timeout(Duration::from_secs(3), async {
                         match kind {
                             Kind::Threads => client.threads().await,
                             Kind::Workers => client.workers().await,
+                            Kind::Models => unreachable!(),
                         }
                     })
                     .await;
@@ -484,8 +516,12 @@ pub async fn open(client: Client, mut thread: String, mut worker: Option<String>
                 };
                 match result {
                     Ok(catalog) => {
-                        view.local_status(&catalog.display());
-                        models::apply(&mut view, catalog);
+                        if matches!(text.trim(), "/model" | "/model refresh") {
+                            models::open_picker(&mut view, catalog)?;
+                        } else {
+                            view.local_status(&catalog.display());
+                            models::apply(&mut view, catalog);
+                        }
                         view.editor.set(String::new());
                         view.mode = ComposeMode::Send;
                         pending = None;

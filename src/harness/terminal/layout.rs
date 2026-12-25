@@ -201,6 +201,7 @@ impl View {
                 ("/", "commands"),
                 ("ctrl+t", "threads"),
                 ("ctrl+w", "workers"),
+                ("F4", "models"),
             ])
         };
         let right = if palette {

@@ -7685,3 +7685,71 @@ async fn child_creates_reviewed_file_and_parent_integrates_without_overwriting_a
     );
     model.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovered_model_selection_reaches_inference_and_persists() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    let app = Router::new()
+        .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"configured"},{"id":"vendor/ember:free"}]})) }))
+        .route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["model"], "vendor/ember:free");
+            format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"delta":{"content":"selected discovered model"},"finish_reason":"stop"}]}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("state");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let url = format!("http://127.0.0.1:{port}");
+    let cli = || command(&home, &url);
+    let start = || {
+        launch(cli().args([
+            "serve",
+            "--port",
+            &port,
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "configured",
+            "--no-api-key",
+        ]))
+    };
+    let mut gateway = start();
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let catalog = output(cli().args(["model", "list"]));
+    let name = catalog["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["model"] == "vendor/ember:free")
+        .unwrap()["profile"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let selected = output(cli().args(["model", "use", &name]));
+    assert_eq!(selected["active"]["model"], "vendor/ember:free");
+    let response = cli().args(["chat", "Hello"]).output().unwrap();
+    assert!(response.status.success());
+    assert!(String::from_utf8_lossy(&response.stdout).contains("selected discovered model"));
+    gateway.0.kill().unwrap();
+    gateway.0.wait().unwrap();
+    gateway = start();
+    wait(|| cli().arg("threads").output().unwrap().status.success());
+    let selected = output(cli().args(["model", "list"]));
+    assert_eq!(selected["active"]["model"], "vendor/ember:free");
+    assert_eq!(selected["stale"], false);
+    drop(gateway);
+    mock.abort();
+}

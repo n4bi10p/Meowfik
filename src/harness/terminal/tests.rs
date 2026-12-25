@@ -282,3 +282,26 @@ fn pickers_filter_threads_and_preserve_worker_capabilities() {
         Some("laptop")
     );
 }
+
+#[test]
+fn model_picker_filters_real_ids_and_blocks_media_entries() {
+    let rows = json!([
+        {"profile":"model-ember","model":"muse-ember-1.1","origin":"https://api.meta.ai"},
+        {"profile":"model-image","model":"muse-image-2.0","origin":"https://api.meta.ai","unavailable":"Requires a media adapter"}
+    ]);
+    let mut picker = Picker::new(Kind::Models, rows.clone(), String::new());
+    for ch in "EMBER".chars() {
+        picker.key(KeyCode::Char(ch));
+    }
+    assert_eq!(picker.key(KeyCode::Enter).unwrap().id, "model-ember");
+    let mut picker = Picker::new(Kind::Models, rows, String::new());
+    for ch in "image".chars() {
+        picker.key(KeyCode::Char(ch));
+    }
+    assert!(picker.key(KeyCode::Enter).is_none());
+    let mut view = View {
+        picker: Some(picker),
+        ..View::default()
+    };
+    assert!(render(&mut view, 110, 24).contains("Requires a media adapter"));
+}

@@ -321,11 +321,14 @@ pub async fn serve(home: PathBuf, config: ServeOptions) -> Result<()> {
     if let Some(wake) = &server.notify_wake {
         tokio::spawn(run_notifications_loop(server.clone(), wake.clone()));
     }
+    let discovery = server.models.clone();
+    tokio::spawn(async move { discovery.discover(false).await });
     tokio::spawn(dispatch_queue(server.clone()));
     let app = Router::new()
         .route("/v1/health", get(|| async { Json(json!({"version":1})) }))
         .route("/v1/session", get(session))
         .route("/v1/models", get(models_catalog).post(select_model))
+        .route("/v1/models/refresh", post(refresh_models))
         .route("/v1/usage", get(usage))
         .route("/v1/threads", get(threads))
         .route("/v1/threads/fork", post(fork))
@@ -709,7 +712,22 @@ async fn models_catalog(
     Query(target): Query<model_routes::Target>,
 ) -> Api<Json<model_routes::Catalog>> {
     auth(&s.db, &h, READ)?;
+    s.models.discover(false).await;
     let workspace = model_workspace(&s, &target).map_err(bad)?;
+    let selected =
+        s.db.model_selection(&target, workspace.as_deref())
+            .map_err(bad)?;
+    Ok(Json(s.models.catalog(selected)))
+}
+
+async fn refresh_models(
+    State(s): State<Server>,
+    h: HeaderMap,
+    Json(target): Json<model_routes::Target>,
+) -> Api<Json<model_routes::Catalog>> {
+    auth(&s.db, &h, &["operator"])?;
+    let workspace = model_workspace(&s, &target).map_err(bad)?;
+    s.models.discover(true).await;
     let selected =
         s.db.model_selection(&target, workspace.as_deref())
             .map_err(bad)?;
@@ -722,6 +740,7 @@ async fn select_model(
     Json(change): Json<model_routes::Change>,
 ) -> Api<Json<model_routes::Catalog>> {
     let user = auth(&s.db, &h, &["operator"])?;
+    s.models.discover(false).await;
     let workspace = model_workspace(&s, &change.target).map_err(bad)?;
     let selected = change
         .profile
@@ -805,7 +824,7 @@ async fn start(State(s): State<Server>, h: HeaderMap, Json(cmd): Json<Turn>) -> 
             .route(&route)
             .context("accepted model route is unavailable")
             .map_err(bad)?;
-        spawn_turn(s.on_route(provider), id, user.id, cmd, worker);
+        spawn_turn(s.on_route(&provider), id, user.id, cmd, worker);
     }
     Ok(Json(receipt))
 }
@@ -846,7 +865,7 @@ fn schedule_ready_turns(s: &Server) -> Result<()> {
         }
         if s.db.claim_queued(&pending)? {
             spawn_turn(
-                s.on_route(route),
+                s.on_route(&route),
                 pending.run,
                 pending.device,
                 pending.turn,

@@ -242,6 +242,7 @@ pub enum Action {
 #[derive(clap::Subcommand)]
 pub enum ModelAction {
     List,
+    Refresh,
     Use { profile: String },
     Reset,
 }
@@ -648,6 +649,10 @@ impl Client {
                     route.push_str(&format!("&worker={worker}"));
                 }
                 self.request(&route, None).await?
+            }
+            ModelAction::Refresh => {
+                self.request("models/refresh", Some(serde_json::to_value(target)?))
+                    .await?
             }
             ModelAction::Use { profile } => {
                 ensure!(valid(&profile), "invalid inference profile name");

@@ -4,6 +4,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Threads,
+    Models,
     Workers,
 }
 
@@ -12,6 +13,7 @@ pub struct Choice {
     pub id: String,
     pub worker: Option<String>,
     detail: String,
+    disabled: bool,
 }
 
 pub struct Picker {
@@ -30,14 +32,15 @@ impl Picker {
                 id: String::new(),
                 worker: None,
                 detail: "Chat without workspace tools".into(),
+                disabled: false,
             });
         }
         if let Value::Array(rows) = rows {
             for row in rows {
-                let field = if kind == Kind::Threads {
-                    "thread"
-                } else {
-                    "device"
+                let field = match kind {
+                    Kind::Threads => "thread",
+                    Kind::Workers => "device",
+                    Kind::Models => "profile",
                 };
                 let Some(id) = row[field].as_str().filter(|id| valid(id)) else {
                     continue;
@@ -59,6 +62,19 @@ impl Picker {
                             .filter(|s| valid(s))
                             .map(str::to_owned),
                         detail,
+                    )
+                } else if kind == Kind::Models {
+                    (
+                        None,
+                        format!(
+                            "{} · {}{}",
+                            clean(row["model"].as_str().unwrap_or_default()),
+                            clean(row["origin"].as_str().unwrap_or_default()),
+                            row["unavailable"]
+                                .as_str()
+                                .map(|s| format!(" · {}", clean(s)))
+                                .unwrap_or_default()
+                        ),
                     )
                 } else {
                     let mut grants = vec![if row["edits"] == true {
@@ -96,11 +112,24 @@ impl Picker {
                     (Some(id.to_owned()), grants.join(" · "))
                 };
                 choices.push(Choice {
+                    disabled: kind == Kind::Models && row["unavailable"].is_string(),
                     id: id.to_owned(),
                     worker,
                     detail,
                 });
             }
+        }
+        if kind == Kind::Models {
+            choices.sort_by_key(|c| c.detail.to_lowercase());
+            choices.insert(
+                0,
+                Choice {
+                    id: String::new(),
+                    worker: None,
+                    detail: "Gateway default".into(),
+                    disabled: false,
+                },
+            );
         }
         Self {
             kind,
@@ -112,10 +141,14 @@ impl Picker {
     }
 
     fn visible(&self) -> Vec<Choice> {
+        let query = self.query.to_lowercase();
         let mut result: Vec<_> = self
             .choices
             .iter()
-            .filter(|entry| entry.id.contains(&self.query) || entry.detail.contains(&self.query))
+            .filter(|entry| {
+                entry.id.to_lowercase().contains(&query)
+                    || entry.detail.to_lowercase().contains(&query)
+            })
             .cloned()
             .collect();
         if self.kind == Kind::Threads && valid(&self.query) {
@@ -126,6 +159,7 @@ impl Picker {
                     id: self.query.clone(),
                     worker: None,
                     detail: "Open or start thread".into(),
+                    disabled: false,
                 });
             }
         }
@@ -134,7 +168,13 @@ impl Picker {
 
     pub fn key(&mut self, key: KeyCode) -> Option<Choice> {
         match key {
-            KeyCode::Enter => return self.visible().get(self.index).cloned(),
+            KeyCode::Enter => {
+                return self
+                    .visible()
+                    .get(self.index)
+                    .filter(|choice| !choice.disabled)
+                    .cloned();
+            }
             KeyCode::Up => self.index = self.index.saturating_sub(1),
             KeyCode::Down => {
                 self.index = (self.index + 1).min(self.visible().len().saturating_sub(1))
@@ -145,7 +185,8 @@ impl Picker {
             }
             KeyCode::Char(c)
                 if self.query.len() < 100
-                    && (c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ')) =>
+                    && (c.is_ascii_alphanumeric()
+                        || matches!(c, '-' | '_' | '.' | ' ' | '/' | ':')) =>
             {
                 self.query.push(c);
                 self.index = 0;
@@ -168,10 +209,10 @@ impl Picker {
             width,
             height,
         );
-        let title = if self.kind == Kind::Threads {
-            " Threads "
-        } else {
-            " Workers "
+        let title = match self.kind {
+            Kind::Threads => " Threads ",
+            Kind::Workers => " Workers ",
+            Kind::Models => " Models · endpoint catalog ",
         };
         let block = Block::default()
             .title(title.bold().fg(GOLD))
@@ -186,6 +227,8 @@ impl Picker {
         let query = if self.query.is_empty() {
             if self.kind == Kind::Threads {
                 "Filter or enter a thread name"
+            } else if self.kind == Kind::Models {
+                "Search models · enter selects for future turns"
             } else {
                 "Filter by worker ID or capability"
             }
@@ -205,7 +248,9 @@ impl Picker {
             } else {
                 " "
             };
-            let id = if choice.id.is_empty() {
+            let id = if self.kind == Kind::Models {
+                &choice.detail
+            } else if choice.id.is_empty() {
                 "No worker"
             } else {
                 &choice.id
@@ -214,7 +259,12 @@ impl Picker {
                 Line::from(vec![
                     format!("{marker} ").fg(GOLD),
                     id.fg(INK),
-                    format!("  {}", choice.detail).fg(MUTED),
+                    if self.kind == Kind::Models {
+                        String::new()
+                    } else {
+                        format!("  {}", choice.detail)
+                    }
+                    .fg(MUTED),
                 ])
                 .bg(if selected { RAISED } else { PANEL }),
                 row(1 + (n - start) as u16),

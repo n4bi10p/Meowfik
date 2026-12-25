@@ -81,6 +81,9 @@ pub struct Options {
     /// Full Chat Completions URL for the custom provider.
     #[arg(long)]
     endpoint: Option<String>,
+    /// Override the model-list URL for a nonstandard compatible endpoint.
+    #[arg(long)]
+    models_endpoint: Option<String>,
     /// Prompt for an API key without echoing or storing it.
     #[arg(long, conflicts_with_all = ["no_api_key", "api_key_file"])]
     prompt_key: bool,
@@ -128,6 +131,7 @@ struct Profile {
     provider: Kind,
     model: Option<String>,
     endpoint: Option<String>,
+    models_endpoint: Option<String>,
     key_env: Option<String>,
     key_file: Option<PathBuf>,
     max_output_tokens: Option<u32>,
@@ -200,11 +204,13 @@ fn read_profile(path: &Path, name: Option<String>) -> Result<(String, Profile)> 
     Ok((name, profile))
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub kind: Kind,
     pub profile: Option<String>,
     pub model: String,
     pub url: reqwest::Url,
+    pub models_url: reqwest::Url,
     pub key: Option<String>,
     pub max_steps: u8,
     pub tools_enabled: bool,
@@ -345,6 +351,7 @@ impl Options {
             named_key_env = profile.key_env;
             self.provider = Some(profile.provider);
             self.endpoint = profile.endpoint;
+            self.models_endpoint = self.models_endpoint.or(profile.models_endpoint);
             self.model = self.model.or(profile.model);
             self.api_key_file = self.api_key_file.or(profile.key_file);
             self.max_steps = self.max_steps.or(profile.max_steps);
@@ -409,6 +416,22 @@ impl Options {
             )
         };
         let url = endpoint(&url)?;
+        let models_url = match self.models_endpoint {
+            Some(raw) => endpoint(&raw)?,
+            None => {
+                let mut list = url.clone();
+                let path = url.path().trim_end_matches('/');
+                let base = path
+                    .strip_suffix("/chat/completions")
+                    .unwrap_or_else(|| path.rsplit_once('/').map_or("", |(base, _)| base));
+                list.set_path(&format!("{base}/models"));
+                list
+            }
+        };
+        ensure!(
+            models_url.origin() == url.origin(),
+            "model list must use the inference origin"
+        );
         ensure!(
             !model.trim().is_empty() && model.len() <= 256 && !model.chars().any(char::is_control),
             "invalid model ID"
@@ -453,6 +476,7 @@ impl Options {
             profile: named,
             model,
             url,
+            models_url,
             key,
             max_steps,
             max_output_tokens,
@@ -468,6 +492,9 @@ impl Options {
 }
 
 impl Config {
+    pub fn clear_reasoning(&mut self) {
+        self.reasoning_effort = None;
+    }
     pub fn legacy_route(&self) -> String {
         hash(
             &json!([
@@ -566,6 +593,48 @@ mod tests {
         Cli::try_parse_from(std::iter::once("serve").chain(args.iter().copied()))
             .unwrap()
             .options
+    }
+
+    #[test]
+    fn model_list_urls_keep_api_prefix_and_credentials_on_origin() {
+        for (name, expected) in [
+            ("muse", "https://api.meta.ai/v1/models"),
+            ("openrouter", "https://openrouter.ai/api/v1/models"),
+            ("deepseek", "https://api.deepseek.com/models"),
+            ("openai", "https://api.openai.com/v1/models"),
+        ] {
+            let config = options(&["--provider", name])
+                .resolve(
+                    |key| key.ends_with("API_KEY").then(|| "fixture".into()),
+                    |_| unreachable!(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(config.models_url.as_str(), expected);
+        }
+        let custom = [
+            "--provider",
+            "custom",
+            "--endpoint",
+            "http://127.0.0.1/v2/generate",
+            "--model",
+            "fixture",
+            "--no-api-key",
+            "--models-endpoint",
+            "http://127.0.0.1/catalog",
+        ];
+        let config = options(&custom)
+            .resolve(|_| None, |_| unreachable!())
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.models_url.path(), "/catalog");
+        let mut invalid = custom;
+        invalid[8] = "https://elsewhere.invalid/models";
+        assert!(
+            options(&invalid)
+                .resolve(|_| None, |_| unreachable!())
+                .is_err()
+        );
     }
 
     #[test]

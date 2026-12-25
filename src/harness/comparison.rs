@@ -158,7 +158,7 @@ pub(super) async fn run(s: &gateway::Server, id: &str, args: &str) -> Result<Str
     let lookup = |name| {
         s.models
             .named(name)
-            .and_then(|route| route.provider.as_deref())
+            .and_then(|route| route.provider)
             .with_context(|| format!("profile {name} is not enrolled"))
     };
     let left = lookup(left_name)?;
@@ -174,18 +174,21 @@ pub(super) async fn run(s: &gateway::Server, id: &str, args: &str) -> Result<Str
     let (messages, tools) = fixture.request();
     let [left_reservation, right_reservation] =
         s.db.reserve_comparison(id, [&left.config, &right.config], limit)?;
-    let [a, b] =
-        [(left, left_reservation), (right, right_reservation)].map(|(provider, reservation)| {
-            measure(
-                &s.db,
-                id,
-                fixture,
-                provider,
-                reservation,
-                &messages,
-                tools.as_ref(),
-            )
-        });
+    let [a, b] = [
+        (left.as_ref(), left_reservation),
+        (right.as_ref(), right_reservation),
+    ]
+    .map(|(provider, reservation)| {
+        measure(
+            &s.db,
+            id,
+            fixture,
+            provider,
+            reservation,
+            &messages,
+            tools.as_ref(),
+        )
+    });
     let (a, b) = tokio::join!(a, b);
     let attempts = [a, b];
     s.db.event(
